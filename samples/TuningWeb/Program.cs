@@ -51,20 +51,55 @@ sealed class Catalog(Product[] products)
             .ToArray());
     }
 
-    // v0: the first, careless version. Two new lowercase strings for every product, on every request.
-    public Product[] SearchV0(string q) =>
-        products.Where(p => p.Name.ToLower().Contains(q.ToLower())).Take(20).ToArray();
-
-    // v1: pprof showed the time in ToLower on this line. Lowercase the query once.
-    public Product[] SearchV1(string q)
+    // v0: the first, careless version. Returns the first 20 matches in name order.
+    public Product[] SearchV0(string q)
     {
-        var query = q.ToLower();
-        return products.Where(p => p.Name.ToLower().Contains(query)).Take(20).ToArray();
+        var results = new List<Product>();
+        foreach (var p in products.OrderBy(p => p.Name))
+        {
+            if (p.Name.ToLower().Contains(q.ToLower()))
+            {
+                results.Add(p);
+                if (results.Count == 20) break;
+            }
+        }
+        return results.ToArray();
     }
 
-    // v2 (final): pprof still showed ToLower, now for every product name. Compare without copying.
-    public Product[] SearchV2(string q) =>
-        products.Where(p => p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)).Take(20).ToArray();
+    // v1: pprof showed most of the time on the foreach line, in sorting (OrderBy):
+    // all 50,000 products were sorted on every request. Sort them once.
+    private Product[]? _byName;
+    private Product[] ByName => _byName ??= products.OrderBy(p => p.Name).ToArray();
+
+    public Product[] SearchV1(string q)
+    {
+        var results = new List<Product>();
+        foreach (var p in ByName)
+        {
+            if (p.Name.ToLower().Contains(q.ToLower()))
+            {
+                results.Add(p);
+                if (results.Count == 20) break;
+            }
+        }
+        return results.ToArray();
+    }
+
+    // v2 (final): pprof then showed the ToLower line: two new strings per product and request.
+    // Compare without copying.
+    public Product[] SearchV2(string q)
+    {
+        var results = new List<Product>();
+        foreach (var p in ByName)
+        {
+            if (p.Name.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                results.Add(p);
+                if (results.Count == 20) break;
+            }
+        }
+        return results.ToArray();
+    }
 }
 
 static class Reports

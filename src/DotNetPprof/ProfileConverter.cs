@@ -11,7 +11,7 @@ internal static class ProfileConverter
 
     private const long SampleIntervalNanos = 1_000_000; // SampleProfiler samples every 1 ms.
 
-    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => Convert(kind, log, new SourceLines(log));
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => Convert(kind, log, new SourceLines());
 
     public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines) => kind switch
     {
@@ -118,7 +118,8 @@ internal static class ProfileConverter
         var ids = new List<ulong>(64);
         if (leaf is not null) ids.Add(b.Location(leaf));
         var atLeaf = true;
-        for (var frame = callStack; frame is not null; frame = frame.Caller)
+        var first = true;
+        for (var frame = callStack; frame is not null; frame = frame.Caller, first = false)
         {
             var address = frame.CodeAddress;
             var module = address.ModuleName ?? "";
@@ -132,7 +133,7 @@ internal static class ProfileConverter
                 continue;
             atLeaf = false;
 
-            var (file, line) = lines.Get(address);
+            var (file, line) = lines.Get(address, caller: !first); // only the first frame is not a return address
             ids.Add(b.Location(name, file ?? module, line));
         }
         return ids.Count == (leaf is null ? 0 : 1) ? [] : ids.ToArray();
