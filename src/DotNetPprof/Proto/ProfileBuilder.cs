@@ -18,7 +18,7 @@ public sealed class ProfileBuilder
     // function key: (name, file) -> id. Frames without a source line keep the module as file, so pprof's
     // list command shows them apart from the source (a few samples, mostly in prologs and epilogs).
     private readonly Dictionary<(string Name, string File), ulong> _functionIndex = new();
-    private readonly List<(ulong Id, long Name, long File)> _functions = [];
+    private readonly List<(ulong Id, long Name, long SystemName, long File)> _functions = [];
 
     // one location per function and line (no addresses: the runtime gives us resolved names)
     private readonly Dictionary<(ulong FunctionId, long Line), ulong> _locationByFunction = new();
@@ -57,13 +57,15 @@ public sealed class ProfileBuilder
     }
 
     /// <summary>Returns the location id for a frame. Call it leaf first when you build a stack.</summary>
-    public ulong Location(string functionName, string fileName = "", long line = 0)
+    /// <param name="functionName">The name pprof shows and matches (top, list, -focus).</param>
+    /// <param name="systemName">The full name, e.g. with the parameter types. The first one seen is kept.</param>
+    public ulong Location(string functionName, string fileName = "", long line = 0, string? systemName = null)
     {
         if (!_functionIndex.TryGetValue((functionName, fileName), out var fid))
         {
             fid = (ulong)_functions.Count + 1;
             _functionIndex[(functionName, fileName)] = fid;
-            _functions.Add((fid, Intern(functionName), Intern(fileName)));
+            _functions.Add((fid, Intern(functionName), Intern(systemName ?? functionName), Intern(fileName)));
         }
         if (!_locationByFunction.TryGetValue((fid, line), out var lid))
         {
@@ -148,12 +150,12 @@ public sealed class ProfileBuilder
                 m.Message(4, l => { l.UInt64(1, fid); if (line != 0) l.Int64(2, line); });
             });
 
-        foreach (var (id, name, file) in _functions)
+        foreach (var (id, name, systemName, file) in _functions)
             w.Message(5, m =>
             {
                 m.UInt64(1, id);
                 m.Int64(2, name);
-                m.Int64(3, name);
+                m.Int64(3, systemName);
                 m.Int64(4, file);
             });
 

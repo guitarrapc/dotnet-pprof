@@ -53,7 +53,7 @@ $ go tool pprof -top -nodecount=3 out/slow-v0.cpu.pb.gz
       flat  flat%   sum%        cum   cum%
     1175ms 61.49% 61.49%     1659ms 86.81%  LogAnalyzerV0.UniqueErrorCodes
      110ms  5.76% 67.24%      200ms 10.47%  System.Linq.Enumerable+RangeSelectIterator`2[System.Int32,System.__Canon].Fill
-      70ms  3.66% 70.91%       70ms  3.66%  System.SpanHelpers.SequenceEqual(unsigned int8&,unsigned int8&,unsigned int)
+      70ms  3.66% 70.91%       70ms  3.66%  System.SpanHelpers.SequenceEqual
 ```
 
 `top` names the function. `list` names the line:
@@ -111,7 +111,7 @@ slow-v2: 432 ms
 $ go tool pprof -top -nodecount=3 out/slow-v2.cpu.pb.gz
       flat  flat%   sum%        cum   cum%
      110ms 36.54% 36.54%      203ms 67.44%  System.Linq.Enumerable+RangeSelectIterator`2[System.Int32,System.__Canon].Fill
-      28ms  9.30% 45.85%       73ms 24.25%  System.Runtime.CompilerServices.DefaultInterpolatedStringHandler.AppendFormatted(!!0,class System.String)
+      28ms  9.30% 45.85%       73ms 24.25%  System.Runtime.CompilerServices.DefaultInterpolatedStringHandler.AppendFormatted
       26ms  8.64% 54.49%       68ms 22.59%  LogAnalyzerV2.UniqueErrorCodes
 ```
 
@@ -170,7 +170,7 @@ Type: inuse_space
       flat  flat%   sum%        cum   cum%
   309.59MB 98.69% 98.69%   309.59MB 98.69%  [alloc] System.Byte[]
     3.36MB  1.07% 99.76%     3.36MB  1.07%  [alloc] System.Action
-         0     0% 99.76%   313.07MB 99.80%  Job..ctor(bool)
+         0     0% 99.76%   313.07MB 99.80%  Job..ctor
 $ go tool pprof -list 'Job..ctor' out/leak-v0.heap.pb.gz
          0   313.07MB (flat, cum) 99.80% of Total
          .   309.47MB    114:    private readonly byte[] _buffer = new byte[16 * 1024];
@@ -238,7 +238,7 @@ One request takes 65.9 ms (median, no load). Profile the running API for 5 secon
 $ go tool pprof 'http://127.0.0.1:5300/debug/pprof/profile?seconds=5'
 (pprof) top 5
 (pprof) list SearchV0
-ROUTINE ======================== Catalog.SearchV0(class System.String) in .../samples/TuningWeb/Program.cs
+ROUTINE ======================== Catalog.SearchV0 in .../samples/TuningWeb/Program.cs
      622ms     10.50s (flat, cum) 88.83% of Total
      223ms      9.84s     60:        foreach (var p in products.OrderBy(p => p.Name))
      399ms      664ms     62:            if (p.Name.ToLower().Contains(q.ToLower()))
@@ -311,9 +311,9 @@ $ go tool pprof 'http://127.0.0.1:5300/debug/pprof/heap?seconds=10'
   157.05MB 97.48% 97.48%   157.05MB 97.48%  [alloc] System.Byte[]
     3.65MB  2.27% 99.74%     3.65MB  2.27%  [alloc] Node[System.String,System.Byte[]]
 (pprof) list Reports
-ROUTINE ======================== Reports.GetV0(int32,int64) in .../samples/TuningWeb/Program.cs
+ROUTINE ======================== Reports.GetV0 in .../samples/TuningWeb/Program.cs
          .   160.79MB    116:    public static int GetV0(int id, long t) => Cache.GetOrAdd($"report:{id}:{t}", _ => Render(id)).Length;
-ROUTINE ======================== Reports.Render(int32) in .../samples/TuningWeb/Program.cs
+ROUTINE ======================== Reports.Render in .../samples/TuningWeb/Program.cs
          .   156.93MB    130:        var report = new byte[32 * 1024];
 ```
 
