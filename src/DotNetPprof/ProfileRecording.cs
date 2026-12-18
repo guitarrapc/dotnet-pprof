@@ -142,7 +142,7 @@ internal sealed class ProfileRecording
                 using var log = new TraceLog(etlx);
 
                 var result = new Dictionary<ProfileKind, ProfileBuilder>();
-                var lines = new SourceLines();
+                var lines = new SourceLines(_nettrace);
                 foreach (var kind in _kinds)
                     result[kind] = ProfileConverter.Convert(kind, log, lines);
                 var tConverted = _sw.Elapsed;
