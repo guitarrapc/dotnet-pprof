@@ -1,115 +1,131 @@
-# Examples: find it with pprof, fix it, check it
+# Examples: find it with pprof, fix it, check it, repeat
 
-Four typical problems, each found with `go tool pprof`, fixed, and checked again with the same command. Two are slow code, two are memory leaks, in a console app and in an ASP.NET Core API. The code is in [samples/TuningConsole](../samples/TuningConsole/Program.cs) and [samples/TuningWeb](../samples/TuningWeb/Program.cs): each sample has the problem and its fix, and `--fixed` switches to the fix.
+Typical tuning work, done the Go way: write the code, take a profile, let pprof tell you which line costs the most, fix that line, take a profile again to check, and repeat until nothing stands out.
 
-If you are new to the commands, start with [usage.md](usage.md). All output here was recorded on Linux x64 with .NET 10 and Go 1.24, Release builds.
+Each example starts from a careless first version (**v0**) and fixes one thing per step (**v1**, then **v2**, the final version). All versions are in the samples, so you can run and profile each step yourself:
 
-| | Console app | ASP.NET Core |
-|---|---|---|
-| Slow code | [1. A Regex per line and a List used as a set](#1-console-a-regex-per-line-and-a-list-used-as-a-set) (2.8 s → 0.45 s) | [3. ToLower in a search loop](#3-web-tolower-in-a-search-loop) (p50 7.0 ms → 0.9 ms) |
-| Memory leak | [2. An event that keeps every job alive](#2-console-an-event-that-keeps-every-job-alive) (315 MB → 0 MB) | [4. A cache key that never repeats](#4-web-a-cache-key-that-never-repeats) (+4 MB/s → flat) |
+| Example | App | Problem | Video |
+| --- | --- | --- | --- |
+| [1. Slow code](#1-console-slow-code-v0--v1--v2) | console ([samples/TuningConsole](../samples/TuningConsole)) | `List.Contains` as a set, then `new Regex` per line | [console-slow.mp4](videos/console-slow.mp4) |
+| [2. Memory leak](#2-console-memory-leak-v0--v1) | console | jobs stay subscribed to a static event | [console-leak.mp4](videos/console-leak.mp4) |
+| [3. Slow endpoint](#3-aspnet-core-slow-endpoint-v0--v1--v2) | ASP.NET Core ([samples/TuningWeb](../samples/TuningWeb)) | sort on every request, then `ToLower` per item | [web-slow.mp4](videos/web-slow.mp4) |
+| [4. Memory leak](#4-aspnet-core-memory-leak-v0--v1) | ASP.NET Core | cache key that never repeats | [web-leak.mp4](videos/web-leak.mp4) |
 
-The loop is the same every time, and the same as in Go:
+The videos (2 to 3 minutes each, captions in Japanese) show the whole loop: the code of each version, the run, `go tool pprof` top and list, the flame graph and source view in the web UI, and why the next change follows from what pprof showed.
 
-1. See the symptom: a time, a latency, a heap that only grows.
-2. Record a profile while the symptom happens: `cpu` for slow code, `heap` for a leak.
-3. `top` and the flame graph point to a function; `peek` shows who calls it and what it calls.
-4. Read that function, fix it, and record the same profile again.
+You need the .NET SDK and Go (for `go tool pprof`). Numbers below are from a Linux x64 container; yours will differ, the shape will not.
 
-## 1. Console: a Regex per line and a List used as a set
+## 1. Console: slow code (v0 → v1 → v2)
 
-The app collects the unique error codes of 200,000 log lines. The whole program is profiled with one line:
+[![Console slow code, v0 → v1 → v2](images/video-console-slow.png)](videos/console-slow.mp4)
+
+The app collects the distinct error codes from 200,000 log lines. The whole program is wrapped in one `Pprof.Start`, so every run writes a CPU, allocation and heap profile:
 
 ```csharp
 using (Pprof.Start(new() { Cpu = $"out/{name}.cpu.pb.gz", Allocs = $"out/{name}.allocs.pb.gz", Heap = $"out/{name}.heap.pb.gz" }))
 {
-    // ... the work ...
+    ...
 }
 ```
 
-**Symptom**: 2.8 seconds.
+### v0: the careless version
+
+```csharp
+public static List<string> UniqueErrorCodes(string[] lines)
+{
+    var codes = new List<string>();
+    foreach (var line in lines)
+    {
+        var match = new Regex(@"\[(E\d+)\]").Match(line);
+        if (match.Success && !codes.Contains(match.Groups[1].Value))
+            codes.Add(match.Groups[1].Value);
+    }
+    return codes;
+}
+```
 
 ```console
-$ dotnet run -c Release -- slow
+$ cd samples/TuningConsole
+$ dotnet run -c Release -- slow v0
 5000 unique error codes in 200,000 lines
-slow: 2780 ms
-```
-
-**Profile**: `go tool pprof -top out/slow.cpu.pb.gz`
-
-```console
-Duration: 3.02s, Total samples = 1989ms (65.94%)
+slow-v0: 2604 ms
+$ go tool pprof -top -nodecount=3 out/slow-v0.cpu.pb.gz
       flat  flat%   sum%        cum   cum%
-    1195ms 60.08% 60.08%     1745ms 87.73%  LogAnalyzer.UniqueErrorCodes
-     117ms  5.88% 65.96%      199ms 10.01%  System.Linq.Enumerable+RangeSelectIterator`2[...].Fill
-      72ms  3.62% 69.58%       72ms  3.62%  System.SpanHelpers.SequenceEqual(...)
-      63ms  3.17% 72.75%       67ms  3.37%  System.Text.RegularExpressions.RegexInterpreter.TryMatchAtCurrentPosition
-      42ms  2.11% 74.86%      131ms  6.59%  System.Collections.Generic.EqualityComparer`1[System.__Canon].IndexOf
-      41ms  2.06% 76.92%      116ms  5.83%  System.Text.RegularExpressions.RegexParser.ScanRegex()
-      ...
+    1175ms 61.49% 61.49%     1659ms 86.81%  LogAnalyzerV0.UniqueErrorCodes
+     110ms  5.76% 67.24%      200ms 10.47%  System.Linq.Enumerable+RangeSelectIterator`2[System.Int32,System.__Canon].Fill
+      70ms  3.66% 70.91%       70ms  3.66%  System.SpanHelpers.SequenceEqual(unsigned int8&,unsigned int8&,unsigned int)
 ```
 
-![CPU flame graph: LogAnalyzer.UniqueErrorCodes takes most of the time](images/console-slow-flamegraph.png)
-
-88% of the time is in `LogAnalyzer.UniqueErrorCodes`. `peek` shows what it calls:
+`top` names the function. `list` names the line:
 
 ```console
-$ go tool pprof -peek 'LogAnalyzer.UniqueErrorCodes' out/slow.cpu.pb.gz
-      flat  flat%   sum%        cum   cum%   calls calls% + context
-----------------------------------------------------------+-------------
-                                            1745ms   100% |   Program.<Main>$(class System.String[])
-    1195ms 60.08% 60.08%     1745ms 87.73%                | LogAnalyzer.UniqueErrorCodes
-                                             299ms 17.13% |   System.Text.RegularExpressions.Regex..ctor(...)
-                                             157ms  9.00% |   System.Collections.Generic.List`1[System.__Canon].Contains
-                                              81ms  4.64% |   System.Text.RegularExpressions.Regex.RunSingleMatch(...)
+$ go tool pprof -list LogAnalyzerV0.UniqueErrorCodes out/slow-v0.cpu.pb.gz
+ROUTINE ======================== LogAnalyzerV0.UniqueErrorCodes in .../samples/TuningConsole/Program.cs
+     1.18s      1.66s (flat, cum) 86.81% of Total
+         .          .     59:        var codes = new List<string>();
+       2ms        2ms     60:        foreach (var line in lines)
+         .          .     61:        {
+       7ms      328ms     62:            var match = new Regex(@"\[(E\d+)\]").Match(line);
+     1.17s      1.33s     63:            if (match.Success && !codes.Contains(match.Groups[1].Value))
 ```
 
-- `Regex..ctor` (with `RegexParser` and `RegexWriter` under it): a Regex is parsed and built again for every line.
-- `List.Contains`, `IndexOf`, `SequenceEqual`: a linear search through the codes found so far, for every line. Most of the 60% `flat` is this loop too: the JIT inlined `List.Contains` into the caller in Release, so its time shows as the caller's own (see [Known limitations](../README.md#known-limitations)).
+Line 63 takes 1.33 s: `List.Contains` compares with every code found so far, up to 5,000 per line. Fix the biggest one first.
 
-**Fix**: build the Regex once (here at compile time with `[GeneratedRegex]`), and use a `HashSet` for the set.
+### v1: a HashSet
 
 ```diff
--    public static List<string> UniqueErrorCodes(string[] lines)
-+    [GeneratedRegex(@"\[(E\d+)\]")]
-+    private static partial Regex ErrorCode();
-+
-+    public static HashSet<string> UniqueErrorCodes(string[] lines)
-     {
 -        var codes = new List<string>();
 +        var codes = new HashSet<string>();
          foreach (var line in lines)
          {
--            var match = new Regex(@"\[(E\d+)\]").Match(line);
+             var match = new Regex(@"\[(E\d+)\]").Match(line);
 -            if (match.Success && !codes.Contains(match.Groups[1].Value))
--                codes.Add(match.Groups[1].Value);
-+            var match = ErrorCode().Match(line);
 +            if (match.Success)
-+                codes.Add(match.Groups[1].Value);
-         }
+                 codes.Add(match.Groups[1].Value);
 ```
-
-**Check**: 2780 ms → 448 ms.
 
 ```console
-$ dotnet run -c Release -- slow --fixed
-5000 unique error codes in 200,000 lines
-slow-fixed: 448 ms
-$ go tool pprof -top out/slow-fixed.cpu.pb.gz
-Duration: 708.21ms, Total samples = 314ms (44.34%)
-      flat  flat%   sum%        cum   cum%
-     118ms 37.58% 37.58%      200ms 63.69%  System.Linq.Enumerable+RangeSelectIterator`2[...].Fill
-      31ms  9.87% 47.45%       69ms 21.97%  System.Runtime.CompilerServices.DefaultInterpolatedStringHandler.AppendFormatted(...)
-      29ms  9.24% 56.69%       82ms 26.11%  LogAnalyzerFixed.UniqueErrorCodes
+$ dotnet run -c Release -- slow v1
+slow-v1: 1380 ms
+$ go tool pprof -list LogAnalyzerV1.UniqueErrorCodes out/slow-v1.cpu.pb.gz
+      49ms      606ms (flat, cum) 71.21% of Total
+         .        1ms     75:        var codes = new HashSet<string>();
+       6ms      540ms     78:            var match = new Regex(@"\[(E\d+)\]").Match(line);
+      43ms       65ms     80:                codes.Add(match.Groups[1].Value);
 ```
 
-The biggest part is now `LogFile.Generate`, which only makes the test data. The analysis itself is 82 ms.
+Twice as fast. Now line 78 is the biggest: `new Regex` parses and builds the pattern again for every line. In the flame graph it is the wide `Regex..ctor` tower (RegexParser, RegexWriter).
 
-![CPU flame graph after the fix: test data generation is now the biggest part](images/console-slow-fixed-flamegraph.png)
+### v2 (final): build the Regex once
 
-## 2. Console: an event that keeps every job alive
+```csharp
+[GeneratedRegex(@"\[(E\d+)\]")]
+private static partial Regex ErrorCode();
+...
+            var match = ErrorCode().Match(line);
+```
 
-The app runs 20,000 jobs. Each job has a 16 KB buffer and subscribes to a static event:
+```console
+$ dotnet run -c Release -- slow v2
+slow-v2: 432 ms
+$ go tool pprof -top -nodecount=3 out/slow-v2.cpu.pb.gz
+      flat  flat%   sum%        cum   cum%
+     110ms 36.54% 36.54%      203ms 67.44%  System.Linq.Enumerable+RangeSelectIterator`2[System.Int32,System.__Canon].Fill
+      28ms  9.30% 45.85%       73ms 24.25%  System.Runtime.CompilerServices.DefaultInterpolatedStringHandler.AppendFormatted(!!0,class System.String)
+      26ms  8.64% 54.49%       68ms 22.59%  LogAnalyzerV2.UniqueErrorCodes
+```
+
+The analysis is down to 68 ms; most of what is left is generating the test data (`LogFile.Generate`). Nothing in the analysis stands out any more, so this is done: 2,604 ms → 1,380 ms → 432 ms.
+
+## 2. Console: memory leak (v0 → v1)
+
+[![Console memory leak, v0 → v1](images/video-console-leak.png)](videos/console-leak.mp4)
+
+The app runs 20,000 jobs. Each job has a 16 KB buffer and is disposed when done, so the heap should stay flat.
+
+### v0: the careless version
+
+Shortened from the sample:
 
 ```csharp
 static class Settings
@@ -121,188 +137,212 @@ sealed class Job : IDisposable
 {
     private readonly byte[] _buffer = new byte[16 * 1024];
 
-    public Job(bool unsubscribeOnDispose)
+    public Job(bool unsubscribe)
     {
-        _unsubscribeOnDispose = unsubscribeOnDispose;
         Settings.Changed += OnSettingsChanged;
     }
-    ...
+
+    public void Dispose() { }
+}
+
+for (var i = 1; i <= jobs; i++)
+{
+    using var job = new Job(unsubscribe);
+    sum += job.Run(i);
 }
 ```
 
-**Symptom**: the heap grows with every job, after a full GC too.
+The symptom: the heap only grows.
 
 ```console
-$ dotnet run -c Release -- leak
+$ dotnet run -c Release -- leak v0
 jobs= 5,000  heap=  79 MB
 jobs=10,000  heap= 157 MB
 jobs=15,000  heap= 236 MB
 jobs=20,000  heap= 315 MB
 ```
 
-**Why the allocation profile is not enough**: `allocs` shows what was allocated, not what is still alive. The leaking version and the fixed version allocate exactly the same, so their `allocs` profiles look the same (317.88 MB and 317.18 MB, both 97% `byte[]`). Go answers this question with the heap profile, and so does dotnet-pprof.
-
-**Profile**: `go tool pprof -top out/leak.heap.pb.gz`. The heap profile shows the sampled allocations of the recording that are still alive at its end, after a full GC (`inuse_space`, the default view):
+The heap profile has what was allocated while recording and is still alive after the full GC at the end (see [About the heap profile](#about-the-heap-profile)), with the stack that allocated it:
 
 ```console
-dotnet-pprof heap: sampled=2937 alive=2896 after_last_full_gc=1 full_gcs=5
+$ go tool pprof -top -nodecount=3 out/leak-v0.heap.pb.gz
 Type: inuse_space
-Duration: 499.20ms, Total samples = 313.73MB
       flat  flat%   sum%        cum   cum%
-  309.82MB 98.76% 98.76%   309.82MB 98.76%  [alloc] System.Byte[]
-    3.25MB  1.04% 99.79%     3.25MB  1.04%  [alloc] System.Action
-         0     0% 99.79%   156.28MB 49.81%  Job..ctor(bool)
-         0     0% 99.79%   313.21MB 99.83%  JobRunner.Run(int32,bool)
+  309.59MB 98.69% 98.69%   309.59MB 98.69%  [alloc] System.Byte[]
+    3.36MB  1.07% 99.76%     3.36MB  1.07%  [alloc] System.Action
+         0     0% 99.76%   313.07MB 99.80%  Job..ctor(bool)
+$ go tool pprof -list 'Job..ctor' out/leak-v0.heap.pb.gz
+         0   313.07MB (flat, cum) 99.80% of Total
+         .   309.47MB    114:    private readonly byte[] _buffer = new byte[16 * 1024];
+         .     3.61MB    122:        Settings.Changed += OnSettingsChanged;
 ```
 
-![Heap flame graph: every byte[] allocated for the jobs is still alive](images/console-leak-heap-flamegraph.png)
+20,000 jobs × 16 KB ≈ 310 MB: not one disposed job's buffer was freed. The delegates made on line 122 are alive too. The static event holds every subscribed job, and nobody unsubscribes.
 
-314 MB of what the jobs allocated is still alive: the job buffers (`byte[]`, allocated in `Job..ctor`; half of the samples show directly under `JobRunner.Run` because the JIT inlined the constructor there) and the event's delegates (`System.Action`). So the jobs themselves are alive when they should be garbage. The heap profile says *what* stays alive and *where it was allocated*. *Who holds it* is the next question: here the only reference from outside the job is `Settings.Changed += OnSettingsChanged`, a static event that holds a delegate to every job. (For a reference chain you cannot guess from the code, `dotnet-gcdump` shows the roots.)
+The heap profile tells you *what* stays alive and *where it was allocated*. To see *who holds it* (the path from a GC root), take a heap dump with `dotnet-gcdump`.
 
-**Fix**: unsubscribe when the job is done (in the sample, `--fixed` turns this on).
+### v1: unsubscribe in Dispose
 
 ```diff
      public void Dispose()
      {
--        // (nothing)
 +        Settings.Changed -= OnSettingsChanged;
      }
 ```
 
-**Check**: 315 MB → 0 MB, and the heap profile is empty apart from the profiler's own buffers.
-
 ```console
-$ dotnet run -c Release -- leak --fixed
+$ dotnet run -c Release -- leak v1
 jobs= 5,000  heap=   0 MB
-jobs=10,000  heap=   0 MB
-jobs=15,000  heap=   0 MB
+...
 jobs=20,000  heap=   0 MB
-$ go tool pprof -top out/leak-fixed.heap.pb.gz
-dotnet-pprof heap: sampled=2927 alive=2 after_last_full_gc=1 full_gcs=9
-Duration: 312.16ms, Total samples = 229.67kB
+$ go tool pprof -top out/leak-v1.heap.pb.gz
+dotnet-pprof heap: sampled=2926 alive=1 after_last_full_gc=1 full_gcs=9
+Duration: 295.12ms, Total samples = 128.02kB
 ```
 
-## 3. Web: ToLower in a search loop
+No `Job` in the heap profile any more. Done.
 
-`GET /search?q=...` searches 50,000 product names:
+## 3. ASP.NET Core: slow endpoint (v0 → v1 → v2)
+
+[![ASP.NET Core slow endpoint, v0 → v1 → v2](images/video-web-slow.png)](videos/web-slow.mp4)
+
+`GET /search?q=...` searches 50,000 products by name and returns the first 20 in name order. The API has `app.MapPprof()`, so you profile it while it runs, under load, with nothing else installed. The version is chosen at start, like deploying a fix:
+
+```console
+$ cd samples/TuningWeb
+$ ASPNETCORE_URLS=http://127.0.0.1:5300 dotnet run -c Release -- --search v0
+$ ../../docs/tapes/load-tuning.sh 40 &     # another terminal: 4 clients searching, 2 asking for reports
+```
+
+### v0: the careless version
 
 ```csharp
-public Product[] Search(string q) =>
-    products.Where(p => p.Name.ToLower().Contains(q.ToLower())).Take(20).ToArray();
-```
-
-**Symptom**: 7 ms per request with no other load (p50 7.0 ms, p90 8.6 ms).
-
-**Profile**: while the API is under load ([docs/tapes/load-tuning.sh](tapes/load-tuning.sh) sends search and report requests), record 5 seconds of CPU:
-
-```console
-$ go tool pprof -http=: 'http://127.0.0.1:5300/debug/pprof/profile?seconds=5'
-```
-
-![CPU flame graph of the API: Catalog.Search and TextInfo.ChangeCaseCommon (ToLower)](images/web-slow-flamegraph.png)
-
-```console
-(pprof) top 4
-      flat  flat%   sum%        cum   cum%
-    1038ms 21.14% 21.14%     1296ms 26.40%  System.Globalization.TextInfo.ChangeCaseCommon(class System.String)
-     933ms 19.01% 40.15%     2364ms 48.16%  Catalog.Search(class System.String)
-     731ms 14.89% 55.04%     1017ms 20.72%  System.Threading.LowLevelLifoSemaphore.Wait(int32,bool)
-     666ms 13.57% 68.61%      666ms 13.57%  ?
-```
-
-Half of the CPU time is `Catalog.Search`, and half of that is `TextInfo.ChangeCaseCommon`: `ToLower()`, which makes a new string for every product (and for `q`) on every request. The allocation profile (`/debug/pprof/allocs`) shows the same thing from the other side: `[alloc] System.String` under `Catalog.Search`.
-
-**Fix**: compare without changing the case of a copy.
-
-```diff
- public Product[] Search(string q) =>
--    products.Where(p => p.Name.ToLower().Contains(q.ToLower())).Take(20).ToArray();
-+    products.Where(p => p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)).Take(20).ToArray();
-```
-
-**Check**: p50 7.0 ms → 0.9 ms (p90 8.6 ms → 1.0 ms). Under the same load, the search is now 20% of the CPU samples instead of 48%, and `ChangeCaseCommon` is gone:
-
-```console
-      flat  flat%   sum%        cum   cum%
-     646ms 26.54% 26.54%      951ms 39.07%  System.Threading.LowLevelLifoSemaphore.Wait(int32,bool)
-     373ms 15.32% 41.87%      374ms 15.37%  ?
-     305ms 12.53% 54.40%      305ms 12.53%  System.Threading.LowLevelLifoSemaphore.WaitForSignal(int32)
-     278ms 11.42% 65.82%      478ms 19.64%  Catalog.SearchFixed(class System.String)
-      90ms  3.70% 80.69%      160ms  6.57%  System.Globalization.Ordinal.IndexOfOrdinalIgnoreCase
-```
-
-![CPU flame graph after the fix](images/web-slow-fixed-flamegraph.png)
-
-`?` is code without a managed method name (native code of the runtime). `LowLevelLifoSemaphore.Wait` is the thread pool waiting for work.
-
-## 4. Web: a cache key that never repeats
-
-`GET /report?id=...&t=...` caches rendered reports (32 KB each). The client adds a timestamp `t`, and the cache key includes it:
-
-```csharp
-static class Reports
+public Product[] SearchV0(string q)
 {
-    private static readonly ConcurrentDictionary<string, byte[]> Cache = new();
-
-    public static int Get(int id, long t) => Cache.GetOrAdd($"report:{id}:{t}", _ => Render(id)).Length;
+    var results = new List<Product>();
+    foreach (var p in products.OrderBy(p => p.Name))
+    {
+        if (p.Name.ToLower().Contains(q.ToLower()))
+        {
+            results.Add(p);
+            if (results.Count == 20) break;
+        }
+    }
+    return results.ToArray();
 }
 ```
 
-**Symptom**: the heap only grows. The sample has a `/stats` endpoint; in a real service, look at your metrics or `dotnet-counters`.
-
-**Profile**: record the heap for 10 seconds. What was allocated in those 10 seconds and is still alive at the end is what the app keeps:
+One request takes 65.9 ms (median, no load). Profile the running API for 5 seconds:
 
 ```console
-$ go tool pprof 'http://127.0.0.1:5300/debug/pprof/heap?seconds=10'
+$ go tool pprof 'http://127.0.0.1:5300/debug/pprof/profile?seconds=5'
+(pprof) top 5
+(pprof) list SearchV0
+ROUTINE ======================== Catalog.SearchV0(class System.String) in .../samples/TuningWeb/Program.cs
+     622ms     10.50s (flat, cum) 88.83% of Total
+     223ms      9.84s     60:        foreach (var p in products.OrderBy(p => p.Name))
+     399ms      664ms     62:            if (p.Name.ToLower().Contains(q.ToLower()))
 ```
 
-![curl /stats twice, then go tool pprof on /debug/pprof/heap, top and peek](images/web-leak.gif)
+`top` is full of `ArraySortHelper.IntroSort`, and `list` puts 9.84 s of 10.50 s on the `foreach` line: `OrderBy` sorts all 50,000 products on every request, to return 20. In the web UI (`go tool pprof -http=: <URL>`) the flame graph shows the same as a wide `Sort` tower under `SearchV0`; type `Sort` in the search box to highlight it.
 
-```console
-{"heapMB":33,"gen2Collections":2,"cachedReports":813}
-{"heapMB":53,"gen2Collections":2,"cachedReports":1361}
-...
-dotnet-pprof heap: sampled=53842 alive=323 after_last_full_gc=129 full_gcs=1
-Type: inuse_space
-Duration: 10.32s, Total samples = 36.58MB
-(pprof) top 4
-      flat  flat%   sum%        cum   cum%
-   34.39MB 94.01% 94.01%    34.39MB 94.01%  [alloc] System.Byte[]
-    1.12MB  3.06% 97.07%     1.12MB  3.06%  [alloc] Node[System.String,System.Byte[]]
-    0.20MB  0.56% 97.62%     0.20MB  0.56%  [alloc] System.String
-(pprof) peek Reports.Get
-         0     0%     0%    35.54MB 97.16%                | Reports.Get(int32,int64)
-                                           34.26MB 96.41% |   [alloc] System.Byte[]
-                                            1.12MB  3.15% |   [alloc] Node[System.String,System.Byte[]]
-                                            0.16MB  0.44% |   System.Collections.Concurrent.ConcurrentDictionary`2[...].GrowTable
-```
-
-![Heap flame graph: Reports.Get keeps the byte[] and the dictionary nodes](images/web-leak-heap-flamegraph.png)
-
-In 10 seconds the API kept 36 MB, and 97% of it was allocated by `Reports.Get`: the rendered reports (`byte[]`) and the dictionary's entries (`Node[String, Byte[]]`). The search allocated far more in the same 10 seconds (53,842 samples in total, about 5 GB), but none of it is alive: only what is kept shows here.
-
-**Fix**: the key is what the report depends on (`id`), and the cache has a size limit.
+### v1: sort once
 
 ```diff
--    public static int Get(int id, long t) => Cache.GetOrAdd($"report:{id}:{t}", _ => Render(id)).Length;
-+    public static int Get(IMemoryCache cache, int id) =>
-+        cache.GetOrCreate($"report:{id}", entry =>
-+        {
-+            entry.Size = 1;   // builder.Services.AddMemoryCache(o => o.SizeLimit = 1_000);
-+            return Reports.Render(id);
-+        })!.Length;
++    private Product[]? _byName;
++    private Product[] ByName => _byName ??= products.OrderBy(p => p.Name).ToArray();
+...
+-        foreach (var p in products.OrderBy(p => p.Name))
++        foreach (var p in ByName)
 ```
 
-**Check**: under the same load, the heap stays at 9 MB, and the heap profile has only the profiler's own buffers:
+Restart with `--search v1`: 65.9 ms → 6.6 ms. Profile again:
 
 ```console
-{"heapMB":9,"gen2Collections":0,"cachedReports":0}
-{"heapMB":9,"gen2Collections":0,"cachedReports":0}
-{"heapMB":9,"gen2Collections":1,"cachedReports":0}
-$ go tool pprof -top 'http://127.0.0.1:5300/debug/pprof/heap?seconds=10'
-dotnet-pprof heap: sampled=554 alive=3 after_last_full_gc=3 full_gcs=2
-Duration: 10.23s, Total samples = 332.24kB
+(pprof) list SearchV1
+     492ms      2.88s (flat, cum) 47.96% of Total
+     489ms      2.88s     82:            if (p.Name.ToLower().Contains(q.ToLower()))
 ```
+
+Now the `ToLower` line: two new strings per product per request (`TextInfo.ChangeCaseCommon` in the flame graph, about 40% of the CPU).
+
+### v2 (final): compare without copying
+
+```diff
+-            if (p.Name.ToLower().Contains(q.ToLower()))
++            if (p.Name.Contains(q, StringComparison.OrdinalIgnoreCase))
+```
+
+Restart with `--search v2`: 1.9 ms per request, and the search no longer shows up in `top`; what is left is Kestrel and the JSON response. 65.9 ms → 6.6 ms → 1.9 ms, done.
+
+### Why `[MethodImpl(MethodImplOptions.NoInlining)]` in the sample?
+
+The search methods in the sample have it, with a comment. Under load the JIT recompiles hot code with Dynamic PGO and may inline a small method into its caller (here, the endpoint lambda). An inlined method has no frame of its own, so its time shows up in the caller and `list SearchV0` finds nothing. That is how .NET works, not something dotnet-pprof can undo (Go's pprof shows inlined frames because Go's compiler records them; .NET's runtime does not report them). In your own code, look at the caller when a method you expected is missing, or add `NoInlining` while you investigate.
+
+## 4. ASP.NET Core: memory leak (v0 → v1)
+
+[![ASP.NET Core memory leak, v0 → v1](images/video-web-leak.png)](videos/web-leak.mp4)
+
+`GET /report?id=...&t=...` renders a 32 KB report and caches it. `GET /stats` shows the symptom.
+
+### v0: the careless version
+
+```csharp
+private static readonly ConcurrentDictionary<string, byte[]> Cache = new();
+
+public static int GetV0(int id, long t) => Cache.GetOrAdd($"report:{id}:{t}", _ => Render(id)).Length;
+
+public static byte[] Render(int id)
+{
+    var report = new byte[32 * 1024];
+    Random.Shared.NextBytes(report);
+    return report;
+}
+```
+
+```console
+$ curl -s 127.0.0.1:5300/stats
+{"heapMB":121,"gen2Collections":1,"cachedReports":3785}
+$ curl -s 127.0.0.1:5300/stats
+{"heapMB":249,"gen2Collections":2,"cachedReports":6136}
+$ go tool pprof 'http://127.0.0.1:5300/debug/pprof/heap?seconds=10'
+(pprof) top 3
+      flat  flat%   sum%        cum   cum%
+  157.05MB 97.48% 97.48%   157.05MB 97.48%  [alloc] System.Byte[]
+    3.65MB  2.27% 99.74%     3.65MB  2.27%  [alloc] Node[System.String,System.Byte[]]
+(pprof) list Reports
+ROUTINE ======================== Reports.GetV0(int32,int64) in .../samples/TuningWeb/Program.cs
+         .   160.79MB    116:    public static int GetV0(int id, long t) => Cache.GetOrAdd($"report:{id}:{t}", _ => Render(id)).Length;
+ROUTINE ======================== Reports.Render(int32) in .../samples/TuningWeb/Program.cs
+         .   156.93MB    130:        var report = new byte[32 * 1024];
+```
+
+Of the reports rendered in those 10 seconds, about 157 MB are still alive after a full GC, all allocated on line 130 and called from `GetV0` on line 116. The cache key contains the client's timestamp `t`, so no request ever hits the cache, every request adds an entry, and the dictionary never removes one.
+
+### v1: key by what the report depends on, and bound the cache
+
+```diff
++builder.Services.AddMemoryCache(o => o.SizeLimit = 1_000);
+...
+-public static int GetV0(int id, long t) => Cache.GetOrAdd($"report:{id}:{t}", _ => Render(id)).Length;
++public static int GetV1(IMemoryCache cache, int id) =>
++    cache.GetOrCreate($"report:{id}", entry =>
++    {
++        entry.Size = 1;
++        return Render(id);
++    })!.Length;
+```
+
+Restart with `--report v1`:
+
+```console
+$ curl -s 127.0.0.1:5300/stats
+{"heapMB":17,"gen2Collections":2,"cachedReports":100}
+$ go tool pprof -top 'http://127.0.0.1:5300/debug/pprof/heap?seconds=10'
+Duration: 10.18s, Total samples = 544.09kB
+```
+
+100 cached reports (one per id), and the reports are gone from the heap profile. Done.
 
 ## About the heap profile
 
@@ -312,13 +352,15 @@ Duration: 10.23s, Total samples = 332.24kB
 - The profile also has `alloc_space` and `alloc_objects` (SAMPLE menu, or `-sample_index=alloc_space`): everything sampled in the window, alive or not.
 - In-process only: `Pprof.Start(new() { Heap = "heap.pb.gz" })` and `/debug/pprof/heap`. Not for BenchmarkDotNet.
 
-## Recording these images again
+## Source lines
+
+`list` and the web UI's source view need line numbers. dotnet-pprof reads them from the app's portable PDB (the default for SDK-style projects) next to the DLL, through the JIT's IL-to-native maps. Without a PDB, frames still have function names, but no lines.
+
+## Recording the videos again
+
+The videos are made by scripts in [docs/video](video): they build the solution, run each version, record the terminal with [VHS](https://github.com/charmbracelet/vhs) and the web UI with Playwright, and put it together with ffmpeg. The numbers in the captions come from the runs.
 
 ```console
-$ dotnet build -c Release
-$ (cd samples/TuningConsole && dotnet run -c Release -- slow)        # and: slow --fixed, leak, leak --fixed
-$ (cd samples/TuningWeb && ASPNETCORE_URLS=http://127.0.0.1:5300 dotnet run -c Release)   # add -- --fixed for the fix
-$ docs/tapes/load-tuning.sh 40 &
-$ go tool pprof -http=: 'http://127.0.0.1:5300/debug/pprof/profile?seconds=5'
-$ vhs docs/tapes/web-leak.tape   # starts the web sample and the load itself
+$ npm install -g playwright      # and: vhs, ttyd, ffmpeg, a CJK font for the captions
+$ NODE_PATH=$(npm root -g) node docs/video/console-slow.mjs   # also: console-leak, web-slow, web-leak
 ```

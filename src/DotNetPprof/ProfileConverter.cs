@@ -46,7 +46,7 @@ internal static class ProfileConverter
             stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1;
             if (!wall && System.Convert.ToInt32(raw ?? 0) != 2) continue;
 
-            var stack = Stack(b, lines, ev.CallStack(), leaf: null);
+            var stack = Stack(b, lines, ev.CallStack(), leaf: null, sampledIP: true);
             if (stack.Length == 0) continue;
             b.AddSample(stack, [1, SampleIntervalNanos], [("thread", null, ev.ThreadID), ("thread_state", state, 0)]);
         }
@@ -113,12 +113,16 @@ internal static class ProfileConverter
     }
 
     /// <summary>Turns a TraceEvent call stack into pprof location ids, leaf first.</summary>
-    internal static ulong[] Stack(ProfileBuilder b, SourceLines lines, TraceCallStack? callStack, string? leaf)
+    /// <param name="sampledIP">
+    /// The first frame is the interrupted instruction (CPU samples). Otherwise every frame is a return address:
+    /// the event was fired from inside a call (allocation, contention).
+    /// </param>
+    internal static ulong[] Stack(ProfileBuilder b, SourceLines lines, TraceCallStack? callStack, string? leaf, bool sampledIP = false)
     {
         var ids = new List<ulong>(64);
         if (leaf is not null) ids.Add(b.Location(leaf));
         var atLeaf = true;
-        var first = true;
+        var first = sampledIP;
         for (var frame = callStack; frame is not null; frame = frame.Caller, first = false)
         {
             var address = frame.CodeAddress;
@@ -133,7 +137,7 @@ internal static class ProfileConverter
                 continue;
             atLeaf = false;
 
-            var (file, line) = lines.Get(address, caller: !first); // only the first frame is not a return address
+            var (file, line) = lines.Get(address, caller: !first);
             ids.Add(b.Location(name, file ?? module, line));
         }
         return ids.Count == (leaf is null ? 0 : 1) ? [] : ids.ToArray();

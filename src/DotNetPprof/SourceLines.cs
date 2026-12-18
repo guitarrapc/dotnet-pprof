@@ -128,7 +128,10 @@ internal sealed class SourceLines
                 var offset = (int)(address - c.Start);
                 var i = Array.BinarySearch(c.Native, offset);
                 if (i < 0) i = ~i - 1;
-                return i < 0 ? -1 : c.IL[i]; // -1 no mapping, -2 prolog, -3 epilog
+                // Special offsets: -1 no mapping, -2 prolog, -3 epilog. Use the IL before them; optimized code
+                // can start the method body inside what the map calls the prolog, so that counts as IL 0.
+                while (i >= 0 && c.IL[i] < 0 && c.IL[i] != -2) i--;
+                return i < 0 ? -1 : Math.Max(c.IL[i], 0);
             }
         }
         return -1;

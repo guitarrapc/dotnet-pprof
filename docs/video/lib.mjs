@@ -63,11 +63,12 @@ export async function captionBar(browser, file, text) {
 }
 
 /** Lines [from, to] of a source file, with marks: { line: { cls: 'hot'|'warm'|'new', note } }. */
-export function codeBlock(file, from, to, marks = {}) {
+export function codeBlock(file, from, to, marks = {}, { comments = true } = {}) {
   const src = fs.readFileSync(path.join(root, file), 'utf8').split('\n');
   let html = '<div class="code">';
   for (let n = from; n <= to; n++) {
     const m = marks[n];
+    if (!comments && /^\s*(\/\/|\[MethodImpl)/.test(src[n - 1])) continue;
     html += `<div class="line ${m?.cls ?? ''}"><span class="n">${n}</span><span class="t">${esc(src[n - 1] ?? '')}</span>${m?.note ? `<span class="note">${esc(m.note)}</span>` : ''}</div>`;
   }
   return html + '</div>';

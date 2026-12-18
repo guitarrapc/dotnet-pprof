@@ -30,11 +30,11 @@ app.MapGet("/report", (int id, long t, IMemoryCache cache) =>
     reportVersion == "v0" ? Reports.GetV0(id, t) : Reports.GetV1(cache, id));
 
 // The symptom of a leak: the heap only grows.
-app.MapGet("/stats", () => new
+app.MapGet("/stats", (IMemoryCache cache) => new
 {
     heapMB = GC.GetGCMemoryInfo().HeapSizeBytes / 1024 / 1024,
     gen2Collections = GC.CollectionCount(2),
-    cachedReports = Reports.Count,
+    cachedReports = reportVersion == "v0" ? Reports.Count : ((MemoryCache)cache).Count,
 });
 
 app.Run();
@@ -124,6 +124,7 @@ static class Reports
             return Render(id);
         })!.Length;
 
+    [MethodImpl(MethodImplOptions.NoInlining)] // keep it as its own frame in profiles, see docs/examples.md
     public static byte[] Render(int id)
     {
         var report = new byte[32 * 1024];

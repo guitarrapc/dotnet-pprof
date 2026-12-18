@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using DotNetPprof;
 
@@ -113,6 +114,7 @@ sealed class Job : IDisposable
     private readonly byte[] _buffer = new byte[16 * 1024];
     private readonly bool _unsubscribe;
 
+    [MethodImpl(MethodImplOptions.NoInlining)] // keep it as its own frame in profiles, see docs/examples.md
     public Job(bool unsubscribe)
     {
         _unsubscribe = unsubscribe;

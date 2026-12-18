@@ -46,10 +46,11 @@ for (const v of ['v0', 'v1', 'v2']) {
   } finally { stop(); }
   await new Promise(r => setTimeout(r, 1500));
 }
-const sortPct = cumPercent(steps.v0.profile, 'EnumerableSorter');
+const sortPct = cumPercent(steps.v0.profile, 'ArraySortHelper');
 const lowerPct = cumPercent(steps.v1.profile, 'ChangeCaseCommon');
-const whereLine = lineOf('.Where(p => p.Name.ToLower()', range.v1[0]);
+const whereLine = lineOf('p.Name.ToLower().Contains', range.v1[0]);
 const v1Lines = listTimes(steps.v1.profile, 'SearchV1');
+const v0Lines = listTimes(steps.v0.profile, 'SearchV0');
 console.log(Object.fromEntries(Object.entries(steps).map(([k, s]) => [k, s.latency])), { sortPct, lowerPct, v1Lines });
 
 const browser = await chromium.launch();
@@ -72,13 +73,13 @@ await card(browser, png('title'), `
 await card(browser, png('code-v0'), `
   <span class="tag">v0: 雑な実装</span>
   <h2>GET /search?q=… : 50,000 件の商品から名前で検索して、名前順に 20 件返す</h2>
-  ${codeBlock(src, mapLine, mapLine + 5)}
+  ${codeBlock(src, mapLine, mapLine)}
   ${codeBlock(src, range.v0[0] + 1, range.v0[1])}`,
   `v0: 1リクエスト ${ms('v0')} (負荷なしの中央値)`);
 await card(browser, png('why-v0'), `
   <span class="tag">分析 (v0)</span>
-  <h2>CPU の ${sortPct}% が並べ替え (EnumerableSorter.Sort → IntroSort)</h2>
-  ${codeBlock(src, range.v0[0] + 1, range.v0[1], { [lineOf('.OrderBy(p => p.Name)', range.v0[0])]: { cls: 'hot', note: `${sortPct}%` } })}
+  <h2>CPU の ${sortPct}% が並べ替え (ArraySortHelper.Sort → IntroSort)、場所は foreach の行</h2>
+  ${codeBlock(src, range.v0[0] + 1, range.v0[1], { [lineOf('.OrderBy(p => p.Name)', range.v0[0])]: { cls: 'hot', note: v0Lines[lineOf('.OrderBy(p => p.Name)', range.v0[0])] ?? `${sortPct}%` } })}
   <div class="text">リクエストのたびに <b>50,000 件全部を名前順に並べ替えて</b>から検索している。<br>商品は変わらないので → 改善1: 並べ替えは <b>1回だけ</b>にして使い回す</div>`,
   'いちばん大きい原因から直す');
 await card(browser, png('code-v1'), `
@@ -112,20 +113,23 @@ await card(browser, png('summary'), `
 const big = page => page.evaluate(() => { document.body.style.zoom = '1.25'; });
 await webUI(browser, steps.v0.profile, path.join(work, 'web-v0.webm'), async (page, base) => {
   await page.goto(`${base}/ui/flamegraph`); await big(page); await page.waitForTimeout(2000);
-  await point(page, page.getByText('System.Linq.EnumerableSorter`1[System.__Canon].Sort', { exact: false }).first(), true);
-  await page.waitForTimeout(2500);
+  await point(page, page.getByText('Catalog.SearchV0(class System.String)', { exact: true }).first(), true);
+  await page.waitForTimeout(1000);
+  await page.locator('#search').click();
+  await page.keyboard.type('Sort', { delay: 150 });
+  await page.waitForTimeout(3000);
 });
 await webUI(browser, steps.v1.profile, path.join(work, 'web-v1.webm'), async (page, base) => {
   await page.goto(`${base}/ui/flamegraph`); await big(page); await page.waitForTimeout(2000);
-  await point(page, page.getByText('<SearchV1>b__', { exact: false }).first(), true);
+  await point(page, page.getByText('Catalog.SearchV1(class System.String)', { exact: true }).first(), true);
   await page.waitForTimeout(1500);
   await page.goto(`${base}/ui/source?f=SearchV1`); await big(page); await page.waitForTimeout(1000);
-  await point(page, page.getByText('.Where(p => p.Name.ToLower()').first());
+  await point(page, page.getByText('p.Name.ToLower().Contains').first());
   await page.waitForTimeout(3000);
 });
 await webUI(browser, steps.v2.profile, path.join(work, 'web-v2.webm'), async (page, base) => {
   await page.goto(`${base}/ui/flamegraph`); await big(page); await page.waitForTimeout(2000);
-  await point(page, page.getByText('<SearchV2>b__', { exact: false }).first());
+  await point(page, page.getByText('Catalog.SearchV2(class System.String)', { exact: true }).first());
   await page.waitForTimeout(2500);
 });
 
@@ -134,11 +138,11 @@ const seg = [
   { png: png('title'), seconds: 7 },
   { png: png('code-v0'), seconds: 8 },
   { video: path.join(work, 'term-v0.mp4'), caption: await bar('c-term-v0', '負荷をかけたまま 5秒間の CPU プロファイルを取る。top: IntroSort (並べ替え) がいちばん重い') },
-  { video: path.join(work, 'web-v0.webm'), caption: await bar('c-web-v0', `フレームグラフ: 検索の中で EnumerableSorter.Sort (OrderBy) が ${sortPct}%`) },
+  { video: path.join(work, 'web-v0.webm'), caption: await bar('c-web-v0', `フレームグラフ: SearchV0 の下は並べ替え (Sort) がほとんど。検索欄に Sort と入れると強調される`) },
   { png: png('why-v0'), seconds: 9 },
   { png: png('code-v1'), seconds: 6 },
   { video: path.join(work, 'term-v1.mp4'), caption: await bar('c-term-v1', `v1: ${ms('v0')} → ${ms('v1')}。top と list SearchV1 で次の原因の行を見る`) },
-  { video: path.join(work, 'web-v1.webm'), caption: await bar('c-web-v1', 'フレームグラフ → Source 表示: Where の行で ToLower (ChangeCaseCommon)') },
+  { video: path.join(work, 'web-v1.webm'), caption: await bar('c-web-v1', 'フレームグラフ → Source 表示: if の行で ToLower (ChangeCaseCommon)') },
   { png: png('why-v1'), seconds: 9 },
   { png: png('code-v2'), seconds: 6 },
   { video: path.join(work, 'term-v2.mp4'), caption: await bar('c-term-v2', `v2: ${ms('v2')}。top に検索の処理はほとんど出てこない`) },

@@ -5,7 +5,7 @@ Bring the Go pprof experience to .NET. Profiles are written in the pprof format 
 > Status: proof of concept. Tested on Windows, Linux and macOS (Apple silicon and Intel) with .NET 10. CI runs an end-to-end smoke test on all of them.
 
 - Walkthrough with real output, GIFs and screenshots (code, run, `go tool pprof`, flame graph): [docs/usage.md](docs/usage.md)
-- Find, fix and check: slow code and memory leaks, in a console app and in ASP.NET Core: [docs/examples.md](docs/examples.md)
+- Find, fix and check, step by step with videos: slow code and memory leaks, in a console app and in ASP.NET Core: [docs/examples.md](docs/examples.md)
 
 Like Go, it has layers:
 
@@ -120,8 +120,8 @@ From Windows, use `127.0.0.1` and not `localhost` to reach a Docker Desktop cont
 
 - `allocs`, `mutex` and `heap` record for a given duration. Unlike Go, they are not snapshots, because the runtime does not record them all the time. `heap` therefore shows what was allocated during the recording and is still alive at its end (the growth of a leak), not the whole heap; it ends with a full blocking GC. See [About the heap profile](docs/examples.md#about-the-heap-profile).
 - CPU is an approximation: "the thread runs managed code". **Time in P/Invoke differs by OS**: Windows counts it as External and drops it (for example CNG hashing), Linux counts it as Managed (same load: 2.4 s on Windows, 4.7 s on Linux). Native work of the GC or the JIT shows only in `wall`.
-- **Inlined frames are not shown**: in Release builds an inlined method (for example `Workloads.HashLoop`) disappears from the stack and its time goes to the caller (for example `lambda_method6`). Go's pprof restores inlined frames; EventPipe stacks do not have that information.
-- No source line numbers yet (function level only).
+- **Inlined frames are not shown**: in Release builds an inlined method (for example `Workloads.HashLoop`) disappears from the stack and its time goes to the caller (for example `lambda_method6`). Go's pprof restores inlined frames; EventPipe stacks do not have that information. See [the note in examples.md](docs/examples.md#why-methodimplmethodimploptionsnoinlining-in-the-sample).
+- Source lines (`list`, source view) need the app's portable PDB next to its DLL (the SDK default). Without it, profiles are function level.
 - `heap` shows where live objects were allocated, not who holds them (the retention graph); use `dotnet-gcdump` for that. `goroutine` (async stacks) is not implemented.
 - EventPipe adds overhead while recording, and the conversion uses a temporary file and memory. The effect on application throughput is not measured yet.
 - Requires the diagnostics port (`DOTNET_EnableDiagnostics` not 0) and a writable temp directory. On macOS and Linux the runtime creates its diagnostics socket in `$TMPDIR` (or `/tmp`); the app and dotnet-pprof run in the same process, so they always agree on it.
