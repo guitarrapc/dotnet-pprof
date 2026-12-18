@@ -4,6 +4,8 @@ Bring the Go pprof experience to .NET. Profiles are written in the pprof format 
 
 > Status: proof of concept. Tested on Windows, Linux and macOS (Apple silicon and Intel) with .NET 10. CI runs an end-to-end smoke test on all of them.
 
+A step-by-step walkthrough with real output, GIFs and screenshots (code, run, `go tool pprof`, flame graph): [docs/usage.md](docs/usage.md)
+
 Like Go, it has layers:
 
 | Project | Role | Go counterpart |
