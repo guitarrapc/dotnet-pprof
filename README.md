@@ -19,6 +19,12 @@ The flame graph and the call graph above are `go tool pprof -http=:` on a 5 seco
 
 ## Usage
 
+```bash
+dotnet add package DotNetPprof
+dotnet add package DotNetPprof.AspNetCore
+dotnet add package DotNetPprof.BenchmarkDotNet
+```
+
 **Console app** (like `runtime/pprof`): the files are written when the `using` ends.
 
 ```csharp
