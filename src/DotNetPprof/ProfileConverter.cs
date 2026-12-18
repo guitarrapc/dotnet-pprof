@@ -17,6 +17,7 @@ internal static class ProfileConverter
         ProfileKind.Wall => ConvertSamples(log, wall: true),
         ProfileKind.Allocs => ConvertAllocs(log),
         ProfileKind.Mutex => ConvertContention(log),
+        ProfileKind.Heap => HeapConverter.Convert(log),
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
@@ -51,6 +52,13 @@ internal static class ProfileConverter
         return b;
     }
 
+    internal static long AllocationBytes(Microsoft.Diagnostics.Tracing.TraceEvent ev) => ev.PayloadByName("AllocationAmount64") switch
+    {
+        long l => l,
+        ulong u => (long)u,
+        _ => System.Convert.ToInt64(ev.PayloadByName("AllocationAmount") ?? 0),
+    };
+
     private static ProfileBuilder ConvertAllocs(TraceLog log)
     {
         var b = new ProfileBuilder()
@@ -62,12 +70,7 @@ internal static class ProfileConverter
         {
             if (ev.ProviderName != RuntimeProvider || ev.EventName != "GC/AllocationTick") continue;
 
-            var bytes = ev.PayloadByName("AllocationAmount64") switch
-            {
-                long l => l,
-                ulong u => (long)u,
-                _ => System.Convert.ToInt64(ev.PayloadByName("AllocationAmount") ?? 0),
-            };
+            var bytes = AllocationBytes(ev);
             var typeName = ev.PayloadByName("TypeName") as string;
             var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
 
@@ -108,7 +111,7 @@ internal static class ProfileConverter
     }
 
     /// <summary>Turns a TraceEvent call stack into pprof location ids, leaf first.</summary>
-    private static ulong[] Stack(ProfileBuilder b, TraceCallStack? callStack, string? leaf)
+    internal static ulong[] Stack(ProfileBuilder b, TraceCallStack? callStack, string? leaf)
     {
         var ids = new List<ulong>(64);
         if (leaf is not null) ids.Add(b.Location(leaf));

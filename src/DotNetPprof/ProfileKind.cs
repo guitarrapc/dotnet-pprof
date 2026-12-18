@@ -10,6 +10,12 @@ public enum ProfileKind
     Allocs,
     /// <summary>Lock contention: count and wait time, at the stack that waited.</summary>
     Mutex,
+    /// <summary>
+    /// Live heap: the sampled allocations of the recording that are still alive at its end (after a full GC),
+    /// by allocation stack. Like Go's heap profile (inuse_space), limited to the recording window, so it shows
+    /// what the app keeps while it runs: the shape of a leak. In-process only.
+    /// </summary>
+    Heap,
 }
 
 /// <summary>Another profile is being recorded in this process. Like Go, only one runs at a time.</summary>

@@ -21,6 +21,7 @@ public static class PprofEndpoints
         group.MapGet("/wall", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Wall, seconds ?? 30));
         group.MapGet("/allocs", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Allocs, seconds ?? 10));
         group.MapGet("/mutex", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Mutex, seconds ?? 10));
+        group.MapGet("/heap", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Heap, seconds ?? 30));
 
         return group;
     }
@@ -90,6 +91,7 @@ public static class PprofEndpoints
         <tr><td><a href="wall?seconds=30">wall</a></td><td>Wall clock (all managed threads, also waiting), seconds=30</td></tr>
         <tr><td><a href="allocs?seconds=10">allocs</a></td><td>Allocation sampling (AllocationTick), seconds=10</td></tr>
         <tr><td><a href="mutex?seconds=10">mutex</a></td><td>Lock contention, seconds=10</td></tr>
+        <tr><td><a href="heap?seconds=30">heap</a></td><td>Live heap: sampled allocations of the last seconds still alive after a full GC, seconds=30</td></tr>
         </table>
         <p>Use: <code>go tool pprof -http=: http://HOST/debug/pprof/profile?seconds=30</code></p>
         </body></html>

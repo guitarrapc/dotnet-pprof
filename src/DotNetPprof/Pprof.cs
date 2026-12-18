@@ -7,6 +7,7 @@ public sealed class PprofOptions
     public string? Wall { get; init; }
     public string? Allocs { get; init; }
     public string? Mutex { get; init; }
+    public string? Heap { get; init; }
 
     internal IEnumerable<(ProfileKind Kind, string Path)> Targets()
     {
@@ -14,6 +15,7 @@ public sealed class PprofOptions
         if (Wall is not null) yield return (ProfileKind.Wall, Wall);
         if (Allocs is not null) yield return (ProfileKind.Allocs, Allocs);
         if (Mutex is not null) yield return (ProfileKind.Mutex, Mutex);
+        if (Heap is not null) yield return (ProfileKind.Heap, Heap);
     }
 }
 

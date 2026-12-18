@@ -23,6 +23,7 @@ internal sealed class ProfileRecording
     private const long KwLoader = 0x8;
     private const long KwJit = 0x10;
     private const long KwContention = 0x4000;
+    private const long KwGCHeapSurvivalAndMovement = 0x400000;
     // Keywords dotnet-trace uses for its cpu-sampling profile.
     private const long KwDotnetTraceDefault = 0x14C14FCCBD;
 
@@ -35,11 +36,13 @@ internal sealed class ProfileRecording
     private readonly Stopwatch _sw;
     private readonly TimeSpan _startCost;
     private readonly SemaphoreSlim? _gate;
+    private readonly bool _inProcess;
     private int _stopped;
 
     private ProfileRecording(ProfileKind[] kinds, EventPipeSession session, FileStream file, string nettrace, DateTimeOffset start, Stopwatch sw, SemaphoreSlim? gate)
     {
         _gate = gate;
+        _inProcess = gate is not null;
         _kinds = kinds;
         _session = session;
         _file = file;
@@ -60,6 +63,8 @@ internal sealed class ProfileRecording
         if (kinds.Count == 0) throw new ArgumentException("At least one profile kind is required.", nameof(kinds));
         var pid = processId ?? Environment.ProcessId;
         var gate = pid == Environment.ProcessId ? Gate : null;
+        if (gate is null && kinds.Contains(ProfileKind.Heap))
+            throw new NotSupportedException("The heap profile needs a full GC at the end of the recording, so it works only in-process.");
         if (gate is not null && !gate.Wait(0)) throw new ProfilerBusyException("profiling is already in use");
 
         var sw = Stopwatch.StartNew();
@@ -105,6 +110,12 @@ internal sealed class ProfileRecording
             var degraded = false;
             try
             {
+                if (_inProcess && _kinds.Contains(ProfileKind.Heap))
+                {
+                    // The heap profile counts what survives this full, blocking GC: its survival events
+                    // tell which sampled allocations are still alive.
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+                }
                 await _session.StopAsync(CancellationToken.None);
                 await _copy;
             }
@@ -178,6 +189,11 @@ internal sealed class ProfileRecording
                     break;
                 case ProfileKind.Mutex:
                     keywords |= KwContention;
+                    break;
+                case ProfileKind.Heap:
+                    // AllocationTick (with the object address) and the GC events that say which objects survived or moved.
+                    level = EventLevel.Verbose;
+                    keywords |= KwGC | KwGCHeapSurvivalAndMovement;
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(kinds), kind, null);
