@@ -1,77 +1,85 @@
 name: Release
 
-# Staged release, started by hand from the Actions tab:
-#   1. build:   smoke test, pack the NuGet packages with the given version, keep them as a workflow artifact.
-#   2. stage:   create a draft GitHub release with the packages attached. Nothing is public yet.
-#   3. publish: push the packages to nuget.org and publish the GitHub release (which creates the tag).
-#               Runs in the "nuget" environment; give it required reviewers to approve each release by hand.
-# With dry-run, only step 1 runs.
-
+# A v* tag (v0.1.0, v0.2.0-preview.1) runs the smoke test, packs the NuGet packages DotNetPprof,
+# DotNetPprof.AspNetCore and DotNetPprof.BenchmarkDotNet with the tag's version, publishes them as
+# the tag's GitHub Release, and stages them on nuget.org, where a person promotes them.
+# A pull request that changes this workflow or the package settings builds and packs without
+# releasing anything.
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to release, without a leading v (e.g. 0.1.0 or 0.1.0-preview.1)"
-        required: true
-        type: string
-      dry-run:
-        description: "Only build and pack; do not create a release or push to NuGet"
-        required: false
-        type: boolean
-        default: true
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - .github/workflows/release.yaml
+      - src/Directory.Build.props
+      - "src/**/*.csproj"
+      - README.md
 
 permissions:
   contents: read
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 env:
-  VERSION: ${{ inputs.version }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
 
 jobs:
   build:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Check the version
-        run: |
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::'$VERSION' is not a version like 1.2.3 or 1.2.3-preview.1"
-            exit 1
-          fi
       - uses: actions/checkout@v5
-      - name: Check the tag does not exist yet
-        run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
-            echo "::error::Tag $VERSION already exists"
-            exit 1
-          fi
+        with:
+          persist-credentials: false
+      # .NET 10 runs the samples in the smoke test; .NET 11 has `dotnet package stage push`.
       - uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: |
+            10.0.x
+            11.0.x
       - uses: actions/setup-go@v6
         with:
           go-version: stable
           cache: false
+      - name: Version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          case "$EVENT" in
+            push) version="${GITHUB_REF_NAME#v}" ;;
+            *) version="0.0.0-pr$PR" ;;
+          esac
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not a version tag like v1.2.3 or v1.2.3-preview.1"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Smoke test
         run: ./scripts/smoke.sh
       - name: Pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           for project in src/DotNetPprof src/DotNetPprof.AspNetCore src/DotNetPprof.BenchmarkDotNet; do
-            dotnet pack "$project" -c Release -o ./nupkg -p:Version="$VERSION"
+            dotnet pack "$project" -c Release -p:Version="$VERSION" -o nupkg
           done
-          ls -l ./nupkg
+          ls -l nupkg
+          # The nuget job stages with this command (.NET 11 SDK): fail here, before a release, if it's gone.
+          dotnet package stage push --help > /dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: nupkg
-          path: ./nupkg/
+          path: nupkg/*.nupkg
           if-no-files-found: error
-          retention-days: 7
 
-  stage:
-    if: ${{ !inputs.dry-run }}
+  release:
+    if: ${{ github.ref_type == 'tag' }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -81,56 +89,59 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: nupkg
-          path: ./nupkg
-      - name: Create a draft release
+          path: nupkg
+      - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$VERSION" ./nupkg/* \
-            --draft \
-            --target "$GITHUB_SHA" \
-            --title "$VERSION" \
-            --generate-notes \
-            $([[ "$VERSION" == *-* ]] && echo --prerelease)
+          # A tag with a pre-release part (v0.2.0-preview.1) makes a pre-release.
+          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes $pre nupkg/*.nupkg
 
-  publish:
-    needs: stage
+  # nuget.org, staged: the packages go to a staging group (dotnet-pprof-v<version>) and become
+  # public only when a person promotes the group on nuget.org. No API key is stored: NuGet/login
+  # trades the job's OIDC token for a short-lived key under the trusted publishing policy for
+  # this workflow (release.yaml), for the nuget.org account in the SYNCED_NUGET_USER secret.
+  # DotNetPprof.AspNetCore and DotNetPprof.BenchmarkDotNet depend on DotNetPprof: promote the
+  # whole group (or DotNetPprof first).
+  nuget:
+    if: ${{ github.ref_type == 'tag' }}
+    needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment:
-      name: nuget
-      url: https://www.nuget.org/packages/DotNetPprof/${{ inputs.version }}
+    timeout-minutes: 15
     permissions:
-      contents: write
-      id-token: write # NuGet trusted publishing (OIDC)
+      id-token: write
     steps:
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: 10.0.x
+      - name: Check SYNCED_NUGET_USER
+        env:
+          SYNCED_NUGET_USER: ${{ secrets.SYNCED_NUGET_USER }}
+        run: |
+          if [ -z "$SYNCED_NUGET_USER" ]; then
+            echo "::error::Set the SYNCED_NUGET_USER secret to the nuget.org user name"
+            exit 1
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: nupkg
-          path: ./nupkg
-      # Trusted publishing when the NUGET_USER variable is set, otherwise the NUGET_KEY secret.
-      - name: NuGet login (trusted publishing)
+          path: nupkg
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+      - name: NuGet login (OIDC)
         id: login
-        if: ${{ vars.NUGET_USER != '' }}
         uses: NuGet/login@v1
         with:
-          user: ${{ vars.NUGET_USER }}
-      - name: Push to NuGet
+          user: ${{ secrets.SYNCED_NUGET_USER }}
+      - name: Stage
         env:
-          NUGET_KEY: ${{ steps.login.outputs.NUGET_API_KEY || secrets.NUGET_KEY }}
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          if [[ -z "$NUGET_KEY" ]]; then
-            echo "::error::Set the NUGET_USER variable (trusted publishing) or the NUGET_KEY secret"
-            exit 1
-          fi
-          # Pushes each .snupkg next to its .nupkg as well.
-          dotnet nuget push "./nupkg/*.nupkg" --api-key "$NUGET_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
-      - name: Publish the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh release edit "$VERSION" --draft=false
+          group="dotnet-pprof-v$VERSION"
+          stage() { dotnet package stage push "nupkg/$1.$VERSION.nupkg" --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY" --group "$group"; }
+          ls -l nupkg
+          stage DotNetPprof
+          stage DotNetPprof.AspNetCore
+          stage DotNetPprof.BenchmarkDotNet
+          echo "::notice::Staged on nuget.org in the group $group: promote it there to publish"
