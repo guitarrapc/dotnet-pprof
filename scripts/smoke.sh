@@ -40,6 +40,11 @@ if go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | grep -q 'cou
 fi
 echo "ok: -list shows Work.Hash with source lines"
 
+# Names without parameter lists, like Go: "Work.Hash", not "Work.Hash(int32)".
+go tool pprof -top "$console/out/cpu.pb.gz" | grep -E ' Work\.Hash$' >/dev/null \
+  || { go tool pprof -top "$console/out/cpu.pb.gz" | head -20; fail "Work.Hash has a parameter list in its name"; }
+echo "ok: function names have no parameter list"
+
 echo "== Console sample with Environment.Exit (files written on ProcessExit, exit code kept)"
 rm -rf "$console/out"
 set +e

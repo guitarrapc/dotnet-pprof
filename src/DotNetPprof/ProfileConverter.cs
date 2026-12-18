@@ -112,6 +112,23 @@ internal static class ProfileConverter
         return b;
     }
 
+    /// <summary>
+    /// The method name without its parameter list, like Go's names: <c>Catalog.Search(class System.String)</c>
+    /// becomes <c>Catalog.Search</c>, so that <c>list Catalog.Search</c> and <c>-focus</c> need no escaping.
+    /// Overloads in the same file share one function; their lines still tell them apart.
+    /// </summary>
+    internal static string ShortName(string fullName)
+    {
+        if (!fullName.EndsWith(')')) return fullName;
+        var depth = 0;
+        for (var i = fullName.Length - 1; i > 0; i--)
+        {
+            if (fullName[i] == ')') depth++;
+            else if (fullName[i] == '(' && --depth == 0) return fullName[..i];
+        }
+        return fullName;
+    }
+
     /// <summary>Turns a TraceEvent call stack into pprof location ids, leaf first.</summary>
     /// <param name="sampledIP">
     /// The first frame is the interrupted instruction (CPU samples). Otherwise every frame is a return address:
@@ -138,7 +155,7 @@ internal static class ProfileConverter
             atLeaf = false;
 
             var (file, line) = lines.Get(address, caller: !first);
-            ids.Add(b.Location(name, file ?? module, line));
+            ids.Add(b.Location(ShortName(name), file ?? module, line, systemName: name));
         }
         return ids.Count == (leaf is null ? 0 : 1) ? [] : ids.ToArray();
     }

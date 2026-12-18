@@ -71,9 +71,9 @@ Showing nodes accounting for 2.94s, 98.46% of 2.99s total
 Dropped 135 nodes (cum <= 0.01s)
 Showing top 8 nodes out of 34
       flat  flat%   sum%        cum   cum%
-     1.21s 40.46% 40.46%      1.24s 41.43%  Work.Hash(int32)
-     1.02s 34.30% 74.77%      1.02s 34.30%  System.Guid.NewGuid()
-     0.39s 13.02% 87.78%      0.39s 13.02%  System.Threading.Thread.LongSpinWait(int32)
+     1.21s 40.46% 40.46%      1.24s 41.43%  Work.Hash
+     1.02s 34.30% 74.77%      1.02s 34.30%  System.Guid.NewGuid
+     0.39s 13.02% 87.78%      0.39s 13.02%  System.Threading.Thread.LongSpinWait
      0.15s  5.09% 92.87%      0.15s  5.09%  System.Threading.WaitHandle.WaitOneNoCheck(...)
      ...
 ```
@@ -127,9 +127,9 @@ Dropped 37 nodes (cum <= 0.02s)
 Showing top 6 nodes out of 44
       flat  flat%   sum%        cum   cum%
      1.56s 35.81% 35.81%      1.56s 35.81%  System.Security.Cryptography.SHA256.HashData
-     1.18s 27.01% 62.81%      1.18s 27.01%  System.Threading.Thread.LongSpinWait(int32)
-     0.80s 18.36% 81.18%      0.80s 18.36%  System.Guid.NewGuid()
-     0.57s 13.19% 94.37%      0.57s 13.22%  System.Threading.Lock.TryEnterSlow(int32,value class ThreadId)
+     1.18s 27.01% 62.81%      1.18s 27.01%  System.Threading.Thread.LongSpinWait
+     0.80s 18.36% 81.18%      0.80s 18.36%  System.Guid.NewGuid
+     0.57s 13.19% 94.37%      0.57s 13.22%  System.Threading.Lock.TryEnterSlow
      ...
 ```
 
@@ -166,8 +166,8 @@ Showing nodes accounting for 4351ms, 100% of 4351ms total
 ----------------------------------------------------------+-------------
       flat  flat%   sum%        cum   cum%   calls calls% + context
 ----------------------------------------------------------+-------------
-                                            1558ms   100% |   Program+<>c.<<Main>$>b__0_0()
-         0     0%     0%     1558ms 35.81%                | Workloads.HashLoop(int32)
+                                            1558ms   100% |   Program+<>c.<<Main>$>b__0_0
+         0     0%     0%     1558ms 35.81%                | Workloads.HashLoop
                                             1558ms   100% |   System.Security.Cryptography.SHA256.HashData
 ----------------------------------------------------------+-------------
 ```
@@ -246,7 +246,7 @@ dotnet-pprof: Contention Start/Stop, every contention, stack at Start
 Type: delay
 Duration: 4.11s, Total samples = 5365.49ms (130.40%)
       flat  flat%   sum%        cum   cum%
- 5349.06ms 99.69% 99.69%  5349.06ms 99.69%  System.Threading.Lock.TryEnterSlow(int32,value class ThreadId)
+ 5349.06ms 99.69% 99.69%  5349.06ms 99.69%  System.Threading.Lock.TryEnterSlow
 ...
 ```
 
