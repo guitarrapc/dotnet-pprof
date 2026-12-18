@@ -16,7 +16,8 @@ internal sealed class SourceLines
     // Code blocks of jitted methods, sorted by start address, with their IL-to-native map (native offset ascending).
     private readonly List<(ulong Start, ulong End, int[] Native, int[] IL)> _code = [];
 
-    private readonly Dictionary<(CodeAddressIndex, bool), (string? File, long Line)> _cache = new();
+    private readonly Dictionary<(CodeAddressIndex, bool, string?), Frame> _cache = new();
+    private readonly CallSites _callSites = new();
     private readonly Dictionary<string, MetadataReaderProvider?> _pdbs = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -64,19 +65,23 @@ internal sealed class SourceLines
 
 
 
+    /// <summary>Source position of a frame, and the method the JIT inlined at it, if one can be told.</summary>
+    public readonly record struct Frame(string? File, long Line, string? InlinedName = null, string? InlinedFile = null);
+
     /// <param name="caller">
     /// The address is a return address (a caller frame): it points after the call, so it is looked up
     /// in the statement before it, the one that made the call.
     /// </param>
-    public (string? File, long Line) Get(TraceCodeAddress address, bool caller)
+    /// <param name="callee">Name of the frame this one called (closer to the leaf), null at the leaf.</param>
+    public Frame Get(TraceCodeAddress address, bool caller, string? callee = null)
     {
-        var key = (address.CodeAddressIndex, caller);
+        var key = (address.CodeAddressIndex, caller, callee);
         if (_cache.TryGetValue(key, out var hit)) return hit;
 
-        (string? File, long Line) result = (null, 0);
+        var result = new Frame(null, 0);
         try
         {
-            result = Lookup(address, caller);
+            result = Lookup(address, caller, callee);
         }
         catch (Exception)
         {
@@ -86,20 +91,21 @@ internal sealed class SourceLines
         return result;
     }
 
-    private (string? File, long Line) Lookup(TraceCodeAddress address, bool caller)
+    private Frame Lookup(TraceCodeAddress address, bool caller, string? callee)
     {
         var token = address.Method?.MethodToken ?? 0;
         var module = address.ModuleFile?.FilePath;
-        if ((token >> 24) != 0x06 || string.IsNullOrEmpty(module)) return (null, 0);
+        if ((token >> 24) != 0x06 || string.IsNullOrEmpty(module)) return new(null, 0);
 
         var reader = Pdb(module)?.GetMetadataReader();
-        if (reader is null) return (null, 0);
+        if (reader is null) return new(null, 0);
 
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xFFFFFF);
         var info = reader.GetMethodDebugInformation(handle);
         var ilOffset = ILOffset(address.Address, caller);
+        var points = info.GetSequencePoints().ToList();
         SequencePoint? first = null, best = null;
-        foreach (var sp in info.GetSequencePoints())
+        foreach (var sp in points)
         {
             if (sp.IsHidden) continue;
             first ??= sp;
@@ -107,9 +113,18 @@ internal sealed class SourceLines
         }
         // No line for this address (no IL map, e.g. code jitted before the recording without a rundown map):
         // still give the method's file, so that its samples stay in the same function as the others.
-        if ((best ?? first) is not { } point) return (null, 0);
+        if ((best ?? first) is not { } point) return new(null, 0);
         var file = reader.GetString(reader.GetDocument(point.Document).Name);
-        return (file, best is null ? 0 : point.StartLine);
+        if (best is not { } statement) return new(file, 0);
+
+        // The statement's IL runs to the next sequence point, hidden ones included.
+        var statementEnd = points.Select(sp => sp.Offset).Where(o => o > statement.Offset).DefaultIfEmpty(int.MaxValue).Min();
+        if (_callSites.Inlined(module, token, statement.Offset, statementEnd, callee) is not var (name, inlined))
+            return new(file, statement.StartLine);
+        var inlinedFile = reader.GetMethodDebugInformation(MetadataTokens.MethodDefinitionHandle(inlined & 0xFFFFFF))
+            .GetSequencePoints().Where(sp => !sp.IsHidden).Select(sp => reader.GetString(reader.GetDocument(sp.Document).Name))
+            .FirstOrDefault() ?? file;
+        return new(file, statement.StartLine, name, inlinedFile);
     }
 
     /// <summary>

@@ -140,6 +140,7 @@ internal static class ProfileConverter
         if (leaf is not null) ids.Add(b.Location(leaf));
         var atLeaf = true;
         var first = sampledIP;
+        string? callee = null; // the frame called by this one, to tell inlined methods (see CallSites)
         for (var frame = callStack; frame is not null; frame = frame.Caller, first = false)
         {
             var address = frame.CodeAddress;
@@ -154,8 +155,11 @@ internal static class ProfileConverter
                 continue;
             atLeaf = false;
 
-            var (file, line) = lines.Get(address, caller: !first);
-            ids.Add(b.Location(ShortName(name), file ?? module, line, systemName: name));
+            var shortName = ShortName(name);
+            var f = lines.Get(address, caller: !first, callee);
+            ids.Add(b.Location(shortName, f.File ?? module, f.Line, systemName: name,
+                inlined: f.InlinedName is null ? null : (f.InlinedName, f.InlinedFile ?? "")));
+            callee = shortName;
         }
         return ids.Count == (leaf is null ? 0 : 1) ? [] : ids.ToArray();
     }

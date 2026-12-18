@@ -277,7 +277,18 @@ Restart with `--search v2`: 1.9 ms per request, and the search no longer shows u
 
 ### Why `[MethodImpl(MethodImplOptions.NoInlining)]` in the sample?
 
-The search methods in the sample have it, with a comment. Under load the JIT recompiles hot code with Dynamic PGO and may inline a small method into its caller (here, the endpoint lambda). An inlined method has no frame of its own, so its time shows up in the caller and `list SearchV0` finds nothing. That is how .NET works, not something dotnet-pprof can undo (Go's pprof shows inlined frames because Go's compiler records them; .NET's runtime does not report them). In your own code, look at the caller when a method you expected is missing, or add `NoInlining` while you investigate.
+The search methods in the sample have it, with a comment, so that the walkthrough can show their lines. Under load the JIT recompiles hot code with Dynamic PGO and may inline a small method into its caller (here, the endpoint lambda). An inlined method has no frame of its own, and the runtime does not report it in stacks the way Go's does.
+
+dotnet-pprof brings it back from the IL of the call site: the endpoint's statement `catalog.SearchV0(q)` does not call `OrderBy` itself, so the frame between them must be the inlined `SearchV0`. Without the attribute you get:
+
+```console
+(pprof) peek Catalog.SearchV0
+                                           10204ms   100% |   Program+<>c__DisplayClass0_0.<<Main>$>b__1 (inline)
+     632ms  5.44%  5.44%    10204ms 87.77%                | Catalog.SearchV0
+                                            9248ms 90.63% |   System.Collections.Generic.ArraySortHelper`1[System.Int32].Sort
+```
+
+The time and the callees are right, but an inlined method has no line numbers (its code is mapped to the caller's call), so `list SearchV0` shows the total only. To see its lines, add `NoInlining` while you investigate.
 
 ## 4. ASP.NET Core: memory leak (v0 → v1)
 
