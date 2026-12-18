@@ -1,0 +1,136 @@
+name: Release
+
+# Staged release, started by hand from the Actions tab:
+#   1. build:   smoke test, pack the NuGet packages with the given version, keep them as a workflow artifact.
+#   2. stage:   create a draft GitHub release with the packages attached. Nothing is public yet.
+#   3. publish: push the packages to nuget.org and publish the GitHub release (which creates the tag).
+#               Runs in the "nuget" environment; give it required reviewers to approve each release by hand.
+# With dry-run, only step 1 runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without a leading v (e.g. 0.1.0 or 0.1.0-preview.1)"
+        required: true
+        type: string
+      dry-run:
+        description: "Only build and pack; do not create a release or push to NuGet"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check the version
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a version like 1.2.3 or 1.2.3-preview.1"
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+      - name: Check the tag does not exist yet
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
+            echo "::error::Tag $VERSION already exists"
+            exit 1
+          fi
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Smoke test
+        run: ./scripts/smoke.sh
+      - name: Pack
+        run: |
+          for project in src/DotNetPprof src/DotNetPprof.AspNetCore src/DotNetPprof.BenchmarkDotNet; do
+            dotnet pack "$project" -c Release -o ./nupkg -p:Version="$VERSION"
+          done
+          ls -l ./nupkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nupkg
+          path: ./nupkg/
+          if-no-files-found: error
+          retention-days: 7
+
+  stage:
+    if: ${{ !inputs.dry-run }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nupkg
+          path: ./nupkg
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$VERSION" ./nupkg/* \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --generate-notes \
+            $([[ "$VERSION" == *-* ]] && echo --prerelease)
+
+  publish:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: nuget
+      url: https://www.nuget.org/packages/DotNetPprof/${{ inputs.version }}
+    permissions:
+      contents: write
+      id-token: write # NuGet trusted publishing (OIDC)
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: nupkg
+          path: ./nupkg
+      # Trusted publishing when the NUGET_USER variable is set, otherwise the NUGET_KEY secret.
+      - name: NuGet login (trusted publishing)
+        id: login
+        if: ${{ vars.NUGET_USER != '' }}
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - name: Push to NuGet
+        env:
+          NUGET_KEY: ${{ steps.login.outputs.NUGET_API_KEY || secrets.NUGET_KEY }}
+        run: |
+          if [[ -z "$NUGET_KEY" ]]; then
+            echo "::error::Set the NUGET_USER variable (trusted publishing) or the NUGET_KEY secret"
+            exit 1
+          fi
+          # Pushes each .snupkg next to its .nupkg as well.
+          dotnet nuget push "./nupkg/*.nupkg" --api-key "$NUGET_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$VERSION" --draft=false
