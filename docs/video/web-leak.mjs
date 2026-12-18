@@ -55,46 +55,46 @@ const bar = async (name, s) => { await captionBar(browser, png(name), s); return
 
 // 2. Cards.
 await card(browser, png('title'), `
-  <span class="tag">dotnet-pprof 改善例</span>
-  <h1>メモリリークを heap プロファイルで見つけて直す<br>ASP.NET Core 編</h1>
-  <h2>雑な実装 (v0) → 改善 (v1)</h2>
+  <span class="tag">dotnet-pprof tuning example</span>
+  <h1>Find and fix a memory leak with the heap profile<br>ASP.NET Core</h1>
+  <h2>careless first version (v0) → fix (v1)</h2>
   <ol>
-    <li>症状: リクエストを受けるほどヒープが増え続ける</li>
-    <li>動いている API から <code>go tool pprof http://…/debug/pprof/heap?seconds=10</code><br>中身は「その 10秒に確保されて、最後のフル GC の後も生きているもの」と、その確保場所</li>
-    <li>top と list で、何がどこで確保されて残っているかを見る</li>
-    <li>残っている理由を直して、もう一度取って確認する</li>
+    <li>Symptom: the heap keeps growing with the requests</li>
+    <li>From the running API: <code>go tool pprof http://…/debug/pprof/heap?seconds=10</code><br>It has what was allocated in those 10 seconds and is still alive after the full GC at the end, with where it was allocated</li>
+    <li>top and list: what stays alive, and where it was allocated</li>
+    <li>Fix why it stays, profile again to check</li>
   </ol>`);
 await card(browser, png('code-v0'), `
-  <span class="tag">v0: 雑な実装</span>
-  <h2>GET /report?id=…&amp;t=… : 重いレポートを作って、キャッシュしておく</h2>
+  <span class="tag">v0: careless first version</span>
+  <h2>GET /report?id=…&amp;t=… : render an expensive report and cache it</h2>
   ${codeBlock(src, dictLine, dictLine)}
   ${codeBlock(src, getV0, getV0)}
   ${codeBlock(src, renderLine - 3, renderLine + 3, {}, { comments: false })}`,
-  'v0: 同じレポートは 2回目からキャッシュから返す…つもり');
+  'v0: the same report comes from the cache the second time… or so it seems');
 await card(browser, png('why-v0'), `
-  <span class="tag">分析 (v0)</span>
-  <h2>10秒の間に作ったレポート (${renderLine} 行目の byte[]) が ${lines[renderLine]} 残っている</h2>
+  <span class="tag">Analysis (v0)</span>
+  <h2>${lines[renderLine]} of the reports rendered in 10 seconds (byte[] of line ${renderLine}) are still alive</h2>
   ${codeBlock(src, renderLine, renderLine, { [renderLine]: { cls: 'hot', note: lines[renderLine] } })}
   ${codeBlock(src, getV0, getV0, { [getV0]: { cls: 'warm' } })}
-  <div class="text">呼び出し元は ${getV0} 行目の GetV0。キャッシュのキーにクライアントの時刻 <b>t</b> が入っているので、毎回ちがうキーになる。<br>
-  キャッシュは 1回も当たらず、リクエストごとにレポートが 1つ増え、ConcurrentDictionary は何も消さない。<br>
-  → 改善: キーはレポートが依存する <b>id</b> だけにする。キャッシュには上限を付ける (<b>IMemoryCache</b> + SizeLimit)</div>`,
-  'pprof で分かった: キャッシュに入れたレポートが消えずに残っている');
+  <div class="text">The caller is GetV0 on line ${getV0}. The cache key contains the client's timestamp <b>t</b>, so every key is new.<br>
+  The cache never hits, every request adds a report, and the ConcurrentDictionary never removes one.<br>
+  → fix: key by what the report depends on, <b>id</b>, and bound the cache (<b>IMemoryCache</b> + SizeLimit)</div>`,
+  'pprof showed: the cached reports are never freed');
 await card(browser, png('code-v1'), `
-  <span class="tag">v1: 改善</span>
-  <h2>キーは id だけ。上限付きの IMemoryCache に入れる</h2>
-  ${codeBlock(src, limitLine, limitLine, { [limitLine]: { cls: 'new', note: '変更' } })}
-  ${codeBlock(src, v1[0], v1[1], Object.fromEntries(Array.from({ length: v1[1] - v1[0] + 1 }, (_, i) => [v1[0] + i, { cls: 'new', note: i === 0 ? '変更' : '' }])))}`,
-  'v1: デプロイし直して、もう一度確かめる');
+  <span class="tag">v1: fix</span>
+  <h2>Key by id only, in a bounded IMemoryCache</h2>
+  ${codeBlock(src, limitLine, limitLine, { [limitLine]: { cls: 'new', note: 'changed' } })}
+  ${codeBlock(src, v1[0], v1[1], Object.fromEntries(Array.from({ length: v1[1] - v1[0] + 1 }, (_, i) => [v1[0] + i, { cls: 'new', note: i === 0 ? 'changed' : '' }])))}`,
+  'v1: deploy again and check');
 await card(browser, png('summary'), `
-  <span class="tag">結果</span>
-  <h1>ヒープは増え続ける → ${lastStats('v1').heapMB} MB 前後で止まる</h1>
+  <span class="tag">Result</span>
+  <h1>The heap grows without end → stays around ${lastStats('v1').heapMB} MB</h1>
   <table>
-    <tr><th>版</th><th>変更</th><th>heap プロファイル (10秒)</th><th>キャッシュの件数</th></tr>
-    <tr><td>v0</td><td>雑な実装</td><td>${renderLine}行目のレポートが ${lines[renderLine]} 残る</td><td class="num">${lastStats('v0').cachedReports.toLocaleString('en-US')} 件 (増え続ける)</td></tr>
-    <tr><td>v1</td><td>キーを id に、上限付きキャッシュ</td><td>全体で ${live.v1}</td><td class="num">${lastStats('v1').cachedReports} 件 (id は 100 種類)</td></tr>
+    <tr><th>Version</th><th>Change</th><th>Heap profile (10 s)</th><th>Cached reports</th></tr>
+    <tr><td>v0</td><td>careless first version</td><td>line ${renderLine}, reports: ${lines[renderLine]} alive</td><td class="num">${lastStats('v0').cachedReports.toLocaleString('en-US')} (growing)</td></tr>
+    <tr><td>v1</td><td>key by id, bounded cache</td><td>${live.v1} in all</td><td class="num">${lastStats('v1').cachedReports} (100 ids)</td></tr>
   </table>
-  <div class="text">本番に近い状態のまま <b>/debug/pprof/heap</b> を取れるので、再現環境を作らなくても「何が残っているか」が分かる。</div>`);
+  <div class="text"><b>/debug/pprof/heap</b> works on the running app, so you see what stays alive without building a repro.</div>`);
 
 // 3. Browser: the v0 heap profile in the web UI.
 const big = page => page.evaluate(() => { document.body.style.zoom = '1.35'; });
@@ -111,11 +111,11 @@ await webUI(browser, steps.v0.profile, path.join(work, 'web-v0.webm'), async (pa
 const seg = [
   { png: png('title'), seconds: 9 },
   { png: png('code-v0'), seconds: 8 },
-  { video: path.join(work, 'term-v0.mp4'), caption: await bar('c-term-v0', `v0: /stats のヒープが ${heapSeq('v0')} MB と増える。heap プロファイルを取って top と list`) },
-  { video: path.join(work, 'web-v0.webm'), caption: await bar('c-web-v0', 'Web UI でも同じ: フレームグラフ → Source 表示で、残っているメモリを確保した行') },
+  { video: path.join(work, 'term-v0.mp4'), caption: await bar('c-term-v0', `v0: the heap in /stats grows, ${heapSeq('v0')} MB. Get a heap profile, then top and list`) },
+  { video: path.join(work, 'web-v0.webm'), caption: await bar('c-web-v0', 'Same in the web UI: flame graph → source view, the line that allocated the live memory') },
   { png: png('why-v0'), seconds: 12 },
   { png: png('code-v1'), seconds: 7 },
-  { video: path.join(work, 'term-v1.mp4'), caption: await bar('c-term-v1', `v1: ヒープは ${heapSeq('v1')} MB。heap プロファイルにもレポートはほぼ残っていない。これで OK`) },
+  { video: path.join(work, 'term-v1.mp4'), caption: await bar('c-term-v1', `v1: the heap is ${heapSeq('v1')} MB. Hardly any report alive in the heap profile. Done`) },
   { png: png('summary'), seconds: 8 },
 ];
 await browser.close();

@@ -47,46 +47,46 @@ const last = v => heap[v].at(-1);
 
 // 2. Cards.
 await card(browser, png('title'), `
-  <span class="tag">dotnet-pprof 改善例</span>
-  <h1>メモリリークを heap プロファイルで見つけて直す<br>コンソールアプリ編</h1>
-  <h2>雑な実装 (v0) → 改善 (v1)</h2>
+  <span class="tag">dotnet-pprof tuning example</span>
+  <h1>Find and fix a memory leak with the heap profile<br>Console app</h1>
+  <h2>careless first version (v0) → fix (v1)</h2>
   <ol>
-    <li>症状: 処理が進むほどヒープが増え続ける</li>
-    <li>heap プロファイル (<code>Heap = "…heap.pb.gz"</code>) を取る。<br>中身は「記録中に確保されて、最後のフル GC の後も生きているもの」と、その確保場所</li>
-    <li>top と list で、何がどこで確保されて残っているかを見る</li>
-    <li>残っている理由を直して、もう一度取って確認する</li>
+    <li>Symptom: the heap keeps growing as the work goes on</li>
+    <li>Get a heap profile (<code>Heap = "…heap.pb.gz"</code>).<br>It has what was allocated while recording and is still alive after the full GC at the end, with where it was allocated</li>
+    <li>top and list: what stays alive, and where it was allocated</li>
+    <li>Fix why it stays, profile again to check</li>
   </ol>`);
 await card(browser, png('code-v0'), `
-  <span class="tag">v0: 雑な実装</span>
-  <h2>ジョブを 20,000 回作って実行し、終わったら Dispose する</h2>
+  <span class="tag">v0: careless first version</span>
+  <h2>Create and run 20,000 jobs, dispose each when done</h2>
   ${codeBlock(src, newJobLine - 3, newJobLine + 4)}
   ${codeBlock(src, ctor[0] - 1, ctor[1], {}, { comments: false })}`,
-  'v0: using で Dispose しているので、終わったジョブは GC で消えるはず…');
+  'v0: using disposes each job, so finished jobs should be collected…');
 await card(browser, png('why-v0'), `
-  <span class="tag">分析 (v0)</span>
-  <h2>生きているのは ${bufferLine} 行目の byte[] (${lines[bufferLine]})。20,000 ジョブ × 16 KB ≒ 全部</h2>
+  <span class="tag">Analysis (v0)</span>
+  <h2>Alive: the byte[] of line ${bufferLine} (${lines[bufferLine]}). 20,000 jobs × 16 KB ≈ all of them</h2>
   ${codeBlock(src, bufferLine, bufferLine, { [bufferLine]: { cls: 'hot', note: lines[bufferLine] } })}
   ${codeBlock(src, eventLine - 2, eventLine + 1)}
   ${codeBlock(src, ctor[0], ctor[1], { [subscribeLine]: { cls: 'warm', note: lines[subscribeLine] } }, { comments: false })}
-  <div class="text">終わったはずのジョブのバッファが 1つも消えていない。同じジョブの ${subscribeLine} 行目で作ったデリゲートも残っている。<br>
-  static なイベントに購読したまま解除しないので、イベントがジョブを最後まで参照し続けている。<br>
-  → 改善: ジョブの Dispose で購読を解除する<br>
-  <span style="color:#6272a4">(heap プロファイルが示すのは「何がどこで確保されて残っているか」まで。誰が参照しているかを辿るには dotnet-gcdump を使う)</span></div>`,
-  `pprof で分かった: Dispose したジョブが全部残っている`);
+  <div class="text">Not one finished job's buffer was freed. The delegates made on line ${subscribeLine} are alive too.<br>
+  Jobs subscribe to a static event and never unsubscribe, so the event keeps every job alive.<br>
+  → fix: unsubscribe in the job's Dispose<br>
+  <span style="color:#6272a4">(The heap profile shows what stays alive and where it was allocated. To follow who holds it, use dotnet-gcdump.)</span></div>`,
+  `pprof showed: every disposed job is still alive`);
 await card(browser, png('code-v1'), `
-  <span class="tag">v1: 改善</span>
-  <h2>Dispose でイベントの購読を解除する</h2>
-  ${codeBlock(src, dispose[0], dispose[1], Object.fromEntries(unsubscribeLines.map(n => [n, { cls: 'new', note: '変更' }])))}`,
-  'v1: もう一度実行して確かめる');
+  <span class="tag">v1: fix</span>
+  <h2>Unsubscribe from the event in Dispose</h2>
+  ${codeBlock(src, dispose[0], dispose[1], Object.fromEntries(unsubscribeLines.map(n => [n, { cls: 'new', note: 'changed' }])))}`,
+  'v1: run it again to check');
 await card(browser, png('summary'), `
-  <span class="tag">結果</span>
-  <h1>終了時のヒープ ${last('v0')} MB → ${last('v1')} MB</h1>
+  <span class="tag">Result</span>
+  <h1>Heap at the end: ${last('v0')} MB → ${last('v1')} MB</h1>
   <table>
-    <tr><th>版</th><th>変更</th><th>heap プロファイル (生きている確保)</th><th>ヒープ</th></tr>
-    <tr><td>v0</td><td>雑な実装</td><td>${bufferLine}行目 Job の byte[] が ${lines[bufferLine]}</td><td class="num">${last('v0')} MB</td></tr>
-    <tr><td>v1</td><td>Dispose で購読解除</td><td>Job は消えた (全体で ${live.v1})</td><td class="num">${last('v1')} MB</td></tr>
+    <tr><th>Version</th><th>Change</th><th>Heap profile (alive allocations)</th><th>Heap</th></tr>
+    <tr><td>v0</td><td>careless first version</td><td>line ${bufferLine}, the jobs' byte[]: ${lines[bufferLine]}</td><td class="num">${last('v0')} MB</td></tr>
+    <tr><td>v1</td><td>unsubscribe in Dispose</td><td>no more jobs (${live.v1} in all)</td><td class="num">${last('v1')} MB</td></tr>
   </table>
-  <div class="text">「何が残っているか」を heap プロファイルで確かめてから直す。直したらもう一度取って、消えたことを確かめる。</div>`);
+  <div class="text">Check what stays alive with the heap profile before fixing. After fixing, profile again to check it is gone.</div>`);
 
 // 3. Browser: the v0 heap profile in the web UI.
 const big = page => page.evaluate(() => { document.body.style.zoom = '1.35'; });
@@ -103,11 +103,11 @@ await webUI(browser, prof('v0'), path.join(work, 'web-v0.webm'), async (page, ba
 const seg = [
   { png: png('title'), seconds: 9 },
   { png: png('code-v0'), seconds: 8 },
-  { video: path.join(work, 'term-v0.mp4'), caption: await bar('c-term-v0', `v0: ヒープが ${heap.v0.join(' → ')} MB と増え続ける。heap プロファイルの top と list を見る`) },
-  { video: path.join(work, 'web-v0.webm'), caption: await bar('c-web-v0', 'Web UI でも同じ: フレームグラフ → Source 表示で、生きているメモリを確保した行') },
+  { video: path.join(work, 'term-v0.mp4'), caption: await bar('c-term-v0', `v0: the heap grows, ${heap.v0.join(' → ')} MB. top and list of the heap profile`) },
+  { video: path.join(work, 'web-v0.webm'), caption: await bar('c-web-v0', 'Same in the web UI: flame graph → source view, the line that allocated the live memory') },
   { png: png('why-v0'), seconds: 12 },
   { png: png('code-v1'), seconds: 6 },
-  { video: path.join(work, 'term-v1.mp4'), caption: await bar('c-term-v1', `v1: ヒープは ${heap.v1.join(' → ')} MB のまま。top にも Job が出てこない。これで OK`) },
+  { video: path.join(work, 'term-v1.mp4'), caption: await bar('c-term-v1', `v1: the heap stays at ${heap.v1.join(' → ')} MB. No Job in top either. Done`) },
   { png: png('summary'), seconds: 8 },
 ];
 await browser.close();

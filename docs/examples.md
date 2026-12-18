@@ -11,7 +11,7 @@ Each example starts from a careless first version (**v0**) and fixes one thing p
 | [3. Slow endpoint](#3-aspnet-core-slow-endpoint-v0--v1--v2) | ASP.NET Core ([samples/TuningWeb](../samples/TuningWeb)) | sort on every request, then `ToLower` per item | [web-slow.mp4](videos/web-slow.mp4) |
 | [4. Memory leak](#4-aspnet-core-memory-leak-v0--v1) | ASP.NET Core | cache key that never repeats | [web-leak.mp4](videos/web-leak.mp4) |
 
-The videos (2 to 3 minutes each, captions in Japanese) show the whole loop: the code of each version, the run, `go tool pprof` top and list, the flame graph and source view in the web UI, and why the next change follows from what pprof showed.
+The videos (2 to 3 minutes each) show the whole loop: the code of each version, the run, `go tool pprof` top and list, the flame graph and source view in the web UI, and why the next change follows from what pprof showed.
 
 You need the .NET SDK and Go (for `go tool pprof`). Numbers below are from a Linux x64 container; yours will differ, the shape will not.
 
@@ -361,6 +361,6 @@ Duration: 10.18s, Total samples = 544.09kB
 The videos are made by scripts in [docs/video](video): they build the solution, run each version, record the terminal with [VHS](https://github.com/charmbracelet/vhs) and the web UI with Playwright, and put it together with ffmpeg. The numbers in the captions come from the runs.
 
 ```console
-$ npm install -g playwright      # and: vhs, ttyd, ffmpeg, a CJK font for the captions
+$ npm install -g playwright      # and: vhs, ttyd, ffmpeg
 $ NODE_PATH=$(npm root -g) node docs/video/console-slow.mjs   # also: console-leak, web-slow, web-leak
 ```

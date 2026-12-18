@@ -19,7 +19,7 @@ const changed = (v, prev) => {
   const marks = {};
   for (let n = range[v][0]; n <= range[v][1]; n++) {
     const l = text[n - 1].trim();
-    if (l && !l.startsWith('//') && !before.has(l)) marks[n] = { cls: 'new', note: '変更' };
+    if (l && !l.startsWith('//') && !before.has(l)) marks[n] = { cls: 'new', note: 'changed' };
   }
   return marks;
 };
@@ -61,53 +61,53 @@ const ms = v => `${steps[v].latency} ms`;
 // 2. Cards.
 const mapLine = lineOf('app.MapGet("/search"');
 await card(browser, png('title'), `
-  <span class="tag">dotnet-pprof 改善例</span>
-  <h1>遅い API を pprof で見つけて直す<br>ASP.NET Core 編</h1>
-  <h2>雑な実装 (v0) → 改善1 (v1) → 改善2 (v2, 最終)</h2>
+  <span class="tag">dotnet-pprof tuning example</span>
+  <h1>Find and fix a slow API with pprof<br>ASP.NET Core</h1>
+  <h2>careless first version (v0) → fix 1 (v1) → fix 2 (v2, final)</h2>
   <ol>
-    <li>API に <code>app.MapPprof()</code> を 1行足しておく</li>
-    <li>負荷がかかっている状態で <code>go tool pprof http://…/debug/pprof/profile</code></li>
-    <li>top、フレームグラフ、list で原因を探して直す</li>
-    <li>デプロイし直して、もう一度プロファイルを取って確認する</li>
+    <li>Add one line to the API: <code>app.MapPprof()</code></li>
+    <li>While it is under load: <code>go tool pprof http://…/debug/pprof/profile</code></li>
+    <li>Find the cause with top, the flame graph and list, and fix it</li>
+    <li>Deploy again, take another profile and check</li>
   </ol>`);
 await card(browser, png('code-v0'), `
-  <span class="tag">v0: 雑な実装</span>
-  <h2>GET /search?q=… : 50,000 件の商品から名前で検索して、名前順に 20 件返す</h2>
+  <span class="tag">v0: careless first version</span>
+  <h2>GET /search?q=… : search 50,000 products by name, return the first 20 in name order</h2>
   ${codeBlock(src, mapLine, mapLine)}
   ${codeBlock(src, range.v0[0] + 1, range.v0[1])}`,
-  `v0: 1リクエスト ${ms('v0')} (負荷なしの中央値)`);
+  `v0: ${ms('v0')} per request (median, no load)`);
 await card(browser, png('why-v0'), `
-  <span class="tag">分析 (v0)</span>
-  <h2>CPU の ${sortPct}% が並べ替え (ArraySortHelper.Sort → IntroSort)、場所は foreach の行</h2>
+  <span class="tag">Analysis (v0)</span>
+  <h2>${sortPct}% of the CPU is sorting (ArraySortHelper.Sort → IntroSort), on the foreach line</h2>
   ${codeBlock(src, range.v0[0] + 1, range.v0[1], { [lineOf('.OrderBy(p => p.Name)', range.v0[0])]: { cls: 'hot', note: v0Lines[lineOf('.OrderBy(p => p.Name)', range.v0[0])] ?? `${sortPct}%` } })}
-  <div class="text">リクエストのたびに <b>50,000 件全部を名前順に並べ替えて</b>から検索している。<br>商品は変わらないので → 改善1: 並べ替えは <b>1回だけ</b>にして使い回す</div>`,
-  'いちばん大きい原因から直す');
+  <div class="text">Every request <b>sorts all 50,000 products by name</b> before searching.<br>The products do not change → fix 1: sort <b>once</b> and reuse it</div>`,
+  'Fix the biggest cause first');
 await card(browser, png('code-v1'), `
-  <span class="tag">v1: 改善1</span>
-  <h2>並べ替えは 1回だけ</h2>
+  <span class="tag">v1: fix 1</span>
+  <h2>Sort once</h2>
   ${codeBlock(src, range.v1[0] + 2, range.v1[1], changed('v1', 'v0'))}`,
-  'v1 をデプロイして、もう一度プロファイルを取る');
+  'Deploy v1 and take another profile');
 await card(browser, png('why-v1'), `
-  <span class="tag">分析 (v1)</span>
-  <h2>${ms('v0')} → ${ms('v1')}。次は ${whereLine} 行目: ToLower (ChangeCaseCommon) が CPU の ${lowerPct}%</h2>
+  <span class="tag">Analysis (v1)</span>
+  <h2>${ms('v0')} → ${ms('v1')}. Next: line ${whereLine}, ToLower (ChangeCaseCommon) is ${lowerPct}% of the CPU</h2>
   ${codeBlock(src, range.v1[0] + 2, range.v1[1], { [whereLine]: { cls: 'hot', note: v1Lines[whereLine] ?? `${lowerPct}%` } })}
-  <div class="text">商品ごとに <b>p.Name.ToLower()</b> と <b>q.ToLower()</b> で新しい文字列を 2つ作っている (50,000 件 × 2)。<br>→ 改善2: 文字列を作らずに、大文字小文字を無視して比べる (<b>StringComparison.OrdinalIgnoreCase</b>)</div>`,
-  `list SearchV1 で ${whereLine} 行目と分かった`);
+  <div class="text"><b>p.Name.ToLower()</b> and <b>q.ToLower()</b> make two new strings per product (50,000 × 2) per request.<br>→ fix 2: compare ignoring case, without making strings (<b>StringComparison.OrdinalIgnoreCase</b>)</div>`,
+  `list SearchV1 pointed at line ${whereLine}`);
 await card(browser, png('code-v2'), `
-  <span class="tag">v2: 改善2 (最終)</span>
-  <h2>コピーを作らずに比べる</h2>
+  <span class="tag">v2: fix 2 (final)</span>
+  <h2>Compare without copying</h2>
   ${codeBlock(src, range.v2[0] + 2, range.v2[1], changed('v2', 'v1'))}`,
-  'v2 をデプロイして、もう一度プロファイルを取る');
+  'Deploy v2 and take another profile');
 await card(browser, png('summary'), `
-  <span class="tag">結果</span>
-  <h1>${ms('v0')} → ${ms('v2')} (1リクエスト、中央値)</h1>
+  <span class="tag">Result</span>
+  <h1>${ms('v0')} → ${ms('v2')} per request (median)</h1>
   <table>
-    <tr><th>版</th><th>変更</th><th>pprof で分かったこと</th><th>中央値</th></tr>
-    <tr><td>v0</td><td>雑な実装</td><td>並べ替えが CPU の ${sortPct}%</td><td class="num">${ms('v0')}</td></tr>
-    <tr><td>v1</td><td>並べ替えは 1回だけ</td><td>${whereLine}行目 ToLower が ${lowerPct}%</td><td class="num">${ms('v1')}</td></tr>
-    <tr><td>v2</td><td>OrdinalIgnoreCase で比べる</td><td>検索は小さくなった</td><td class="num">${ms('v2')}</td></tr>
+    <tr><th>Version</th><th>Change</th><th>What pprof showed</th><th>Median</th></tr>
+    <tr><td>v0</td><td>careless first version</td><td>sorting is ${sortPct}% of the CPU</td><td class="num">${ms('v0')}</td></tr>
+    <tr><td>v1</td><td>sort once</td><td>line ${whereLine}, ToLower: ${lowerPct}%</td><td class="num">${ms('v1')}</td></tr>
+    <tr><td>v2</td><td>compare with OrdinalIgnoreCase</td><td>the search is small now</td><td class="num">${ms('v2')}</td></tr>
   </table>
-  <div class="text">本番と同じ形で動いている API に <b>go tool pprof URL</b> を向けるだけ。<br>止めずに、エージェントも入れずに、Go と同じ手順で原因まで辿れる。</div>`);
+  <div class="text">Point <b>go tool pprof URL</b> at the API as it runs in production.<br>No restart, no agent: the same steps as in Go take you to the cause.</div>`);
 
 // 3. Browser.
 const big = page => page.evaluate(() => { document.body.style.zoom = '1.25'; });
@@ -137,16 +137,16 @@ await webUI(browser, steps.v2.profile, path.join(work, 'web-v2.webm'), async (pa
 const seg = [
   { png: png('title'), seconds: 7 },
   { png: png('code-v0'), seconds: 8 },
-  { video: path.join(work, 'term-v0.mp4'), caption: await bar('c-term-v0', '負荷をかけたまま 5秒間の CPU プロファイルを取る。top: IntroSort (並べ替え) がいちばん重い') },
-  { video: path.join(work, 'web-v0.webm'), caption: await bar('c-web-v0', `フレームグラフ: SearchV0 の下は並べ替え (Sort) がほとんど。検索欄に Sort と入れると強調される`) },
+  { video: path.join(work, 'term-v0.mp4'), caption: await bar('c-term-v0', 'A 5 second CPU profile under load. top: IntroSort (sorting) is the heaviest') },
+  { video: path.join(work, 'web-v0.webm'), caption: await bar('c-web-v0', `Flame graph: under SearchV0 it is almost all sorting. Type Sort in the search box to highlight it`) },
   { png: png('why-v0'), seconds: 9 },
   { png: png('code-v1'), seconds: 6 },
-  { video: path.join(work, 'term-v1.mp4'), caption: await bar('c-term-v1', `v1: ${ms('v0')} → ${ms('v1')}。top と list SearchV1 で次の原因の行を見る`) },
-  { video: path.join(work, 'web-v1.webm'), caption: await bar('c-web-v1', 'フレームグラフ → Source 表示: if の行で ToLower (ChangeCaseCommon)') },
+  { video: path.join(work, 'term-v1.mp4'), caption: await bar('c-term-v1', `v1: ${ms('v0')} → ${ms('v1')}. top, then list SearchV1 for the line of the next cause`) },
+  { video: path.join(work, 'web-v1.webm'), caption: await bar('c-web-v1', 'Flame graph → source view: ToLower (ChangeCaseCommon) on the if line') },
   { png: png('why-v1'), seconds: 9 },
   { png: png('code-v2'), seconds: 6 },
-  { video: path.join(work, 'term-v2.mp4'), caption: await bar('c-term-v2', `v2: ${ms('v2')}。top に検索の処理はほとんど出てこない`) },
-  { video: path.join(work, 'web-v2.webm'), caption: await bar('c-web-v2', '残りは Kestrel とスレッドプールの待ち。これで OK') },
+  { video: path.join(work, 'term-v2.mp4'), caption: await bar('c-term-v2', `v2: ${ms('v2')}. The search hardly shows up in top any more`) },
+  { video: path.join(work, 'web-v2.webm'), caption: await bar('c-web-v2', 'What is left is Kestrel and the thread pool. Done') },
   { png: png('summary'), seconds: 9 },
 ];
 await browser.close();

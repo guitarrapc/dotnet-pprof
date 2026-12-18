@@ -21,7 +21,7 @@ const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&
 const CSS = `
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { width: ${W}px; height: ${H + CAPTION}px; background: #1e1f29; color: #f8f8f2;
-  font-family: 'Noto Sans CJK JP', sans-serif; overflow: hidden; }
+  font-family: 'Noto Sans', 'Noto Sans CJK JP', sans-serif; overflow: hidden; }
 .page { padding: 48px 64px; height: 100%; display: flex; flex-direction: column; gap: 22px; }
 .tag { display: inline-block; font-size: 22px; padding: 4px 14px; border-radius: 6px; background: #44475a; color: #8be9fd; width: fit-content; }
 h1 { font-size: 46px; font-weight: 700; line-height: 1.3; }
@@ -33,7 +33,7 @@ ol { font-size: 30px; line-height: 1.8; padding-left: 44px; }
 .line { display: flex; padding: 0 24px; white-space: pre; }
 .line .n { width: 48px; color: #6272a4; text-align: right; margin-right: 24px; flex: none; }
 .line .t { flex: 1; }
-.line .note { margin-left: 24px; font-family: 'Noto Sans CJK JP', sans-serif; font-size: 20px; padding: 0 10px; border-radius: 4px; flex: none; align-self: center; }
+.line .note { margin-left: 24px; font-family: 'Noto Sans', 'Noto Sans CJK JP', sans-serif; font-size: 20px; padding: 0 10px; border-radius: 4px; flex: none; align-self: center; }
 .hot { background: rgba(255, 85, 85, .28); } .hot .note { background: #ff5555; color: #fff; }
 .warm { background: rgba(255, 184, 108, .18); } .warm .note { background: #ffb86c; color: #222; }
 .new { background: rgba(80, 250, 123, .18); } .new .note { background: #50fa7b; color: #222; }
