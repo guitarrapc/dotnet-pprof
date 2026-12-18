@@ -1,0 +1,30 @@
+<Project>
+
+  <!-- NuGet package metadata shared by every library under src/. -->
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <Authors>guitarrapc</Authors>
+    <Copyright>Copyright (c) 2026 guitarrapc</Copyright>
+    <Description>Profile .NET apps with pprof, as easily as in Go. Open the profiles directly with go tool pprof.</Description>
+    <PackageTags>pprof;profiler;profiling;flamegraph;diagnostics;performance;eventpipe</PackageTags>
+    <PackageProjectUrl>https://github.com/guitarrapc/dotnet-pprof</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/guitarrapc/dotnet-pprof</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <!-- PDB inside the DLL: the release stages only .nupkg files on nuget.org, no symbol packages. -->
+    <DebugType>embedded</DebugType>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(GITHUB_ACTIONS)' == 'true'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)..\README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+
+</Project>
