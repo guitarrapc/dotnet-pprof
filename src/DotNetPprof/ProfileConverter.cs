@@ -11,16 +11,19 @@ internal static class ProfileConverter
 
     private const long SampleIntervalNanos = 1_000_000; // SampleProfiler samples every 1 ms.
 
-    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => kind switch
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => Convert(kind, log, new SourceLines());
+
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines) => kind switch
     {
-        ProfileKind.Cpu => ConvertSamples(log, wall: false),
-        ProfileKind.Wall => ConvertSamples(log, wall: true),
-        ProfileKind.Allocs => ConvertAllocs(log),
-        ProfileKind.Mutex => ConvertContention(log),
+        ProfileKind.Cpu => ConvertSamples(log, lines, wall: false),
+        ProfileKind.Wall => ConvertSamples(log, lines, wall: true),
+        ProfileKind.Allocs => ConvertAllocs(log, lines),
+        ProfileKind.Mutex => ConvertContention(log, lines),
+        ProfileKind.Heap => HeapConverter.Convert(log, lines),
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
-    private static ProfileBuilder ConvertSamples(TraceLog log, bool wall)
+    private static ProfileBuilder ConvertSamples(TraceLog log, SourceLines lines, bool wall)
     {
         var valueType = wall ? "wall" : "cpu";
         var b = new ProfileBuilder()
@@ -43,7 +46,7 @@ internal static class ProfileConverter
             stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1;
             if (!wall && System.Convert.ToInt32(raw ?? 0) != 2) continue;
 
-            var stack = Stack(b, ev.CallStack(), leaf: null);
+            var stack = Stack(b, lines, ev.CallStack(), leaf: null, sampledIP: true);
             if (stack.Length == 0) continue;
             b.AddSample(stack, [1, SampleIntervalNanos], [("thread", null, ev.ThreadID), ("thread_state", state, 0)]);
         }
@@ -51,7 +54,14 @@ internal static class ProfileConverter
         return b;
     }
 
-    private static ProfileBuilder ConvertAllocs(TraceLog log)
+    internal static long AllocationBytes(Microsoft.Diagnostics.Tracing.TraceEvent ev) => ev.PayloadByName("AllocationAmount64") switch
+    {
+        long l => l,
+        ulong u => (long)u,
+        _ => System.Convert.ToInt64(ev.PayloadByName("AllocationAmount") ?? 0),
+    };
+
+    private static ProfileBuilder ConvertAllocs(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
             .AddSampleType("alloc_objects", "count")
@@ -62,23 +72,18 @@ internal static class ProfileConverter
         {
             if (ev.ProviderName != RuntimeProvider || ev.EventName != "GC/AllocationTick") continue;
 
-            var bytes = ev.PayloadByName("AllocationAmount64") switch
-            {
-                long l => l,
-                ulong u => (long)u,
-                _ => System.Convert.ToInt64(ev.PayloadByName("AllocationAmount") ?? 0),
-            };
+            var bytes = AllocationBytes(ev);
             var typeName = ev.PayloadByName("TypeName") as string;
             var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
 
-            var stack = Stack(b, ev.CallStack(), leaf);
+            var stack = Stack(b, lines, ev.CallStack(), leaf);
             if (stack.Length == 0) continue;
             b.AddSample(stack, [1, bytes]);
         }
         return b;
     }
 
-    private static ProfileBuilder ConvertContention(TraceLog log)
+    private static ProfileBuilder ConvertContention(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
             .AddSampleType("contentions", "count")
@@ -92,7 +97,7 @@ internal static class ProfileConverter
             switch (ev.EventName)
             {
                 case "Contention/Start":
-                    var stack = Stack(b, ev.CallStack(), leaf: null);
+                    var stack = Stack(b, lines, ev.CallStack(), leaf: null);
                     if (stack.Length != 0) pending[ev.ThreadID] = (stack, ev.TimeStampRelativeMSec);
                     break;
                 case "Contention/Stop":
@@ -108,12 +113,17 @@ internal static class ProfileConverter
     }
 
     /// <summary>Turns a TraceEvent call stack into pprof location ids, leaf first.</summary>
-    private static ulong[] Stack(ProfileBuilder b, TraceCallStack? callStack, string? leaf)
+    /// <param name="sampledIP">
+    /// The first frame is the interrupted instruction (CPU samples). Otherwise every frame is a return address:
+    /// the event was fired from inside a call (allocation, contention).
+    /// </param>
+    internal static ulong[] Stack(ProfileBuilder b, SourceLines lines, TraceCallStack? callStack, string? leaf, bool sampledIP = false)
     {
         var ids = new List<ulong>(64);
         if (leaf is not null) ids.Add(b.Location(leaf));
         var atLeaf = true;
-        for (var frame = callStack; frame is not null; frame = frame.Caller)
+        var first = sampledIP;
+        for (var frame = callStack; frame is not null; frame = frame.Caller, first = false)
         {
             var address = frame.CodeAddress;
             var module = address.ModuleName ?? "";
@@ -127,7 +137,8 @@ internal static class ProfileConverter
                 continue;
             atLeaf = false;
 
-            ids.Add(b.Location(name, module));
+            var (file, line) = lines.Get(address, caller: !first);
+            ids.Add(b.Location(name, file ?? module, line));
         }
         return ids.Count == (leaf is null ? 0 : 1) ? [] : ids.ToArray();
     }

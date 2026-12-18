@@ -1,0 +1,161 @@
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using Microsoft.Diagnostics.Tracing;
+using Microsoft.Diagnostics.Tracing.Etlx;
+using Microsoft.Diagnostics.Tracing.Parsers.Clr;
+
+namespace DotNetPprof;
+
+/// <summary>
+/// Source file and line of a code address: the IL offset comes from the JIT's IL-to-native maps in the trace,
+/// the line from the sequence points of the module's portable PDB next to it (no symbol server).
+/// Without a PDB, or for code without a mapping (prologs, epilogs, stubs), the line is 0.
+/// </summary>
+internal sealed class SourceLines
+{
+    // Code blocks of jitted methods, sorted by start address, with their IL-to-native map (native offset ascending).
+    private readonly List<(ulong Start, ulong End, int[] Native, int[] IL)> _code = [];
+
+    private readonly Dictionary<(CodeAddressIndex, bool), (string? File, long Line)> _cache = new();
+    private readonly Dictionary<string, MetadataReaderProvider?> _pdbs = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Reads the IL-to-native maps of the trace (TraceLog keeps them to itself) and pairs each with its code block:
+    /// while recording, the runtime sends a method's map right after its load event; in the rundown at the end,
+    /// right before it. A method can have several code blocks (tier 0, OSR, tier 1), each with its own map.
+    /// </summary>
+    public SourceLines(string nettrace)
+    {
+        var loaded = new Dictionary<long, (ulong Start, ulong Size)>();
+        var mapped = new Dictionary<long, (int[] Native, int[] IL)>();
+
+        using var source = new EventPipeEventSource(nettrace);
+        source.Clr.MethodLoadVerbose += load => loaded[load.MethodID] = (load.MethodStartAddress, (ulong)load.MethodSize);
+        source.Clr.MethodILToNativeMap += map =>
+        {
+            if (map.MethodExtent == 0 && loaded.Remove(map.MethodID, out var block)) Add(block, Read(map));
+        };
+        var rundown = new ClrRundownTraceEventParser(source);
+        rundown.MethodILToNativeMapDCStop += map =>
+        {
+            if (map.MethodExtent == 0) mapped[map.MethodID] = Read(map);
+        };
+        rundown.MethodDCStopVerbose += load =>
+        {
+            if (mapped.Remove(load.MethodID, out var map)) Add((load.MethodStartAddress, (ulong)load.MethodSize), map);
+        };
+        source.Process();
+        _code.Sort((a, b) => a.Start.CompareTo(b.Start));
+
+        static (int[] Native, int[] IL) Read(MethodILToNativeMapTraceData map)
+        {
+            var native = new int[map.CountOfMapEntries];
+            var il = new int[map.CountOfMapEntries];
+            for (var i = 0; i < native.Length; i++) { native[i] = map.NativeOffset(i); il[i] = map.ILOffset(i); }
+            Array.Sort(native, il);
+            return (native, il);
+        }
+
+        void Add((ulong Start, ulong Size) block, (int[] Native, int[] IL) map) =>
+            _code.Add((block.Start, block.Start + block.Size, map.Native, map.IL));
+    }
+
+    public SourceLines() { }
+
+
+
+    /// <param name="caller">
+    /// The address is a return address (a caller frame): it points after the call, so it is looked up
+    /// in the statement before it, the one that made the call.
+    /// </param>
+    public (string? File, long Line) Get(TraceCodeAddress address, bool caller)
+    {
+        var key = (address.CodeAddressIndex, caller);
+        if (_cache.TryGetValue(key, out var hit)) return hit;
+
+        (string? File, long Line) result = (null, 0);
+        try
+        {
+            result = Lookup(address, caller);
+        }
+        catch (Exception)
+        {
+            // Source lines are a bonus: never fail the profile for them.
+        }
+        _cache[key] = result;
+        return result;
+    }
+
+    private (string? File, long Line) Lookup(TraceCodeAddress address, bool caller)
+    {
+        var ilOffset = ILOffset(address.Address, caller);
+        var token = address.Method?.MethodToken ?? 0;
+        var module = address.ModuleFile?.FilePath;
+        if (ilOffset < 0 || (token >> 24) != 0x06 || string.IsNullOrEmpty(module)) return (null, 0);
+
+        var reader = Pdb(module)?.GetMetadataReader();
+        if (reader is null) return (null, 0);
+
+        var handle = MetadataTokens.MethodDefinitionHandle(token & 0xFFFFFF);
+        var info = reader.GetMethodDebugInformation(handle);
+        SequencePoint? best = null;
+        foreach (var sp in info.GetSequencePoints())
+        {
+            if (sp.Offset > ilOffset) break;
+            if (!sp.IsHidden) best = sp;
+        }
+        if (best is not { } point) return (null, 0);
+        var file = reader.GetString(reader.GetDocument(point.Document).Name);
+        return (file, point.StartLine);
+    }
+
+    /// <summary>
+    /// IL offset of a native address. A return address points after the call, maybe already into the code
+    /// of the next statement, so a caller frame is looked up one byte before it: inside the call instruction.
+    /// </summary>
+    private int ILOffset(ulong address, bool caller)
+    {
+        if (caller) address--;
+        int lo = 0, hi = _code.Count - 1;
+        while (lo <= hi)
+        {
+            var mid = (lo + hi) >>> 1;
+            var c = _code[mid];
+            if (address < c.Start) hi = mid - 1;
+            else if (address >= c.End) lo = mid + 1;
+            else
+            {
+                var offset = (int)(address - c.Start);
+                var i = Array.BinarySearch(c.Native, offset);
+                if (i < 0) i = ~i - 1;
+                // Special offsets: -1 no mapping, -2 prolog, -3 epilog. Use the IL before them; optimized code
+                // can start the method body inside what the map calls the prolog, so that counts as IL 0.
+                while (i >= 0 && c.IL[i] < 0 && c.IL[i] != -2) i--;
+                return i < 0 ? -1 : Math.Max(c.IL[i], 0);
+            }
+        }
+        return -1;
+    }
+
+    private MetadataReaderProvider? Pdb(string module)
+    {
+        if (_pdbs.TryGetValue(module, out var cached)) return cached;
+        MetadataReaderProvider? provider = null;
+        var pdb = Path.ChangeExtension(module, ".pdb");
+        if (File.Exists(pdb))
+        {
+            try
+            {
+                provider = MetadataReaderProvider.FromPortablePdbStream(File.OpenRead(pdb));
+                provider.GetMetadataReader(); // throws for a Windows (non-portable) PDB
+            }
+            catch (Exception)
+            {
+                provider?.Dispose();
+                provider = null;
+            }
+        }
+        _pdbs[module] = provider;
+        return provider;
+    }
+}

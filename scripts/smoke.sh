@@ -31,6 +31,10 @@ expect "$console/out/cpu.pb.gz" 'Work\.Hash'
 expect "$console/out/allocs.pb.gz" '\[alloc\] System\.String'
 expect "$console/out/mutex.pb.gz" 'Work\.Contend'
 go tool pprof -top "$console/out/cpu.pb.gz" | head -12
+# Source lines: -list shows Work.Hash in Program.cs with time on its lines.
+go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" | grep -E 'Work\.Hash.* in .*Program\.cs' >/dev/null \
+  || { go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" | head -20; fail "no source lines for Work.Hash"; }
+echo "ok: -list shows Work.Hash with source lines"
 
 echo "== Console sample with Environment.Exit (files written on ProcessExit, exit code kept)"
 rm -rf "$console/out"
@@ -43,6 +47,19 @@ for k in cpu allocs mutex; do
   go tool pprof -top "$console/out/$k.pb.gz" >/dev/null || fail "$k.pb.gz written at exit does not open"
 done
 echo "ok: exit code 3 and the files open"
+
+echo "== Heap profile: a leak shows as live bytes, its fix does not"
+# inuse_mb <profile>: the live bytes of a heap profile, in MB (integer).
+inuse_mb() { go tool pprof -top -unit=MB "$1" 2>/dev/null | sed -nE 's/.*Total samples = ([0-9.]+)MB.*/\1/p' | cut -d. -f1; }
+tuning="$root/samples/TuningConsole"
+rm -rf "$tuning/out"
+(cd "$tuning" && dotnet run -c "$config" --no-build -- leak v0 && dotnet run -c "$config" --no-build -- leak v1)
+expect "$tuning/out/leak-v0.heap.pb.gz" 'JobRunner\.Run'
+leak="$(inuse_mb "$tuning/out/leak-v0.heap.pb.gz")"
+fixed="$(inuse_mb "$tuning/out/leak-v1.heap.pb.gz")"
+[ "${leak:-0}" -ge 200 ] || fail "leak: ${leak:-?} MB in use, expected about 300"
+[ "${fixed:-999}" -le 20 ] || fail "fixed: ${fixed:-?} MB in use, expected almost nothing"
+echo "ok: leak ${leak} MB in use, fixed ${fixed} MB"
 
 echo "== Web sample (go tool pprof <URL>)"
 port=5199
@@ -66,9 +83,12 @@ fetch() {
 fetch profile cpu
 fetch allocs alloc
 fetch mutex lock
+fetch heap alloc
 expect "$work/profile.pb.gz" 'Workloads\.HashLoop|SHA256|lambda_method'
 expect "$work/allocs.pb.gz" '\[alloc\] System\.String'
 expect "$work/mutex.pb.gz" 'ContendOnLock'
+go tool pprof -top "$work/heap.pb.gz" | grep -q 'Type: inuse_space' || fail "heap.pb.gz is not an inuse_space profile"
+echo "ok: $work/heap.pb.gz is an inuse_space profile"
 
 echo "== Busy: a second profile gets 409 and go tool pprof prints the reason"
 curl -fs -o /dev/null "http://127.0.0.1:$port/debug/pprof/profile?seconds=3" &

@@ -15,13 +15,14 @@ public sealed class ProfileBuilder
     private readonly List<SampleEntry> _samples = [];
     private readonly Dictionary<SampleKey, SampleEntry> _sampleIndex = new();
 
-    // function key: (name, file) -> id
+    // function key: (name, file) -> id. Frames without a source line keep the module as file, so pprof's
+    // list command shows them apart from the source (a few samples, mostly in prologs and epilogs).
     private readonly Dictionary<(string Name, string File), ulong> _functionIndex = new();
     private readonly List<(ulong Id, long Name, long File)> _functions = [];
 
-    // one location per function (no addresses: the runtime gives us resolved names)
-    private readonly Dictionary<ulong, ulong> _locationByFunction = new();
-    private readonly List<(ulong Id, ulong FunctionId)> _locations = [];
+    // one location per function and line (no addresses: the runtime gives us resolved names)
+    private readonly Dictionary<(ulong FunctionId, long Line), ulong> _locationByFunction = new();
+    private readonly List<(ulong Id, ulong FunctionId, long Line)> _locations = [];
 
     private (long Type, long Unit)? _periodType;
     private long _period;
@@ -56,7 +57,7 @@ public sealed class ProfileBuilder
     }
 
     /// <summary>Returns the location id for a frame. Call it leaf first when you build a stack.</summary>
-    public ulong Location(string functionName, string fileName = "")
+    public ulong Location(string functionName, string fileName = "", long line = 0)
     {
         if (!_functionIndex.TryGetValue((functionName, fileName), out var fid))
         {
@@ -64,11 +65,11 @@ public sealed class ProfileBuilder
             _functionIndex[(functionName, fileName)] = fid;
             _functions.Add((fid, Intern(functionName), Intern(fileName)));
         }
-        if (!_locationByFunction.TryGetValue(fid, out var lid))
+        if (!_locationByFunction.TryGetValue((fid, line), out var lid))
         {
             lid = (ulong)_locations.Count + 1;
-            _locationByFunction[fid] = lid;
-            _locations.Add((lid, fid));
+            _locationByFunction[(fid, line)] = lid;
+            _locations.Add((lid, fid, line));
         }
         return lid;
     }
@@ -136,14 +137,15 @@ public sealed class ProfileBuilder
             m.Int64(5, Intern("[dotnet]"));
             m.Bool(7, true); // has_functions
             m.Bool(8, true); // has_filenames
+            m.Bool(9, true); // has_line_numbers
         });
 
-        foreach (var (id, fid) in _locations)
+        foreach (var (id, fid, line) in _locations)
             w.Message(4, m =>
             {
                 m.UInt64(1, id);
                 m.UInt64(2, 1);
-                m.Message(4, l => l.UInt64(1, fid));
+                m.Message(4, l => { l.UInt64(1, fid); if (line != 0) l.Int64(2, line); });
             });
 
         foreach (var (id, name, file) in _functions)
