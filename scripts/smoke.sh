@@ -34,6 +34,10 @@ go tool pprof -top "$console/out/cpu.pb.gz" | head -12
 # Source lines: -list shows Work.Hash in Program.cs with time on its lines.
 go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" | grep -E 'Work\.Hash.* in .*Program\.cs' >/dev/null \
   || { go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" | head -20; fail "no source lines for Work.Hash"; }
+# Frames without a line stay in the same function: no second Work.Hash "in <module>" without a file.
+if go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | grep -q 'could not find file'; then
+  go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | head -20; fail "Work.Hash is split: some frames have no source file"
+fi
 echo "ok: -list shows Work.Hash with source lines"
 
 echo "== Console sample with Environment.Exit (files written on ProcessExit, exit code kept)"

@@ -88,25 +88,28 @@ internal sealed class SourceLines
 
     private (string? File, long Line) Lookup(TraceCodeAddress address, bool caller)
     {
-        var ilOffset = ILOffset(address.Address, caller);
         var token = address.Method?.MethodToken ?? 0;
         var module = address.ModuleFile?.FilePath;
-        if (ilOffset < 0 || (token >> 24) != 0x06 || string.IsNullOrEmpty(module)) return (null, 0);
+        if ((token >> 24) != 0x06 || string.IsNullOrEmpty(module)) return (null, 0);
 
         var reader = Pdb(module)?.GetMetadataReader();
         if (reader is null) return (null, 0);
 
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xFFFFFF);
         var info = reader.GetMethodDebugInformation(handle);
-        SequencePoint? best = null;
+        var ilOffset = ILOffset(address.Address, caller);
+        SequencePoint? first = null, best = null;
         foreach (var sp in info.GetSequencePoints())
         {
-            if (sp.Offset > ilOffset) break;
-            if (!sp.IsHidden) best = sp;
+            if (sp.IsHidden) continue;
+            first ??= sp;
+            if (ilOffset >= 0 && sp.Offset <= ilOffset) best = sp;
         }
-        if (best is not { } point) return (null, 0);
+        // No line for this address (no IL map, e.g. code jitted before the recording without a rundown map):
+        // still give the method's file, so that its samples stay in the same function as the others.
+        if ((best ?? first) is not { } point) return (null, 0);
         var file = reader.GetString(reader.GetDocument(point.Document).Name);
-        return (file, point.StartLine);
+        return (file, best is null ? 0 : point.StartLine);
     }
 
     /// <summary>
