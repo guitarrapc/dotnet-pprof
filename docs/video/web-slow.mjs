@@ -113,7 +113,7 @@ await card(browser, png('summary'), `
 const big = page => page.evaluate(() => { document.body.style.zoom = '1.25'; });
 await webUI(browser, steps.v0.profile, path.join(work, 'web-v0.webm'), async (page, base) => {
   await page.goto(`${base}/ui/flamegraph`); await big(page); await page.waitForTimeout(2000);
-  await point(page, page.getByText('Catalog.SearchV0(class System.String)', { exact: true }).first(), true);
+  await point(page, page.getByText('Catalog.SearchV0', { exact: true }).first(), true);
   await page.waitForTimeout(1000);
   await page.locator('#search').click();
   await page.keyboard.type('Sort', { delay: 150 });
@@ -121,7 +121,7 @@ await webUI(browser, steps.v0.profile, path.join(work, 'web-v0.webm'), async (pa
 });
 await webUI(browser, steps.v1.profile, path.join(work, 'web-v1.webm'), async (page, base) => {
   await page.goto(`${base}/ui/flamegraph`); await big(page); await page.waitForTimeout(2000);
-  await point(page, page.getByText('Catalog.SearchV1(class System.String)', { exact: true }).first(), true);
+  await point(page, page.getByText('Catalog.SearchV1', { exact: true }).first(), true);
   await page.waitForTimeout(1500);
   await page.goto(`${base}/ui/source?f=SearchV1`); await big(page); await page.waitForTimeout(1000);
   await point(page, page.getByText('p.Name.ToLower().Contains').first());
@@ -129,7 +129,7 @@ await webUI(browser, steps.v1.profile, path.join(work, 'web-v1.webm'), async (pa
 });
 await webUI(browser, steps.v2.profile, path.join(work, 'web-v2.webm'), async (page, base) => {
   await page.goto(`${base}/ui/flamegraph`); await big(page); await page.waitForTimeout(2000);
-  await point(page, page.getByText('Catalog.SearchV2(class System.String)', { exact: true }).first());
+  await point(page, page.getByText('Catalog.SearchV2', { exact: true }).first());
   await page.waitForTimeout(2500);
 });
 

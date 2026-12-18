@@ -9,8 +9,8 @@ namespace DotNetPprof;
 /// <para>
 /// An inlined method has no frame: its code runs inside the caller, and the JIT maps that code to the IL offset of
 /// the call. So a stack shows the caller's statement, then whatever the inlined method called. If that statement
-/// does not call the next frame itself, something in between was inlined; when the statement calls exactly one
-/// method of the same module (the app's own code), that is the one. The runtime does not report inlining for code
+/// does not call the next frame itself, something in between was inlined; when the statement calls nothing but
+/// one method of the same module (the app's own code), that is the one. The runtime does not report inlining for code
 /// jitted before the recording, so this is the only way to bring such a method back.
 /// </para>
 /// </summary>
@@ -44,8 +44,10 @@ internal sealed class CallSites
             return null;
         }
 
-        var own = calls.Where(t => (t >> 24) == 0x06).Distinct().ToList();
-        if (own.Count != 1) return null;
+        // Only a statement that calls nothing but one method of its own module: when it also calls framework
+        // code (p.Name.ToLower()), the inlined method may as well be that framework method.
+        var own = calls.Distinct().ToList();
+        if (own.Count != 1 || (own[0] >> 24) != 0x06) return null;
         var name = FullName(md, MetadataTokens.MethodDefinitionHandle(own[0] & 0xFFFFFF));
         return name is null ? null : (name, own[0]);
     }

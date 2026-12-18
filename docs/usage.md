@@ -2,7 +2,7 @@
 
 This page walks through the whole loop with real output: add one line to your app, run it, open the profile with `go tool pprof`, and find the hot spot. If you have used pprof in Go, there is nothing new to learn. If you have not, this is all there is.
 
-For real problems found and fixed with these steps (slow code and memory leaks, console and ASP.NET Core), see [examples.md](examples.md).
+For real problems found and fixed with these steps (slow code and memory leaks, console and ASP.NET Core), see [examples.md](examples.md). For agents and scripts, see [agents.md](agents.md).
 
 All output on this page was recorded with the samples in this repository (.NET 10, Go 1.24, Linux x64). macOS and Windows give the same output.
 
