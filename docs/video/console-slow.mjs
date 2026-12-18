@@ -127,7 +127,7 @@ await webUI(browser, prof('v2'), path.join(work, 'web-v2.webm'), async (page, ba
   await page.goto(`${base}/ui/flamegraph`); await big(page); await page.waitForTimeout(2500);
   await point(page, page.getByText('LogAnalyzerV2.UniqueErrorCodes', { exact: true }).first());
   await page.waitForTimeout(1500);
-  await point(page, page.getByText('LogFile.Generate(int32)', { exact: true }).first());
+  await point(page, page.getByText('LogFile.Generate', { exact: true }).first());
   await page.waitForTimeout(2500);
 });
 

@@ -92,7 +92,7 @@ await card(browser, png('summary'), `
 const big = page => page.evaluate(() => { document.body.style.zoom = '1.35'; });
 await webUI(browser, prof('v0'), path.join(work, 'web-v0.webm'), async (page, base) => {
   await page.goto(`${base}/ui/flamegraph`); await big(page); await page.waitForTimeout(2000);
-  await point(page, page.getByText('Job..ctor(bool)', { exact: true }).first(), true);
+  await point(page, page.getByText('Job..ctor', { exact: true }).first(), true);
   await page.waitForTimeout(1500);
   await page.goto(`${base}/ui/source?f=Job..ctor`); await big(page); await page.waitForTimeout(1000);
   await point(page, page.getByText('new byte[16 * 1024]').first());
