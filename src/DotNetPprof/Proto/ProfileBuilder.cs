@@ -21,8 +21,9 @@ public sealed class ProfileBuilder
     private readonly List<(ulong Id, long Name, long SystemName, long File)> _functions = [];
 
     // one location per function and line (no addresses: the runtime gives us resolved names)
-    private readonly Dictionary<(ulong FunctionId, long Line), ulong> _locationByFunction = new();
-    private readonly List<(ulong Id, ulong FunctionId, long Line)> _locations = [];
+    private readonly Dictionary<(ulong FunctionId, long Line, ulong InlinedFunctionId), ulong> _locationByFunction = new();
+    private int _inlinedLocations;
+    private readonly List<(ulong Id, ulong FunctionId, long Line, ulong InlinedFunctionId)> _locations = [];
 
     private (long Type, long Unit)? _periodType;
     private long _period;
@@ -59,21 +60,32 @@ public sealed class ProfileBuilder
     /// <summary>Returns the location id for a frame. Call it leaf first when you build a stack.</summary>
     /// <param name="functionName">The name pprof shows and matches (top, list, -focus).</param>
     /// <param name="systemName">The full name, e.g. with the parameter types. The first one seen is kept.</param>
-    public ulong Location(string functionName, string fileName = "", long line = 0, string? systemName = null)
+    /// <param name="inlined">A method inlined at this frame: pprof shows it as a frame of its own, without a line.</param>
+    public ulong Location(string functionName, string fileName = "", long line = 0, string? systemName = null,
+        (string Name, string File)? inlined = null)
     {
-        if (!_functionIndex.TryGetValue((functionName, fileName), out var fid))
-        {
-            fid = (ulong)_functions.Count + 1;
-            _functionIndex[(functionName, fileName)] = fid;
-            _functions.Add((fid, Intern(functionName), Intern(systemName ?? functionName), Intern(fileName)));
-        }
-        if (!_locationByFunction.TryGetValue((fid, line), out var lid))
+        var fid = Function(functionName, fileName, systemName);
+        var inlinedFid = inlined is { } i ? Function(i.Name, i.File, null) : 0;
+        if (!_locationByFunction.TryGetValue((fid, line, inlinedFid), out var lid))
         {
             lid = (ulong)_locations.Count + 1;
-            _locationByFunction[(fid, line)] = lid;
-            _locations.Add((lid, fid, line));
+            _locationByFunction[(fid, line, inlinedFid)] = lid;
+            _locations.Add((lid, fid, line, inlinedFid));
+            if (inlinedFid != 0 && _inlinedLocations++ == 0)
+                AddComment("dotnet-pprof: some frames are methods the JIT inlined, told from the IL of the call site; they have no line numbers");
         }
         return lid;
+    }
+
+    private ulong Function(string name, string file, string? systemName)
+    {
+        if (!_functionIndex.TryGetValue((name, file), out var fid))
+        {
+            fid = (ulong)_functions.Count + 1;
+            _functionIndex[(name, file)] = fid;
+            _functions.Add((fid, Intern(name), Intern(systemName ?? name), Intern(file)));
+        }
+        return fid;
     }
 
     /// <summary>
@@ -142,11 +154,13 @@ public sealed class ProfileBuilder
             m.Bool(9, true); // has_line_numbers
         });
 
-        foreach (var (id, fid, line) in _locations)
+        foreach (var (id, fid, line, inlinedFid) in _locations)
             w.Message(4, m =>
             {
                 m.UInt64(1, id);
                 m.UInt64(2, 1);
+                // Inlined functions come first, the function they were inlined into last.
+                if (inlinedFid != 0) m.Message(4, l => l.UInt64(1, inlinedFid));
                 m.Message(4, l => { l.UInt64(1, fid); if (line != 0) l.Int64(2, line); });
             });
 
