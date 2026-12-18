@@ -49,10 +49,10 @@ echo "== Heap profile: a leak shows as live bytes, its fix does not"
 inuse_mb() { go tool pprof -top -unit=MB "$1" 2>/dev/null | sed -nE 's/.*Total samples = ([0-9.]+)MB.*/\1/p' | cut -d. -f1; }
 tuning="$root/samples/TuningConsole"
 rm -rf "$tuning/out"
-(cd "$tuning" && dotnet run -c "$config" --no-build -- leak && dotnet run -c "$config" --no-build -- leak --fixed)
-expect "$tuning/out/leak.heap.pb.gz" 'JobRunner\.Run'
-leak="$(inuse_mb "$tuning/out/leak.heap.pb.gz")"
-fixed="$(inuse_mb "$tuning/out/leak-fixed.heap.pb.gz")"
+(cd "$tuning" && dotnet run -c "$config" --no-build -- leak v0 && dotnet run -c "$config" --no-build -- leak v1)
+expect "$tuning/out/leak-v0.heap.pb.gz" 'JobRunner\.Run'
+leak="$(inuse_mb "$tuning/out/leak-v0.heap.pb.gz")"
+fixed="$(inuse_mb "$tuning/out/leak-v1.heap.pb.gz")"
 [ "${leak:-0}" -ge 200 ] || fail "leak: ${leak:-?} MB in use, expected about 300"
 [ "${fixed:-999}" -le 20 ] || fail "fixed: ${fixed:-?} MB in use, expected almost nothing"
 echo "ok: leak ${leak} MB in use, fixed ${fixed} MB"

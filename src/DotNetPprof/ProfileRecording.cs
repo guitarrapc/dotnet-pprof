@@ -23,6 +23,7 @@ internal sealed class ProfileRecording
     private const long KwLoader = 0x8;
     private const long KwJit = 0x10;
     private const long KwContention = 0x4000;
+    private const long KwJittedMethodILToNativeMap = 0x20000;
     private const long KwGCHeapSurvivalAndMovement = 0x400000;
     // Keywords dotnet-trace uses for its cpu-sampling profile.
     private const long KwDotnetTraceDefault = 0x14C14FCCBD;
@@ -141,8 +142,9 @@ internal sealed class ProfileRecording
                 using var log = new TraceLog(etlx);
 
                 var result = new Dictionary<ProfileKind, ProfileBuilder>();
+                var lines = new SourceLines(log);
                 foreach (var kind in _kinds)
-                    result[kind] = ProfileConverter.Convert(kind, log);
+                    result[kind] = ProfileConverter.Convert(kind, log, lines);
                 var tConverted = _sw.Elapsed;
 
                 // Timings make the cost of a profile visible to whoever reads it (the pprof header).
@@ -172,7 +174,7 @@ internal sealed class ProfileRecording
     private static EventPipeProvider[] Providers(IEnumerable<ProfileKind> kinds)
     {
         var level = EventLevel.Informational;
-        long keywords = KwLoader | KwJit;
+        long keywords = KwLoader | KwJit | KwJittedMethodILToNativeMap; // the IL map gives source lines
         var sampleProfiler = false;
         foreach (var kind in kinds)
         {

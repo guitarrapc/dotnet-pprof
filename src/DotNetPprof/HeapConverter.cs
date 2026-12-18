@@ -15,7 +15,7 @@ internal static class HeapConverter
 
     private const int BlockingGCType = 0; // GCType: 0 NonConcurrentGC, 1 BackgroundGC, 2 ForegroundGC
 
-    public static ProfileBuilder Convert(TraceLog log)
+    public static ProfileBuilder Convert(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
             .AddSampleType("alloc_objects", "count")
@@ -47,7 +47,7 @@ internal static class HeapConverter
                 {
                     var typeName = tick.TypeName;
                     var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
-                    var stack = ProfileConverter.Stack(b, ev.CallStack(), leaf);
+                    var stack = ProfileConverter.Stack(b, lines, ev.CallStack(), leaf);
                     if (stack.Length == 0) continue;
                     var sample = new Sample(stack, ProfileConverter.AllocationBytes(ev), all.Count);
                     all.Add(sample);

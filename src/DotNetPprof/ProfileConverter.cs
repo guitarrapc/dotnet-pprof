@@ -11,17 +11,19 @@ internal static class ProfileConverter
 
     private const long SampleIntervalNanos = 1_000_000; // SampleProfiler samples every 1 ms.
 
-    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => kind switch
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => Convert(kind, log, new SourceLines(log));
+
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines) => kind switch
     {
-        ProfileKind.Cpu => ConvertSamples(log, wall: false),
-        ProfileKind.Wall => ConvertSamples(log, wall: true),
-        ProfileKind.Allocs => ConvertAllocs(log),
-        ProfileKind.Mutex => ConvertContention(log),
-        ProfileKind.Heap => HeapConverter.Convert(log),
+        ProfileKind.Cpu => ConvertSamples(log, lines, wall: false),
+        ProfileKind.Wall => ConvertSamples(log, lines, wall: true),
+        ProfileKind.Allocs => ConvertAllocs(log, lines),
+        ProfileKind.Mutex => ConvertContention(log, lines),
+        ProfileKind.Heap => HeapConverter.Convert(log, lines),
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
-    private static ProfileBuilder ConvertSamples(TraceLog log, bool wall)
+    private static ProfileBuilder ConvertSamples(TraceLog log, SourceLines lines, bool wall)
     {
         var valueType = wall ? "wall" : "cpu";
         var b = new ProfileBuilder()
@@ -44,7 +46,7 @@ internal static class ProfileConverter
             stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1;
             if (!wall && System.Convert.ToInt32(raw ?? 0) != 2) continue;
 
-            var stack = Stack(b, ev.CallStack(), leaf: null);
+            var stack = Stack(b, lines, ev.CallStack(), leaf: null);
             if (stack.Length == 0) continue;
             b.AddSample(stack, [1, SampleIntervalNanos], [("thread", null, ev.ThreadID), ("thread_state", state, 0)]);
         }
@@ -59,7 +61,7 @@ internal static class ProfileConverter
         _ => System.Convert.ToInt64(ev.PayloadByName("AllocationAmount") ?? 0),
     };
 
-    private static ProfileBuilder ConvertAllocs(TraceLog log)
+    private static ProfileBuilder ConvertAllocs(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
             .AddSampleType("alloc_objects", "count")
@@ -74,14 +76,14 @@ internal static class ProfileConverter
             var typeName = ev.PayloadByName("TypeName") as string;
             var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
 
-            var stack = Stack(b, ev.CallStack(), leaf);
+            var stack = Stack(b, lines, ev.CallStack(), leaf);
             if (stack.Length == 0) continue;
             b.AddSample(stack, [1, bytes]);
         }
         return b;
     }
 
-    private static ProfileBuilder ConvertContention(TraceLog log)
+    private static ProfileBuilder ConvertContention(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
             .AddSampleType("contentions", "count")
@@ -95,7 +97,7 @@ internal static class ProfileConverter
             switch (ev.EventName)
             {
                 case "Contention/Start":
-                    var stack = Stack(b, ev.CallStack(), leaf: null);
+                    var stack = Stack(b, lines, ev.CallStack(), leaf: null);
                     if (stack.Length != 0) pending[ev.ThreadID] = (stack, ev.TimeStampRelativeMSec);
                     break;
                 case "Contention/Stop":
@@ -111,7 +113,7 @@ internal static class ProfileConverter
     }
 
     /// <summary>Turns a TraceEvent call stack into pprof location ids, leaf first.</summary>
-    internal static ulong[] Stack(ProfileBuilder b, TraceCallStack? callStack, string? leaf)
+    internal static ulong[] Stack(ProfileBuilder b, SourceLines lines, TraceCallStack? callStack, string? leaf)
     {
         var ids = new List<ulong>(64);
         if (leaf is not null) ids.Add(b.Location(leaf));
@@ -130,7 +132,8 @@ internal static class ProfileConverter
                 continue;
             atLeaf = false;
 
-            ids.Add(b.Location(name, module));
+            var (file, line) = lines.Get(address);
+            ids.Add(b.Location(name, file ?? module, line));
         }
         return ids.Count == (leaf is null ? 0 : 1) ? [] : ids.ToArray();
     }

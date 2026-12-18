@@ -2,25 +2,31 @@ using DotNetPprof;
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Caching.Memory;
 
-// Two typical problems in a web API, each with a slow (or leaking) version and a fixed one.
-// Start with --fixed to run the fixed versions, like deploying the fix. The walkthrough is in docs/examples.md.
+// Find, fix and check with pprof, one step at a time, in a web API. The walkthrough is in docs/examples.md.
+// Choose the version of each endpoint at start, like deploying a fix:
 //
-//   dotnet run -c Release                # GET /search?q=...  and  GET /report?id=...&t=...
-//   dotnet run -c Release -- --fixed
-var isFixed = args.Contains("--fixed");
+//   dotnet run -c Release                                 # GET /search?q=...  and  GET /report?id=...&t=...  (v0)
+//   dotnet run -c Release -- --search v1 --report v1
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Logging.ClearProviders();
 builder.Services.AddMemoryCache(o => o.SizeLimit = 1_000);
 var app = builder.Build();
+var searchVersion = app.Configuration["search"] ?? "v0";
+var reportVersion = app.Configuration["report"] ?? "v0";
 
 app.MapPprof(); // Never expose this without protection in production.
 
 var catalog = Catalog.Create(50_000);
-app.MapGet("/search", (string q) => isFixed ? catalog.SearchFixed(q) : catalog.Search(q));
+app.MapGet("/search", (string q) => searchVersion switch
+{
+    "v0" => catalog.SearchV0(q),
+    "v1" => catalog.SearchV1(q),
+    _ => catalog.SearchV2(q),
+});
 
 app.MapGet("/report", (int id, long t, IMemoryCache cache) =>
-    isFixed ? ReportsFixed.Get(cache, id) : Reports.Get(id, t));
+    reportVersion == "v0" ? Reports.GetV0(id, t) : Reports.GetV1(cache, id));
 
 // The symptom of a leak: the heap only grows.
 app.MapGet("/stats", () => new
@@ -30,7 +36,6 @@ app.MapGet("/stats", () => new
     cachedReports = Reports.Count,
 });
 
-app.Logger.LogInformation("fixed={Fixed}", isFixed);
 app.Run();
 
 sealed record Product(int Id, string Name);
@@ -46,23 +51,39 @@ sealed class Catalog(Product[] products)
             .ToArray());
     }
 
-    // Slow: two new strings for every product on every request.
-    public Product[] Search(string q) =>
+    // v0: the first, careless version. Two new lowercase strings for every product, on every request.
+    public Product[] SearchV0(string q) =>
         products.Where(p => p.Name.ToLower().Contains(q.ToLower())).Take(20).ToArray();
 
-    // Fixed: compare in place, without allocating.
-    public Product[] SearchFixed(string q) =>
+    // v1: pprof showed the time in ToLower on this line. Lowercase the query once.
+    public Product[] SearchV1(string q)
+    {
+        var query = q.ToLower();
+        return products.Where(p => p.Name.ToLower().Contains(query)).Take(20).ToArray();
+    }
+
+    // v2 (final): pprof still showed ToLower, now for every product name. Compare without copying.
+    public Product[] SearchV2(string q) =>
         products.Where(p => p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)).Take(20).ToArray();
 }
 
-// Leak: the cache key includes the client's timestamp `t`, so every request adds an entry, and nothing removes one.
 static class Reports
 {
+    // v0: the cache key includes the client's timestamp `t`, so every request adds an entry, and nothing removes one.
     private static readonly ConcurrentDictionary<string, byte[]> Cache = new();
 
     public static int Count => Cache.Count;
 
-    public static int Get(int id, long t) => Cache.GetOrAdd($"report:{id}:{t}", _ => Render(id)).Length;
+    public static int GetV0(int id, long t) => Cache.GetOrAdd($"report:{id}:{t}", _ => Render(id)).Length;
+
+    // v1: pprof's heap profile showed the reports of this cache still alive. Key by what the report
+    // depends on (id), and give the cache a size limit (AddMemoryCache(o => o.SizeLimit = 1_000)).
+    public static int GetV1(IMemoryCache cache, int id) =>
+        cache.GetOrCreate($"report:{id}", entry =>
+        {
+            entry.Size = 1;
+            return Render(id);
+        })!.Length;
 
     public static byte[] Render(int id)
     {
@@ -70,15 +91,4 @@ static class Reports
         Random.Shared.NextBytes(report);
         return report;
     }
-}
-
-// Fixed: the key is what the report depends on (id), and the cache has a size limit.
-static class ReportsFixed
-{
-    public static int Get(IMemoryCache cache, int id) =>
-        cache.GetOrCreate($"report:{id}", entry =>
-        {
-            entry.Size = 1;
-            return Reports.Render(id);
-        })!.Length;
 }
