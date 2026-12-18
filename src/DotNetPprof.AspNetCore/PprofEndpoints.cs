@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using DotNetPprof.Proto;
 
 namespace DotNetPprof;
 
@@ -24,24 +25,60 @@ public static class PprofEndpoints
         return group;
     }
 
-    private static async Task<IResult> Collect(HttpContext ctx, ProfileKind kind, int seconds)
+    private static async Task Collect(HttpContext ctx, ProfileKind kind, int seconds)
     {
         if (seconds is < 1 or > 600)
-            return Results.BadRequest("seconds must be between 1 and 600");
+        {
+            await Error(ctx, StatusCodes.Status400BadRequest, "seconds must be between 1 and 600");
+            return;
+        }
 
+        var response = ctx.Response;
+        ProfileBuilder profile;
         try
         {
-            var profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(seconds), ctx.RequestAborted);
-            return Results.File(profile.ToGzipBytes(), "application/octet-stream", "profile");
+            // Send the headers as soon as the recording runs, like Go's handler sends them before the body.
+            // go tool pprof gives up on the headers after 1.5 x seconds + 5 s; the stop and the conversion
+            // (slower on a small or busy machine) must not count against that.
+            profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(seconds), async () =>
+            {
+                response.ContentType = "application/octet-stream";
+                response.Headers.ContentDisposition = "attachment; filename=\"profile\"";
+                await response.StartAsync(ctx.RequestAborted);
+                await response.Body.FlushAsync(ctx.RequestAborted); // Kestrel holds the headers until a flush.
+            }, ctx.RequestAborted);
         }
         catch (ProfilerBusyException e)
         {
-            return Results.Problem(e.Message, statusCode: StatusCodes.Status409Conflict);
+            await Error(ctx, StatusCodes.Status409Conflict, e.Message);
+            return;
         }
         catch (ProfilerUnavailableException e)
         {
-            return Results.Problem(e.Message, statusCode: StatusCodes.Status503ServiceUnavailable);
+            await Error(ctx, StatusCodes.Status503ServiceUnavailable, e.Message);
+            return;
         }
+        catch (Exception) when (response.HasStarted && !ctx.RequestAborted.IsCancellationRequested)
+        {
+            // The status is already 200: cut the connection so the client reports an error instead of reading a bad profile.
+            ctx.Abort();
+            throw;
+        }
+
+        await response.Body.WriteAsync(profile.ToGzipBytes(), ctx.RequestAborted);
+    }
+
+    /// <summary>
+    /// An error the way Go's net/http/pprof writes it: plain text with the X-Go-Pprof header,
+    /// so go tool pprof prints the reason ("server response: 409 Conflict - profiling is already in use").
+    /// </summary>
+    private static Task Error(HttpContext ctx, int status, string message)
+    {
+        ctx.Response.StatusCode = status;
+        ctx.Response.ContentType = "text/plain; charset=utf-8";
+        ctx.Response.Headers["X-Go-Pprof"] = "1";
+        ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        return ctx.Response.WriteAsync(message + "\n", ctx.RequestAborted);
     }
 
     private const string IndexHtml = """

@@ -35,29 +35,3 @@ jobs:
       - name: Smoke test
         shell: bash
         run: ./scripts/smoke.sh
-      - name: Diagnose (temporary)
-        if: always() && runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -x
-          sysctl -n machdep.cpu.brand_string hw.ncpu || true
-          cd samples/ConsoleSample
-          sed -i '' 's/^using var profile = Pprof.Start(/using var profile = Environment.GetEnvironmentVariable("OFF") is not null ? null : Pprof.Start(/' Program.cs
-          dotnet build -c Release -v q --nologo
-          OFF=1 dotnet run -c Release --no-build
-          dotnet run -c Release --no-build
-          go tool pprof -top out/cpu.pb.gz | head -20
-          go tool pprof -top -tagfocus=thread_state=External -tagshow=thread_state out/cpu.pb.gz | head -3 || true
-          cd ../SampleApp
-          ASPNETCORE_URLS=http://127.0.0.1:5299 dotnet run -c Release --no-launch-profile > /tmp/app.log 2>&1 &
-          for i in $(seq 1 60); do curl -fs http://127.0.0.1:5299/cpu >/dev/null && break; sleep 1; done
-          for s in 1 3; do
-            curl -s -o /tmp/p$s.pb.gz -w "idle seconds=$s total=%{time_total}s code=%{http_code}\n" "http://127.0.0.1:5299/debug/pprof/profile?seconds=$s"
-            go tool pprof -top /tmp/p$s.pb.gz 2>&1 | grep -E "timings|samples:"
-          done
-          (end=$((SECONDS+6)); while [ $SECONDS -lt $end ]; do curl -fs http://127.0.0.1:5299/cpu >/dev/null; done) &
-          curl -s -o /tmp/pl.pb.gz -w "loaded seconds=3 total=%{time_total}s code=%{http_code}\n" "http://127.0.0.1:5299/debug/pprof/profile?seconds=3"
-          go tool pprof -top /tmp/pl.pb.gz 2>&1 | grep -E "timings|samples:"
-          wait $!
-          for i in 1 2 3; do curl -s -o /dev/null -w "cpu endpoint no profiling: %{time_total}s\n" http://127.0.0.1:5299/cpu; done
-          tail -20 /tmp/app.log

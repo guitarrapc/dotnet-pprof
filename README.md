@@ -2,7 +2,7 @@
 
 Bring the Go pprof experience to .NET. Profiles are written in the pprof format (profile.proto, gzip), so `go tool pprof` opens them as they are: flame graphs, `top`, `-diff_base`, and continuous profilers such as Pyroscope or Parca.
 
-> Status: proof of concept. Tested on Windows and Linux with .NET 10. Not yet tested on macOS.
+> Status: proof of concept. Tested on Windows, Linux and macOS (Apple silicon and Intel) with .NET 10. CI runs an end-to-end smoke test on all of them.
 
 Like Go, it has layers:
 
@@ -49,7 +49,9 @@ go tool pprof -http=: http://127.0.0.1:5199/debug/pprof/profile?seconds=30
 | `/debug/pprof/allocs` | Allocations (the type is added as the leaf frame `[alloc] TypeName`) | GC AllocationTick (about every 100 KB) | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | Contention Start/Stop | 10 |
 
-Only one profile runs at a time. A second request gets 409. When the diagnostics port is not available, the endpoints return 503 with the reason.
+Only one profile runs at a time. A second request gets 409. When the diagnostics port is not available, the endpoints return 503 with the reason. Errors are plain text with the `X-Go-Pprof` header, like Go's, so `go tool pprof` prints the reason (`server response: 409 Conflict - profiling is already in use`).
+
+The response headers are sent as soon as the recording starts, like Go's handler. `go tool pprof` waits at most 1.5 x `seconds` + 5 s for the headers, so the stop and the conversion, slower on a small or busy machine, do not make it time out.
 
 Sample: [samples/SampleApp](samples/SampleApp/Program.cs)
 
@@ -95,7 +97,13 @@ Sample: [samples/Benchmarks](samples/Benchmarks/Program.cs)
 | Linux + `--read-only` (read-only /tmp) | 503: the diagnostics socket cannot be created in /tmp |
 | `DOTNET_EnableDiagnostics=0` | 503 with the reason |
 | BenchmarkDotNet 0.15.8 (Windows) | 2 benchmarks x cpu / allocs gave 4 files; `-diff_base` compared them |
-| macOS | Not tested yet |
+| macOS, Apple silicon and Intel (GitHub Actions `macos-latest`, `macos-15-intel`) | Console (also with `Environment.Exit`) and web cpu / allocs / mutex opened with `go tool pprof`. Same behavior as Linux: the diagnostics socket is created in `$TMPDIR` |
+
+Run the same end-to-end check locally (needs the .NET 10 SDK and Go; on Windows use Git Bash):
+
+```bash
+./scripts/smoke.sh
+```
 
 ```powershell
 docker build -t dotnet-pprof-sample .
@@ -112,4 +120,4 @@ From Windows, use `127.0.0.1` and not `localhost` to reach a Docker Desktop cont
 - No source line numbers yet (function level only).
 - `heap` (retention graph) and `goroutine` (async stacks) are not implemented.
 - EventPipe adds overhead while recording, and the conversion uses a temporary file and memory. The effect on application throughput is not measured yet.
-- Requires the diagnostics port (`DOTNET_EnableDiagnostics` not 0) and a writable temp directory.
+- Requires the diagnostics port (`DOTNET_EnableDiagnostics` not 0) and a writable temp directory. On macOS and Linux the runtime creates its diagnostics socket in `$TMPDIR` (or `/tmp`); the app and dotnet-pprof run in the same process, so they always agree on it.

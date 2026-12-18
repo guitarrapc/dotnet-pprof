@@ -70,4 +70,13 @@ expect "$work/profile.pb.gz" 'Workloads\.HashLoop|SHA256|lambda_method'
 expect "$work/allocs.pb.gz" '\[alloc\] System\.String'
 expect "$work/mutex.pb.gz" 'ContendOnLock'
 
+echo "== Busy: a second profile gets 409 and go tool pprof prints the reason"
+curl -fs -o /dev/null "http://127.0.0.1:$port/debug/pprof/profile?seconds=3" &
+busy_pid=$!
+sleep 1
+busy="$(go tool pprof -top "http://127.0.0.1:$port/debug/pprof/profile?seconds=1" 2>&1 || true)"
+wait "$busy_pid"
+grep -q "409 Conflict - profiling is already in use" <<<"$busy" || { echo "$busy"; fail "no 409 with the reason"; }
+echo "ok: 409 with the reason"
+
 echo "All smoke checks passed on $(uname -s) $(uname -m)"
