@@ -143,7 +143,7 @@ Showing top 6 nodes out of 44
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | 10 |
 | `/debug/pprof/heap` | Live heap: allocations of the recording still alive at its end, after a full GC | 30 |
 
-> The web sample above runs with `dotnet run` (Debug). In Release builds, small methods such as `Workloads.HashLoop` are inlined and their time goes to the caller (here a `dynamicClass.lambda_method`). Go's pprof restores inlined frames; EventPipe stacks do not carry that information. See [Known limitations](../README.md#known-limitations).
+> The web sample above runs with `dotnet run` (Debug). In Release builds, small methods such as `Workloads.HashLoop` are inlined and their time goes to the caller (here a `dynamicClass.lambda_method`). Go's pprof restores inlined frames; EventPipe stacks do not carry that information. See [Known limitations](reference.md#known-limitations).
 
 ## 3. Analyze in the terminal: top, peek, list
 

@@ -1,128 +1,73 @@
 # dotnet-pprof
 
-Bring the Go pprof experience to .NET. Profiles are written in the pprof format (profile.proto, gzip), so `go tool pprof` opens them as they are: flame graphs, `top`, `-diff_base`, and continuous profilers such as Pyroscope or Parca.
+Profile .NET apps with pprof, as easily as in Go. Add one line, then open the profile with `go tool pprof`: `top`, `list`, flame graphs, `-diff_base`.
 
-> Status: proof of concept. Tested on Windows, Linux and macOS (Apple silicon and Intel) with .NET 10. CI runs an end-to-end smoke test on all of them.
+![Flame graph of an ASP.NET Core API: Catalog.SearchV0 spends most of its time sorting](docs/images/readme-flamegraph.png)
 
-- Walkthrough with real output, GIFs and screenshots (code, run, `go tool pprof`, flame graph): [docs/usage.md](docs/usage.md)
-- Find, fix and check, step by step with videos: slow code and memory leaks, in a console app and in ASP.NET Core: [docs/examples.md](docs/examples.md)
-- For coding agents (LLMs) and scripts: non-interactive commands, what each profile means, things that look wrong but are not, and a snippet for AGENTS.md: [docs/agents.md](docs/agents.md)
+<img src="docs/images/readme-graph.png" alt="Call graph: SearchV0 → ArraySortHelper.Sort → IntroSort, 9.05 s of 10.02 s" width="340" align="right">
 
-Like Go, it has layers:
+The flame graph and the call graph above are `go tool pprof -http=:` on a 5 second CPU profile of a web API under load: one search endpoint sorts 50,000 products on every request. `list Catalog.SearchV0` then points at the line:
 
-| Project | Role | Go counterpart |
-|---|---|---|
-| `DotNetPprof` | Collection, conversion and the in-process API. No ASP.NET Core dependency | `runtime/pprof` |
-| `DotNetPprof.AspNetCore` | Thin HTTP layer: `/debug/pprof/*` | `net/http/pprof` |
-| `DotNetPprof.BenchmarkDotNet` | Diagnoser that writes pprof files per benchmark | `go test -bench -cpuprofile` |
+```text
+     203ms      9.31s     60:        foreach (var p in products.OrderBy(p => p.Name))
+     402ms      705ms     62:            if (p.Name.ToLower().Contains(q.ToLower()))
+```
 
-## Console app (like runtime/pprof)
+> Status: proof of concept. Windows, Linux and macOS with .NET 10; CI runs an end-to-end test on all of them.
+
+<br clear="right">
+
+## Usage
+
+**Console app** (like `runtime/pprof`): the files are written when the `using` ends.
 
 ```csharp
-// Go: pprof.StartCPUProfile(f); defer pprof.StopCPUProfile()
-using var _ = Pprof.StartCpuProfile("cpu.pb.gz");
-
-// Several profiles from one recording (like github.com/pkg/profile)
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", Allocs = "allocs.pb.gz", Mutex = "mutex.pb.gz", Heap = "heap.pb.gz" });
 ```
 
-```powershell
-go tool pprof -http=: cpu.pb.gz
+```console
+$ go tool pprof -http=: cpu.pb.gz
 ```
 
-- The files are written on `Dispose` (the end of `Main`). `Pprof.Stop()` stops the profile explicitly.
-- When `Dispose` does not run, for example after `Environment.Exit`, the files are still written on `ProcessExit`. Go has no such safety net: `os.Exit` skips `defer`. At that point the diagnostics port is already closed and no rundown is possible, so the header shows `WARNING ... without rundown`. In our tests the method names were still resolved, but the end of the recording can be missing.
-- A failure to write the profile never throws into the app and never changes its exit code. It is only reported on stderr.
-
-Sample: [samples/ConsoleSample](samples/ConsoleSample/Program.cs)
-
-## Web (like net/http/pprof)
+**ASP.NET Core** (like `net/http/pprof`):
 
 ```csharp
-app.MapPprof(); // Protect it in production: RequireAuthorization(), a separate port, ...
+app.MapPprof(); // protect it in production: RequireAuthorization(), a separate port, ...
 ```
 
-```powershell
-go tool pprof -http=: http://127.0.0.1:5199/debug/pprof/profile?seconds=30
+```console
+$ go tool pprof -http=: 'http://127.0.0.1:5000/debug/pprof/profile?seconds=30'
 ```
 
-| Path | Content | Source | Default seconds |
-|---|---|---|---|
-| `/debug/pprof/profile` | CPU (threads running managed code only) | SampleProfiler (1 ms) | 30 |
-| `/debug/pprof/wall` | Wall clock (all managed threads, also waiting ones) | SampleProfiler (1 ms) | 30 |
-| `/debug/pprof/allocs` | Allocations (the type is added as the leaf frame `[alloc] TypeName`) | GC AllocationTick (about every 100 KB) | 10 |
-| `/debug/pprof/mutex` | Lock contention (count and wait time) | Contention Start/Stop | 10 |
-| `/debug/pprof/heap` | Live heap: allocations of the recording still alive after a full GC at its end (`inuse_space`, like Go's heap profile) | AllocationTick + GC survival and movement events | 30 |
+| Path | Profile | Default seconds |
+|---|---|---|
+| `/debug/pprof/profile` | CPU (threads running managed code) | 30 |
+| `/debug/pprof/wall` | Wall clock (also waiting threads) | 30 |
+| `/debug/pprof/allocs` | Allocations | 10 |
+| `/debug/pprof/mutex` | Lock contention | 10 |
+| `/debug/pprof/heap` | Allocations still alive after a full GC at the end (`inuse_space`) | 30 |
 
-Only one profile runs at a time. A second request gets 409. When the diagnostics port is not available, the endpoints return 503 with the reason. Errors are plain text with the `X-Go-Pprof` header, like Go's, so `go tool pprof` prints the reason (`server response: 409 Conflict - profiling is already in use`).
-
-The response headers are sent as soon as the recording starts, like Go's handler. `go tool pprof` waits at most 1.5 x `seconds` + 5 s for the headers, so the stop and the conversion, slower on a small or busy machine, do not make it time out.
-
-Sample: [samples/SampleApp](samples/SampleApp/Program.cs)
-
-## Benchmarks (like go test -bench -cpuprofile)
+**BenchmarkDotNet** (like `go test -bench -cpuprofile`):
 
 ```csharp
-[PprofDiagnoser(Allocs = true)]   // Cpu only by default. Wall and Mutex are available too.
+[PprofDiagnoser(Allocs = true)]
 public class StringBuild { [Benchmark] public string Concat() { ... } }
 ```
 
-```powershell
-dotnet run -c Release -- --filter *
-go tool pprof -http=: BenchmarkDotNet.Artifacts/pprof/StringBuild.Concat-N-1000.cpu.pb.gz
-go tool pprof -diff_base Concat.allocs.pb.gz Builder.allocs.pb.gz   # compare two benchmarks
-```
+Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go tool pprof -diff_base a.pb.gz b.pb.gz`.
 
-- The files go to `BenchmarkDotNet.Artifacts/pprof/{Type}.{Method}-{Params}.{kind}.pb.gz`. At the end of the run, the `go tool pprof` command for each file is printed.
-- Only the actual workload iterations are recorded. JIT, pilot and warmup are not.
-- Profiling uses an extra run (`RunMode.ExtraRun`), so the measured results do not include the EventPipe overhead.
-- Values are totals over all actual iterations, not per operation (Go's `-memprofile` also gives totals).
+## Docs
 
-Sample: [samples/Benchmarks](samples/Benchmarks/Program.cs)
+- [docs/usage.md](docs/usage.md): walkthrough from the code to the flame graph, with GIFs and screenshots.
+- [docs/examples.md](docs/examples.md): find, fix and check, step by step with videos. Slow code and memory leaks, console and ASP.NET Core.
+- [docs/agents.md](docs/agents.md): for coding agents and scripts. Non-interactive commands, and a snippet for `AGENTS.md`.
+- [docs/reference.md](docs/reference.md): details of each entry point, how it works, tested environments, all limitations.
 
-## Labels and comments
+## Limitations
 
-- Labels: `thread` (thread id) and `thread_state` (Managed / External). Filter with `-tagfocus`.
-- Each profile has comments with the recording and conversion times (`dotnet-pprof timings: ...`) and the number of thread samples per state. `go tool pprof -top` shows them in its header.
+- CPU is an approximation (threads running managed code), and time in P/Invoke is counted differently on Windows and Linux.
+- `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
+- Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL.
+- The overhead of recording on throughput is not measured yet.
 
-## How it works
-
-1. Start an EventPipe session with `DiagnosticsClient` on the current process (or on the benchmark process), with rundown.
-2. Write the nettrace to a temporary file, and resolve stacks and symbols with TraceEvent's `TraceLog`.
-3. Convert to profile.proto with a small protobuf writer (no extra dependency).
-
-## Tested environments
-
-| Environment | Result |
-|---|---|
-| Console app (Windows, Linux) | `Pprof.Start` wrote cpu / allocs / mutex and they opened. With `Environment.Exit(3)` the three files were still written and the exit code stayed 3 |
-| Web, Windows 11 / .NET 10 (Debug, Release) | profile / allocs / mutex opened directly with `go tool pprof <URL>`. A concurrent request got 409 |
-| Web, Linux container (aspnet:10.0, non-root user `app`) | Same as above. For a 5 second profile, the conversion took 0.2 to 0.3 seconds |
-| Linux + `--read-only --tmpfs /tmp` | Works |
-| Linux + `--read-only` (read-only /tmp) | 503: the diagnostics socket cannot be created in /tmp |
-| `DOTNET_EnableDiagnostics=0` | 503 with the reason |
-| BenchmarkDotNet 0.15.8 (Windows) | 2 benchmarks x cpu / allocs gave 4 files; `-diff_base` compared them |
-| macOS, Apple silicon and Intel (GitHub Actions `macos-latest`, `macos-15-intel`) | Console (also with `Environment.Exit`) and web cpu / allocs / mutex opened with `go tool pprof`. Same behavior as Linux: the diagnostics socket is created in `$TMPDIR` |
-
-Run the same end-to-end check locally (needs the .NET 10 SDK and Go; on Windows use Git Bash):
-
-```bash
-./scripts/smoke.sh
-```
-
-```powershell
-docker build -t dotnet-pprof-sample .
-docker run --rm -p 5199:8080 dotnet-pprof-sample
-```
-
-From Windows, use `127.0.0.1` and not `localhost` to reach a Docker Desktop container: `localhost` tries IPv6 (::1) first and waits about 21 seconds.
-
-## Known limitations
-
-- `allocs`, `mutex` and `heap` record for a given duration. Unlike Go, they are not snapshots, because the runtime does not record them all the time. `heap` therefore shows what was allocated during the recording and is still alive at its end (the growth of a leak), not the whole heap; it ends with a full blocking GC. See [About the heap profile](docs/examples.md#about-the-heap-profile).
-- CPU is an approximation: "the thread runs managed code". **Time in P/Invoke differs by OS**: Windows counts it as External and drops it (for example CNG hashing), Linux counts it as Managed (same load: 2.4 s on Windows, 4.7 s on Linux). Native work of the GC or the JIT shows only in `wall`.
-- **Inlined methods are guessed, without lines**: the runtime does not report inlining in stacks. When a caller's statement does not call the next frame itself and calls nothing but one method of its own module, dotnet-pprof shows that method as an inlined frame (`(inline)` in pprof), with its time but no line numbers. Inlined framework methods (for example `List.Add`) stay in their caller, and so does code inlined into a generated method without IL to read: a minimal API handler and what it calls can end up in `dynamicClass.lambda_method7`. See [the note in examples.md](docs/examples.md#why-methodimplmethodimploptionsnoinlining-in-the-sample).
-- Source lines (`list`, source view) need the app's portable PDB next to its DLL (the SDK default). Without it, profiles are function level.
-- `heap` shows where live objects were allocated, not who holds them (the retention graph); use `dotnet-gcdump` for that. `goroutine` (async stacks) is not implemented.
-- EventPipe adds overhead while recording, and the conversion uses a temporary file and memory. The effect on application throughput is not measured yet.
-- Requires the diagnostics port (`DOTNET_EnableDiagnostics` not 0) and a writable temp directory. On macOS and Linux the runtime creates its diagnostics socket in `$TMPDIR` (or `/tmp`); the app and dotnet-pprof run in the same process, so they always agree on it.
+Details: [docs/reference.md](docs/reference.md#known-limitations).
