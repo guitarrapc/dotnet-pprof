@@ -1,5 +1,6 @@
 using DotNetPprof;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Caching.Memory;
 
 // Find, fix and check with pprof, one step at a time, in a web API. The walkthrough is in docs/examples.md.
@@ -52,6 +53,7 @@ sealed class Catalog(Product[] products)
     }
 
     // v0: the first, careless version. Returns the first 20 matches in name order.
+    [MethodImpl(MethodImplOptions.NoInlining)] // keep it as its own frame in profiles, see docs/examples.md
     public Product[] SearchV0(string q)
     {
         var results = new List<Product>();
@@ -71,6 +73,7 @@ sealed class Catalog(Product[] products)
     private Product[]? _byName;
     private Product[] ByName => _byName ??= products.OrderBy(p => p.Name).ToArray();
 
+    [MethodImpl(MethodImplOptions.NoInlining)] // keep it as its own frame in profiles, see docs/examples.md
     public Product[] SearchV1(string q)
     {
         var results = new List<Product>();
@@ -87,6 +90,7 @@ sealed class Catalog(Product[] products)
 
     // v2 (final): pprof then showed the ToLower line: two new strings per product and request.
     // Compare without copying.
+    [MethodImpl(MethodImplOptions.NoInlining)] // keep it as its own frame in profiles, see docs/examples.md
     public Product[] SearchV2(string q)
     {
         var results = new List<Product>();
