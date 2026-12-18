@@ -1,0 +1,134 @@
+using DotNetPprof.Proto;
+using Microsoft.Diagnostics.Tracing.Etlx;
+
+namespace DotNetPprof;
+
+/// <summary>Converts the events of a recorded trace into pprof profiles.</summary>
+internal static class ProfileConverter
+{
+    public const string RuntimeProvider = "Microsoft-Windows-DotNETRuntime";
+    public const string SampleProfilerProvider = "Microsoft-DotNETCore-SampleProfiler";
+
+    private const long SampleIntervalNanos = 1_000_000; // SampleProfiler samples every 1 ms.
+
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => kind switch
+    {
+        ProfileKind.Cpu => ConvertSamples(log, wall: false),
+        ProfileKind.Wall => ConvertSamples(log, wall: true),
+        ProfileKind.Allocs => ConvertAllocs(log),
+        ProfileKind.Mutex => ConvertContention(log),
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    private static ProfileBuilder ConvertSamples(TraceLog log, bool wall)
+    {
+        var valueType = wall ? "wall" : "cpu";
+        var b = new ProfileBuilder()
+            .AddSampleType("samples", "count")
+            .AddSampleType(valueType, "nanoseconds")
+            .SetPeriod(valueType, "nanoseconds", SampleIntervalNanos)
+            .AddComment(wall
+                ? "dotnet-pprof: wall clock, all managed threads incl. waiting ones"
+                : "dotnet-pprof: on-CPU approximation, threads running managed code only");
+
+        var stateCounts = new Dictionary<string, int>();
+        foreach (var ev in log.Events)
+        {
+            if (ev.ProviderName != SampleProfilerProvider) continue;
+
+            // ThreadSample payload "Type" (enum ClrThreadSampleType): Error = 0, External = 1, Managed = 2.
+            // External = the thread is outside managed code: in native code, or blocked / waiting.
+            var raw = ev.PayloadByName("Type");
+            var state = raw is null ? "Unknown" : raw.ToString()!;
+            stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1;
+            if (!wall && System.Convert.ToInt32(raw ?? 0) != 2) continue;
+
+            var stack = Stack(b, ev.CallStack(), leaf: null);
+            if (stack.Length == 0) continue;
+            b.AddSample(stack, [1, SampleIntervalNanos], [("thread", null, ev.ThreadID), ("thread_state", state, 0)]);
+        }
+        b.AddComment("dotnet-pprof thread samples: " + string.Join(" ", stateCounts.Select(kv => $"{kv.Key}={kv.Value}")));
+        return b;
+    }
+
+    private static ProfileBuilder ConvertAllocs(TraceLog log)
+    {
+        var b = new ProfileBuilder()
+            .AddSampleType("alloc_objects", "count")
+            .AddSampleType("alloc_space", "bytes")
+            .AddComment("dotnet-pprof: GC AllocationTick, one sample per ~100 KB allocated; alloc_objects counts ticks");
+
+        foreach (var ev in log.Events)
+        {
+            if (ev.ProviderName != RuntimeProvider || ev.EventName != "GC/AllocationTick") continue;
+
+            var bytes = ev.PayloadByName("AllocationAmount64") switch
+            {
+                long l => l,
+                ulong u => (long)u,
+                _ => System.Convert.ToInt64(ev.PayloadByName("AllocationAmount") ?? 0),
+            };
+            var typeName = ev.PayloadByName("TypeName") as string;
+            var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
+
+            var stack = Stack(b, ev.CallStack(), leaf);
+            if (stack.Length == 0) continue;
+            b.AddSample(stack, [1, bytes]);
+        }
+        return b;
+    }
+
+    private static ProfileBuilder ConvertContention(TraceLog log)
+    {
+        var b = new ProfileBuilder()
+            .AddSampleType("contentions", "count")
+            .AddSampleType("delay", "nanoseconds")
+            .AddComment("dotnet-pprof: Contention Start/Stop, every contention, stack at Start");
+
+        var pending = new Dictionary<int, (ulong[] Stack, double StartMSec)>();
+        foreach (var ev in log.Events)
+        {
+            if (ev.ProviderName != RuntimeProvider) continue;
+            switch (ev.EventName)
+            {
+                case "Contention/Start":
+                    var stack = Stack(b, ev.CallStack(), leaf: null);
+                    if (stack.Length != 0) pending[ev.ThreadID] = (stack, ev.TimeStampRelativeMSec);
+                    break;
+                case "Contention/Stop":
+                    if (pending.Remove(ev.ThreadID, out var s))
+                    {
+                        var delayNanos = (long)((ev.TimeStampRelativeMSec - s.StartMSec) * 1_000_000);
+                        b.AddSample(s.Stack, [1, Math.Max(delayNanos, 0)]);
+                    }
+                    break;
+            }
+        }
+        return b;
+    }
+
+    /// <summary>Turns a TraceEvent call stack into pprof location ids, leaf first.</summary>
+    private static ulong[] Stack(ProfileBuilder b, TraceCallStack? callStack, string? leaf)
+    {
+        var ids = new List<ulong>(64);
+        if (leaf is not null) ids.Add(b.Location(leaf));
+        var atLeaf = true;
+        for (var frame = callStack; frame is not null; frame = frame.Caller)
+        {
+            var address = frame.CodeAddress;
+            var module = address.ModuleName ?? "";
+            var name = address.FullMethodName;
+            if (string.IsNullOrEmpty(name))
+                name = string.IsNullOrEmpty(module) ? "?" : $"{module}!?";
+
+            // Drop the frames that only fire the event (e.g. NativeRuntimeEventSource.ContentionStart):
+            // they are the measurement, not the code being measured.
+            if (atLeaf && name.StartsWith("System.Diagnostics.Tracing.NativeRuntimeEventSource.", StringComparison.Ordinal))
+                continue;
+            atLeaf = false;
+
+            ids.Add(b.Location(name, module));
+        }
+        return ids.Count == (leaf is null ? 0 : 1) ? [] : ids.ToArray();
+    }
+}

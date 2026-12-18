@@ -1,0 +1,197 @@
+using System.IO.Compression;
+
+namespace DotNetPprof.Proto;
+
+/// <summary>
+/// Builds a pprof profile (github.com/google/pprof/proto/profile.proto) and writes it gzip-compressed.
+/// Interns strings, functions and locations so that equal frames share one entry.
+/// </summary>
+public sealed class ProfileBuilder
+{
+    private readonly List<string> _strings = [""];
+    private readonly Dictionary<string, long> _stringIndex = new() { [""] = 0 };
+
+    private readonly List<(long Type, long Unit)> _sampleTypes = [];
+    private readonly List<SampleEntry> _samples = [];
+    private readonly Dictionary<SampleKey, SampleEntry> _sampleIndex = new();
+
+    // function key: (name, file) -> id
+    private readonly Dictionary<(string Name, string File), ulong> _functionIndex = new();
+    private readonly List<(ulong Id, long Name, long File)> _functions = [];
+
+    // one location per function (no addresses: the runtime gives us resolved names)
+    private readonly Dictionary<ulong, ulong> _locationByFunction = new();
+    private readonly List<(ulong Id, ulong FunctionId)> _locations = [];
+
+    private (long Type, long Unit)? _periodType;
+    private long _period;
+    private long _timeNanos;
+    private long _durationNanos;
+    private readonly List<long> _comments = [];
+
+    public ProfileBuilder AddSampleType(string type, string unit)
+    {
+        _sampleTypes.Add((Intern(type), Intern(unit)));
+        return this;
+    }
+
+    public ProfileBuilder SetPeriod(string type, string unit, long period)
+    {
+        _periodType = (Intern(type), Intern(unit));
+        _period = period;
+        return this;
+    }
+
+    public ProfileBuilder SetTime(DateTimeOffset start, TimeSpan duration)
+    {
+        _timeNanos = (start - DateTimeOffset.UnixEpoch).Ticks * 100;
+        _durationNanos = duration.Ticks * 100;
+        return this;
+    }
+
+    public ProfileBuilder AddComment(string comment)
+    {
+        _comments.Add(Intern(comment));
+        return this;
+    }
+
+    /// <summary>Returns the location id for a frame. Call it leaf first when you build a stack.</summary>
+    public ulong Location(string functionName, string fileName = "")
+    {
+        if (!_functionIndex.TryGetValue((functionName, fileName), out var fid))
+        {
+            fid = (ulong)_functions.Count + 1;
+            _functionIndex[(functionName, fileName)] = fid;
+            _functions.Add((fid, Intern(functionName), Intern(fileName)));
+        }
+        if (!_locationByFunction.TryGetValue(fid, out var lid))
+        {
+            lid = (ulong)_locations.Count + 1;
+            _locationByFunction[fid] = lid;
+            _locations.Add((lid, fid));
+        }
+        return lid;
+    }
+
+    /// <summary>
+    /// Adds values to the sample for this stack (leaf first) and label set.
+    /// A sample with the same stack and the same labels is merged, which keeps the profile small.
+    /// </summary>
+    public void AddSample(ulong[] stack, long[] values, IReadOnlyList<(string Key, string? Str, long Num)>? labels = null)
+    {
+        if (values.Length != _sampleTypes.Count)
+            throw new ArgumentException($"Expected {_sampleTypes.Count} values, got {values.Length}.", nameof(values));
+
+        var internedLabels = labels is null or { Count: 0 }
+            ? []
+            : labels.Select(l => (Intern(l.Key), l.Str is null ? 0 : Intern(l.Str), l.Num)).ToArray();
+
+        var key = new SampleKey(stack, internedLabels);
+        if (_sampleIndex.TryGetValue(key, out var existing))
+        {
+            for (var i = 0; i < values.Length; i++) existing.Values[i] += values[i];
+            return;
+        }
+        var entry = new SampleEntry(stack, (long[])values.Clone(), internedLabels);
+        _sampleIndex[key] = entry;
+        _samples.Add(entry);
+    }
+
+    public int SampleCount => _samples.Count;
+
+    public void WriteGzip(Stream output)
+    {
+        using var gz = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true);
+        var w = new ProtoWriter(gz);
+        Write(w);
+    }
+
+    public byte[] ToGzipBytes()
+    {
+        using var ms = new MemoryStream();
+        WriteGzip(ms);
+        return ms.ToArray();
+    }
+
+    private void Write(ProtoWriter w)
+    {
+        foreach (var (type, unit) in _sampleTypes)
+            w.Message(1, m => { m.Int64(1, type); m.Int64(2, unit); });
+
+        foreach (var s in _samples)
+        {
+            w.Message(2, m =>
+            {
+                m.PackedUInt64(1, s.Stack);
+                m.PackedInt64(2, s.Values);
+                foreach (var (k, str, num) in s.Labels)
+                    m.Message(3, l => { l.Int64(1, k); if (str != 0) l.Int64(2, str); else l.Int64(3, num); });
+            });
+        }
+
+        // A single mapping marked as already symbolized, so pprof does not try to resolve addresses.
+        w.Message(3, m =>
+        {
+            m.UInt64(1, 1);
+            m.Int64(5, Intern("[dotnet]"));
+            m.Bool(7, true); // has_functions
+            m.Bool(8, true); // has_filenames
+        });
+
+        foreach (var (id, fid) in _locations)
+            w.Message(4, m =>
+            {
+                m.UInt64(1, id);
+                m.UInt64(2, 1);
+                m.Message(4, l => l.UInt64(1, fid));
+            });
+
+        foreach (var (id, name, file) in _functions)
+            w.Message(5, m =>
+            {
+                m.UInt64(1, id);
+                m.Int64(2, name);
+                m.Int64(3, name);
+                m.Int64(4, file);
+            });
+
+        // string_table must be written after every Intern call above.
+        foreach (var s in _strings) w.String(6, s);
+
+        if (_timeNanos != 0) w.Int64(9, _timeNanos);
+        if (_durationNanos != 0) w.Int64(10, _durationNanos);
+        if (_periodType is { } pt) w.Message(11, m => { m.Int64(1, pt.Type); m.Int64(2, pt.Unit); });
+        if (_period != 0) w.Int64(12, _period);
+        foreach (var c in _comments) w.Int64(13, c);
+    }
+
+    private long Intern(string s)
+    {
+        if (_stringIndex.TryGetValue(s, out var i)) return i;
+        i = _strings.Count;
+        _strings.Add(s);
+        _stringIndex[s] = i;
+        return i;
+    }
+
+    private sealed record SampleEntry(ulong[] Stack, long[] Values, (long Key, long Str, long Num)[] Labels);
+
+    private readonly struct SampleKey(ulong[] stack, (long, long, long)[] labels) : IEquatable<SampleKey>
+    {
+        private readonly ulong[] _stack = stack;
+        private readonly (long, long, long)[] _labels = labels;
+
+        public bool Equals(SampleKey other) =>
+            _stack.AsSpan().SequenceEqual(other._stack) && _labels.AsSpan().SequenceEqual(other._labels);
+
+        public override bool Equals(object? obj) => obj is SampleKey k && Equals(k);
+
+        public override int GetHashCode()
+        {
+            var h = new HashCode();
+            foreach (var x in _stack) h.Add(x);
+            foreach (var x in _labels) h.Add(x);
+            return h.ToHashCode();
+        }
+    }
+}

@@ -1,0 +1,122 @@
+using BenchmarkDotNet.Analysers;
+using BenchmarkDotNet.Configs;
+using BenchmarkDotNet.Diagnosers;
+using BenchmarkDotNet.Engines;
+using BenchmarkDotNet.Exporters;
+using BenchmarkDotNet.Loggers;
+using BenchmarkDotNet.Reports;
+using BenchmarkDotNet.Running;
+using BenchmarkDotNet.Validators;
+
+namespace DotNetPprof.BenchmarkDotNet;
+
+/// <summary>
+/// The BenchmarkDotNet counterpart of <c>go test -bench . -cpuprofile cpu.out -memprofile mem.out</c>:
+/// writes one pprof file per benchmark and profile kind into the artifacts folder.
+/// <code>
+/// [PprofDiagnoser]                                   // cpu
+/// [PprofDiagnoser(Allocs = true, Mutex = true)]      // cpu + allocs + mutex
+/// public class MyBenchmarks { ... }
+/// </code>
+/// </summary>
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Assembly)]
+public sealed class PprofDiagnoserAttribute : Attribute, IConfigSource
+{
+    public bool Cpu { get; init; } = true;
+    public bool Wall { get; init; }
+    public bool Allocs { get; init; }
+    public bool Mutex { get; init; }
+
+    public IConfig Config => ManualConfig.CreateEmpty().AddDiagnoser(new PprofDiagnoser(Kinds()));
+
+    private ProfileKind[] Kinds()
+    {
+        var kinds = new List<ProfileKind>();
+        if (Cpu) kinds.Add(ProfileKind.Cpu);
+        if (Wall) kinds.Add(ProfileKind.Wall);
+        if (Allocs) kinds.Add(ProfileKind.Allocs);
+        if (Mutex) kinds.Add(ProfileKind.Mutex);
+        return kinds.ToArray();
+    }
+}
+
+public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDiagnoser
+{
+    private readonly ProfileKind[] _kinds = kinds.Count == 0 ? [ProfileKind.Cpu] : kinds.Distinct().ToArray();
+    private readonly List<(string Benchmark, string Path)> _written = [];
+    private readonly List<string> _errors = [];
+    private ProfileRecording? _recording;
+
+    public IEnumerable<string> Ids => ["PprofDiagnoser"];
+    public IEnumerable<IExporter> Exporters => [];
+    public IEnumerable<IAnalyser> Analysers => [];
+
+    // An extra run only for profiling: the measured results are not affected by the EventPipe overhead.
+    public RunMode GetRunMode(BenchmarkCase benchmarkCase) => RunMode.ExtraRun;
+
+    // The benchmark process must wait until the session runs, so the first iterations are not missed.
+    public bool RequiresBlockingAcknowledgments(BenchmarkCase benchmarkCase) => true;
+
+    public void Handle(HostSignal signal, DiagnoserActionParameters parameters)
+    {
+        switch (signal)
+        {
+            // Only the actual workload iterations, like go test -cpuprofile (no jitting / pilot / warmup).
+            case HostSignal.BeforeActualRun:
+                try
+                {
+                    _recording = ProfileRecording.Start(_kinds, parameters.Process.Id);
+                }
+                catch (Exception e)
+                {
+                    _errors.Add($"{parameters.BenchmarkCase.DisplayInfo}: could not start: {e.Message}");
+                }
+                break;
+
+            case HostSignal.AfterActualRun when _recording is not null:
+                var recording = _recording;
+                _recording = null;
+                try
+                {
+                    var profiles = recording.StopAsync().GetAwaiter().GetResult();
+                    var dir = Path.Combine(parameters.Config.ArtifactsPath, "pprof");
+                    Directory.CreateDirectory(dir);
+                    var name = FileName(parameters.BenchmarkCase);
+                    foreach (var (kind, profile) in profiles)
+                    {
+                        var path = Path.Combine(dir, $"{name}.{kind.ToString().ToLowerInvariant()}.pb.gz");
+                        using (var file = File.Create(path)) profile.WriteGzip(file);
+                        _written.Add((parameters.BenchmarkCase.DisplayInfo, path));
+                    }
+                }
+                catch (Exception e)
+                {
+                    _errors.Add($"{parameters.BenchmarkCase.DisplayInfo}: could not write: {e.Message}");
+                }
+                break;
+        }
+    }
+
+    public IEnumerable<Metric> ProcessResults(DiagnoserResults results) => [];
+
+    public void DisplayResults(ILogger logger)
+    {
+        if (_written.Count == 0 && _errors.Count == 0) return;
+        logger.WriteLineHeader("// * pprof profiles *");
+        foreach (var (benchmark, path) in _written)
+            logger.WriteLineInfo($"{benchmark}: go tool pprof -http=: \"{path}\"");
+        foreach (var error in _errors)
+            logger.WriteLineError(error);
+    }
+
+    public IEnumerable<ValidationError> Validate(ValidationParameters validationParameters) => [];
+
+    private static string FileName(BenchmarkCase benchmarkCase)
+    {
+        var name = $"{benchmarkCase.Descriptor.Type.Name}.{benchmarkCase.Descriptor.WorkloadMethod.Name}";
+        if (benchmarkCase.HasParameters)
+            name += "-" + benchmarkCase.Parameters.FolderInfo;
+        var invalid = Path.GetInvalidFileNameChars();
+        return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
+    }
+}

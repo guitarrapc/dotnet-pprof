@@ -1,0 +1,9 @@
+bin/
+obj/
+.vs/
+*.user
+BenchmarkDotNet.Artifacts/
+samples/ConsoleSample/out/
+*.pb.gz
+*.nettrace
+*.etlx

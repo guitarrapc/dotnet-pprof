@@ -1,0 +1,121 @@
+namespace DotNetPprof;
+
+/// <summary>Where to write each profile. Leave a kind null to skip it.</summary>
+public sealed class PprofOptions
+{
+    public string? Cpu { get; init; }
+    public string? Wall { get; init; }
+    public string? Allocs { get; init; }
+    public string? Mutex { get; init; }
+
+    internal IEnumerable<(ProfileKind Kind, string Path)> Targets()
+    {
+        if (Cpu is not null) yield return (ProfileKind.Cpu, Cpu);
+        if (Wall is not null) yield return (ProfileKind.Wall, Wall);
+        if (Allocs is not null) yield return (ProfileKind.Allocs, Allocs);
+        if (Mutex is not null) yield return (ProfileKind.Mutex, Mutex);
+    }
+}
+
+/// <summary>
+/// In-process profiling with the shape of Go's runtime/pprof.
+/// <code>
+/// // Go:   pprof.StartCPUProfile(f); defer pprof.StopCPUProfile()
+/// using var _ = Pprof.StartCpuProfile("cpu.pb.gz");
+///
+/// // Several profiles from one recording (like github.com/pkg/profile):
+/// using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", Allocs = "allocs.pb.gz", Mutex = "mutex.pb.gz" });
+/// </code>
+/// The files are pprof profiles: <c>go tool pprof -http=: cpu.pb.gz</c>.
+/// </summary>
+public static class Pprof
+{
+    private static PprofSession? _current;
+
+    public static PprofSession StartCpuProfile(string path) => Start(new PprofOptions { Cpu = path });
+
+    /// <summary>Starts recording. Throws <see cref="ProfilerBusyException"/> when another profile is being recorded.</summary>
+    public static PprofSession Start(PprofOptions options)
+    {
+        var targets = options.Targets().ToArray();
+        if (targets.Length == 0) throw new ArgumentException("Set at least one output path.", nameof(options));
+
+        var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray());
+        var session = new PprofSession(recording, targets);
+        _current = session;
+        return session;
+    }
+
+    /// <summary>Stops the running profile and writes its files (Go: pprof.StopCPUProfile). No-op when none runs.</summary>
+    public static void Stop() => _current?.Stop();
+
+    internal static void Clear(PprofSession session) => Interlocked.CompareExchange(ref _current, null, session);
+}
+
+/// <summary>A running in-process profile. Dispose (or Stop) writes the files.</summary>
+public sealed class PprofSession : IDisposable, IAsyncDisposable
+{
+    private readonly ProfileRecording _recording;
+    private readonly (ProfileKind Kind, string Path)[] _targets;
+    private readonly EventHandler _onProcessExit;
+    private Task? _stopping;
+    private readonly Lock _lock = new();
+
+    internal PprofSession(ProfileRecording recording, (ProfileKind Kind, string Path)[] targets)
+    {
+        _recording = recording;
+        _targets = targets;
+        // Safety net that Go does not have: an Environment.Exit or a return without Dispose still writes the files.
+        // A profiler must never crash the app or change its exit code, so this handler swallows every error.
+        _onProcessExit = (_, _) =>
+        {
+            try
+            {
+                Stop();
+            }
+            catch (Exception e)
+            {
+                try { Console.Error.WriteLine($"dotnet-pprof: could not write the profile at process exit: {e.Message}"); }
+                catch { /* stderr may be gone too */ }
+            }
+        };
+        AppDomain.CurrentDomain.ProcessExit += _onProcessExit;
+    }
+
+    /// <summary>The files this session writes.</summary>
+    public IReadOnlyList<string> Paths => _targets.Select(t => t.Path).ToArray();
+
+    public Task StopAsync()
+    {
+        lock (_lock)
+        {
+            return _stopping ??= StopCoreAsync();
+        }
+    }
+
+    public void Stop() => StopAsync().GetAwaiter().GetResult();
+
+    public void Dispose() => Stop();
+
+    public async ValueTask DisposeAsync() => await StopAsync();
+
+    private async Task StopCoreAsync()
+    {
+        AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
+        try
+        {
+            var profiles = await _recording.StopAsync().ConfigureAwait(false);
+            foreach (var (kind, path) in _targets)
+            {
+                var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                await using var file = File.Create(path);
+                profiles[kind].WriteGzip(file);
+            }
+        }
+        finally
+        {
+            Pprof.Clear(this);
+        }
+    }
+}

@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/Benchmarks/Benchmarks.csproj" />
+    <Project Path="samples/ConsoleSample/ConsoleSample.csproj" />
+    <Project Path="samples/SampleApp/SampleApp.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/DotNetPprof.AspNetCore/DotNetPprof.AspNetCore.csproj" />
+    <Project Path="src/DotNetPprof.BenchmarkDotNet/DotNetPprof.BenchmarkDotNet.csproj" />
+    <Project Path="src/DotNetPprof/DotNetPprof.csproj" />
+  </Folder>
+</Solution>
