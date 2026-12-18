@@ -2,6 +2,8 @@
 
 This page walks through the whole loop with real output: add one line to your app, run it, open the profile with `go tool pprof`, and find the hot spot. If you have used pprof in Go, there is nothing new to learn. If you have not, this is all there is.
 
+For real problems found and fixed with these steps (slow code and memory leaks, console and ASP.NET Core), see [examples.md](examples.md).
+
 All output on this page was recorded with the samples in this repository (.NET 10, Go 1.24, Linux x64). macOS and Windows give the same output.
 
 - [What you need](#what-you-need)
@@ -139,6 +141,7 @@ Showing top 6 nodes out of 44
 | `/debug/pprof/wall` | Wall clock (all managed threads, also waiting ones) | 30 |
 | `/debug/pprof/allocs` | Allocations, with the type as the leaf frame `[alloc] TypeName` | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | 10 |
+| `/debug/pprof/heap` | Live heap: allocations of the recording still alive at its end, after a full GC | 30 |
 
 > The web sample above runs with `dotnet run` (Debug). In Release builds, small methods such as `Workloads.HashLoop` are inlined and their time goes to the caller (here a `dynamicClass.lambda_method`). Go's pprof restores inlined frames; EventPipe stacks do not carry that information. See [Known limitations](../README.md#known-limitations).
 

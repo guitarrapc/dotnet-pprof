@@ -11,7 +11,7 @@ namespace DotNetPprof;
 /// </summary>
 internal static class HeapConverter
 {
-    private sealed record Sample(ulong[] Stack, long Bytes);
+    private sealed record Sample(ulong[] Stack, long Bytes, int Index);
 
     private const int BlockingGCType = 0; // GCType: 0 NonConcurrentGC, 1 BackgroundGC, 2 ForegroundGC
 
@@ -22,8 +22,7 @@ internal static class HeapConverter
             .AddSampleType("alloc_space", "bytes")
             .AddSampleType("inuse_objects", "count")
             .AddSampleType("inuse_space", "bytes") // last = the default view, like Go's heap profile
-            .AddComment("dotnet-pprof: heap = allocations sampled during the recording (GC AllocationTick, ~100 KB) " +
-                        "that are still alive after the full GC at its end; objects allocated before the recording are not included");
+            .AddComment("dotnet-pprof: heap = sampled allocations (~100 KB) of the recording still alive after the full GC at its end");
 
         var all = new List<Sample>();
         var live = new Dictionary<ulong, (Sample Sample, int Gen)>();
@@ -35,6 +34,9 @@ internal static class HeapConverter
         var gcDepth = 0;
         var gcType = BlockingGCType;
         var fullGCs = 0;
+        // Samples allocated after the start of the last full GC: that GC could not see them, so nothing tells if they are alive.
+        var beforeLastFullGC = 0;
+        var gcStartSamples = 0;
 
         foreach (var ev in log.Events)
         {
@@ -47,7 +49,7 @@ internal static class HeapConverter
                     var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
                     var stack = ProfileConverter.Stack(b, ev.CallStack(), leaf);
                     if (stack.Length == 0) continue;
-                    var sample = new Sample(stack, ProfileConverter.AllocationBytes(ev));
+                    var sample = new Sample(stack, ProfileConverter.AllocationBytes(ev), all.Count);
                     all.Add(sample);
                     // A new object at this address means the object tracked there before is gone.
                     // Small objects start in gen0; large and pinned ones live in heaps only a gen2 GC collects.
@@ -59,6 +61,7 @@ internal static class HeapConverter
                     inGC = true;
                     gcDepth = start.Depth;
                     gcType = (int)start.Type;
+                    gcStartSamples = all.Count;
                     break;
                 case GCBulkMovedObjectRangesTraceData m:
                     for (var i = 0; i < m.Count; i++)
@@ -82,15 +85,15 @@ internal static class HeapConverter
         if (inGC) EndGC();
 
         // Keyed by sample: one object can only be counted once.
-        var alive = live.Values.Select(v => v.Sample).ToHashSet(ReferenceEqualityComparer.Instance);
+        var alive = live.Values.Select(v => v.Sample).Where(s => s.Index < beforeLastFullGC).ToHashSet(ReferenceEqualityComparer.Instance);
         foreach (var s in all)
         {
             var isLive = alive.Contains(s);
             b.AddSample(s.Stack, [1, s.Bytes, isLive ? 1 : 0, isLive ? s.Bytes : 0]);
         }
-        b.AddComment($"dotnet-pprof heap: sampled={all.Count} alive={alive.Count} full_gcs={fullGCs}");
+        b.AddComment($"dotnet-pprof heap: sampled={all.Count} alive={alive.Count} after_last_full_gc={all.Count - beforeLastFullGC} full_gcs={fullGCs}");
         if (fullGCs == 0)
-            b.AddComment("dotnet-pprof: WARNING no full blocking GC was recorded, inuse counts every sample as alive");
+            b.AddComment("dotnet-pprof: WARNING no full blocking GC was recorded, so inuse is empty");
         return b;
 
         void EndGC()
@@ -98,7 +101,11 @@ internal static class HeapConverter
             inGC = false;
             // A full blocking GC reports every survivor, so what it does not report is dead.
             var full = gcDepth >= 2 && gcType != 1;
-            if (full) fullGCs++;
+            if (full)
+            {
+                fullGCs++;
+                beforeLastFullGC = gcStartSamples;
+            }
 
             moved.Sort((x, y) => x.Old.CompareTo(y.Old));
             survived.Sort((x, y) => x.Start.CompareTo(y.Start));
@@ -110,7 +117,8 @@ internal static class HeapConverter
             var stayed = new List<(ulong Address, Sample Sample, int Gen)>();
             foreach (var (address, (sample, gen)) in live)
             {
-                var condemned = gen <= gcDepth && (gen < 2 || gcType != 1);
+                // A background GC (gen2, concurrent) reports no survivors; its gen0/gen1 work is a separate GC.
+                var condemned = gcType != 1 && gen <= gcDepth;
                 var promoted = condemned ? Math.Min(gen + 1, 2) : gen;
                 var mi = Find(moved, address, r => r.Old, r => r.Length);
                 if (mi >= 0)
