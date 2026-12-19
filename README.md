@@ -75,7 +75,7 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 
 ## Limitations
 
-- On Windows and macOS (and where perf_event is refused) the CPU profile is the runtime's approximation: threads running managed code, also while preempted, and time in P/Invoke is counted differently on Windows and Linux. On Linux the OS sampler gives the real CPU time of all code.
+- On Windows and macOS (and where perf_event is refused) the CPU profile is the runtime's approximation: threads running managed code, also while preempted, and time in P/Invoke is counted differently on Windows and Linux. On Linux the OS sampler gives the real CPU time of all code, the time in the kernel included.
 - `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
 - Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL.
 - The overhead of recording on throughput is not measured yet.

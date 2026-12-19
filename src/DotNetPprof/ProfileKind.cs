@@ -2,7 +2,10 @@ namespace DotNetPprof;
 
 public enum ProfileKind
 {
-    /// <summary>Samples of threads that run managed code (an on-CPU approximation).</summary>
+    /// <summary>
+    /// On-CPU time. On Linux sampled by the OS: every thread, all code, the time in the kernel included. Elsewhere
+    /// the runtime's approximation (threads running managed code), marked so in the profile's comments.
+    /// </summary>
     Cpu,
     /// <summary>Samples of all managed threads, also blocked or waiting ones (wall clock).</summary>
     Wall,

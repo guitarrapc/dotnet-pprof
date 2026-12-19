@@ -12,8 +12,8 @@ public sealed class PprofOptions
     public string? Block { get; init; }
 
     /// <summary>
-    /// Who samples the CPU profile. <see cref="CpuSampler.Auto"/>: the runtime (EventPipe) under JIT,
-    /// the OS (Linux perf_event) under NativeAOT.
+    /// Who samples the CPU profile. <see cref="CpuSampler.Auto"/>: the OS (Linux perf_event) under JIT and
+    /// NativeAOT; under JIT the runtime (EventPipe) where the OS sampler cannot run, marked approximate.
     /// </summary>
     public CpuSampler CpuSampler { get; init; } = CpuSampler.Auto;
 

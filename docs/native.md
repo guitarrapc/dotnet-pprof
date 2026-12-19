@@ -73,7 +73,9 @@ The sampler sees generated code, but no file describes it. Register each block w
 NativeCode.Register(entry, length, $"bb_{guestPc:x}");
 ```
 
-- Registrations are kept until `NativeCode.Clear()`, also when no profile runs, so blocks emitted before the profile starts are named too. A later registration at the same start wins (a reused code cache slot).
+- Register a block before it runs. Registrations are kept until `NativeCode.Clear()`, also when no profile runs, so blocks emitted before the profile starts are named too.
+- Code memory can be reused. A registration that overlaps an earlier one replaces it from that moment on: samples taken before keep the earlier name, samples taken after get the new one (each OS sample carries its time). `NativeCode.Clear()` after a flush of the code cache does the same for every block at once. Replaced registrations are kept only while a profile records. A registration costs about 0.5 µs (a lock, an append and a page lookup).
+- The perf map has no times: for reused memory its last name wins.
 - `/tmp/perf-<pid>.map` (the perf map format, `START SIZE name` in hex) is read as well. .NET writes one for JIT code with `DOTNET_PerfMapEnabled=1`.
 - Code without a name keeps its address and gets the name of its mapping: `[memfd:<name>]`, `[anon]`. `go tool pprof -addresses` still tells the blocks apart.
 
@@ -107,12 +109,13 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 - `kernel.perf_event_paranoid` above 2 (Debian and Ubuntu ship kernels where 3 or 4 blocks everyone): `sudo sysctl kernel.perf_event_paranoid=2`, or give the process `CAP_PERFMON`.
 - Containers: the default seccomp profile of Docker blocks `perf_event_open`. Run with `--cap-add PERFMON` (Kubernetes: `securityContext.capabilities.add: [PERFMON]`) or a seccomp profile that allows it.
 - Off Linux, the OS sampler is not available yet: under NativeAOT the cpu and wall profiles are refused with `ProfilerUnavailableException`.
+- Under JIT the names of .NET methods come from a jitdump that the runtime is asked for through its diagnostics port. With the port off (`DOTNET_EnableDiagnostics=0`) the OS sampler is refused rather than give a profile without names; start the app with `DOTNET_PerfMapEnabled=1` to have the runtime write the names without the port (the source lines of JIT code are missing then, and the profile says so).
 
 ## Limitations
 
 - **Linux only** for now, x64 and arm64 (both run in CI). On arm64 a leaf function that saves no frame record has its return address only in the link register: the sampler records x30 with each sample and puts the caller back when it is not already the next frame.
 - **Call stacks follow frame pointers.** .NET code (JIT and NativeAOT) keeps them. Code without them loses its callers: a leaf of generated code that does not push `rbp` / `x29` shows its caller's caller, and libraries built with `-fomit-frame-pointer` cut the stack. Make generated blocks keep the frame pointer (`push rbp; mov rbp, rsp` ... `pop rbp; ret`), as the sample does.
-- User space only (no kernel frames).
+- **Kernel time.** The cpu profile counts the time a thread spends in the kernel (system calls, page faults). Where the kernel may be sampled (`kernel.perf_event_paranoid` 1 or lower, or `CAP_PERFMON`) it is a `[kernel]` frame on top of the user stack that entered it; the kernel's own functions are not resolved. Where it may not (paranoid 2), the process's kernel time is measured (getrusage, less the profiler's own threads) and shown as one frame, `[kernel, not sampled]`, so the total is still the real CPU time.
 - Threads that exist at start are opened one by one; threads started later inherit the events (one buffer per CPU), so a short-lived thread is sampled too.
 - No source lines in the profile yet (DWARF is not read); `-disasm` gets them from the binary. Methods inlined by ILC show as their caller.
 - The name guess turns every `_` in a type name into `.` (ILC writes both as `_`).
@@ -120,7 +123,8 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 - Under JIT, a frame-pointer walk skips a caller in two cases: a method the JIT compiled without a frame (optimized code may omit it), and an OSR method (a long loop moved to optimized code while it runs), which saves the frame pointer of its tier-0 version's caller. The call instruction before each return address tells which method was called there; when that is not the frame below it, the hidden method is put back (x64: `call rel32`, `call [rip+cell]`; arm64: `bl`, and `blr` after the target was loaded with movz/movk, adrp/add or ldr; the profile's comments count them). Calls through a register (virtual, interface, delegate) cannot be read this way.
 - The runtime's own native code (`libcoreclr.so`, `libclrjit.so`) is stripped: it shows as `[libcoreclr.so]`.
 - The SampleProfiler wall profile (the fallback) under NativeAOT counts every thread the runtime knows, also the profiler's own threads (the perf reader, the diagnostics socket loop). The AOT SampleProfiler does not say whether a thread was running, so there is no runtime-sampled cpu profile under AOT; the OS sampler gives it.
-- One ring buffer of 128 KB per CPU and one file descriptor per thread and CPU, per sampler (cpu, and context switches for block and wall). The overhead is measured with `benchmarks/` (see its README): about 2–3% for cpu, wall and block together on a busy 4-core machine, and about 50 KB/s allocated while recording.
+- One ring buffer per CPU (128 KB for cpu, 256 KB for context switches) and one file descriptor per thread and CPU, per sampler (cpu, and context switches for block and wall). The start is refused (`ProfilerUnavailableException`, with the numbers) when those descriptors would leave less than a quarter of `ulimit -n` (at least 256) free for the app; under JIT the cpu profile then comes from the runtime's sampler and says why. Raise the limit (`ulimit -n`, systemd `LimitNOFILE`, `docker --ulimit nofile`) for many threads on many CPUs.
+- **Lost records.** The reader drains the buffers every 10 ms, and as soon as one is half full. When the kernel still drops records (a buffer full), the off-CPU intervals in flight are left out rather than stretched over the gap, and the comments give the share lost. A profile that lost more than 1% of its records, or of its off-CPU intervals, is not written: `Stop` throws `ProfileDataLostException` with the numbers (the other profiles of the recording are written; the endpoints log it and cut the response). That happens with hundreds of thousands of context switches per second, for the block and wall profiles. The overhead is measured with `benchmarks/` (see its README): about 2–3% for cpu, wall and block together on a busy 4-core machine, and about 50 KB/s allocated while recording.
 
 ## Accuracy
 
