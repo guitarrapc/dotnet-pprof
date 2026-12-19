@@ -101,6 +101,9 @@ if [ "$(uname -s)" = Linux ]; then
         || { go tool pprof -peek 'jit_block_hot' "$native"; fail "jit_block_hot has no C# caller"; }
       echo "ok: jit_block_hot is called from GeneratedCode.Run"
     fi
+    # Wall clock under NativeAOT: the SampleProfiler read without TraceEvent, names from ELF symbols.
+    expect "$work/out/wall.pb.gz" 'NativeAotSample\.Work\.Wait$'
+    go tool pprof -top "$work/out/wall.pb.gz" | grep -q 'Type: wall' || fail "wall.pb.gz is not a wall profile"
     # Threads started after the profile are sampled too.
     go tool pprof -tags "$native" | grep -q ': worker$' || { go tool pprof -tags "$native"; fail "no samples of the worker threads"; }
     echo "ok: worker threads are sampled"

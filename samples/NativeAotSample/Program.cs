@@ -8,15 +8,19 @@ using DotNetPprof;
 // the app) and native libraries all show up.
 //
 //   dotnet publish -c Release -r linux-x64 && ./bin/Release/net10.0/linux-x64/publish/NativeAotSample
-//   go tool pprof -top out/cpu.pb.gz
-using var profile = Pprof.Start(new() { Cpu = "out/cpu.pb.gz" });
+//   go tool pprof -top out/cpu.pb.gz     (the OS sampler: CPU time of every kind of code)
+//   go tool pprof -top out/wall.pb.gz    (the runtime's SampleProfiler: also time spent waiting)
+using var profile = Pprof.Start(new() { Cpu = "out/cpu.pb.gz", Wall = "out/wall.pb.gz" });
 
 Console.WriteLine($"primes: {Work.Primes(400)}");
 Console.WriteLine($"hash rounds: {Work.Hash(300)}");
 // Threads that start after the profile: the sampler finds them within 100 ms.
 var workers = Enumerable.Range(0, 2).Select(_ => new Thread(() => Work.Primes(300)) { Name = "worker" }).ToList();
+var sleeper = new Thread(() => Work.Wait(300)) { Name = "sleeper" };
+sleeper.Start();
 workers.ForEach(t => t.Start());
 workers.ForEach(t => t.Join());
+sleeper.Join();
 Console.WriteLine("workers: done");
 if (GeneratedCode.IsAvailable)
 {
@@ -52,6 +56,10 @@ static class Work
             if (n % d == 0) return false;
         return true;
     }
+
+    // Waits without using the CPU: in the wall profile, not in the CPU profile.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void Wait(int milliseconds) => Thread.Sleep(milliseconds);
 
     public static int Hash(int milliseconds)
     {

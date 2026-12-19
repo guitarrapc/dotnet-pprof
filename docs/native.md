@@ -1,12 +1,16 @@
 # NativeAOT and the OS CPU sampler (Linux)
 
-The API is the same under JIT and NativeAOT: `Pprof.Start`, `MapPprof` and `/debug/pprof/profile` do not change. What changes is who takes the CPU samples:
+The API is the same under JIT and NativeAOT: `Pprof.Start`, `MapPprof` and `/debug/pprof/profile` do not change. What changes is where the samples come from:
 
-| | CPU profile | wall, allocs, mutex, heap |
-|---|---|---|
-| JIT (default) | the runtime (EventPipe SampleProfiler) | EventPipe |
-| JIT with `CpuSampler = CpuSampler.Os` | the OS (Linux perf_event) | EventPipe |
-| NativeAOT | the OS (Linux perf_event) | **not available yet**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
+| | cpu | wall | allocs, mutex, heap |
+|---|---|---|---|
+| JIT (default) | the runtime (EventPipe SampleProfiler) | EventPipe | EventPipe |
+| JIT with `CpuSampler = CpuSampler.Os` | the OS (Linux perf_event) | EventPipe | EventPipe |
+| NativeAOT (Linux) | the OS (Linux perf_event) | the SampleProfiler, read without TraceEvent, names from ELF symbols | **not available**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
+
+Why allocs, mutex and heap are not available under NativeAOT: in .NET 10 the AOT runtime records allocation and contention events without call stacks (its `EventPipeEnableStackwalk` setting is off, and turning it on crashed the process at the start of a session in our test), and the type name of an allocation is `NULL`. A profile without stacks would only be a total.
+
+The wall profile of an AOT app needs EventPipe in the binary: the DotNetPprof package sets `<EventSourceSupport>true</EventSourceSupport>` for projects with `PublishAot` unless the project sets it. That adds about 2.5 MB to the binary.
 
 The OS sampler covers what the runtime's sampler cannot:
 
@@ -86,7 +90,7 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 
 - `kernel.perf_event_paranoid` above 2 (Debian and Ubuntu ship kernels where 3 or 4 blocks everyone): `sudo sysctl kernel.perf_event_paranoid=2`, or give the process `CAP_PERFMON`.
 - Containers: the default seccomp profile of Docker blocks `perf_event_open`. Run with `--cap-add PERFMON` (Kubernetes: `securityContext.capabilities.add: [PERFMON]`) or a seccomp profile that allows it.
-- Off Linux, the OS sampler is not available yet: under NativeAOT the CPU profile is refused with `ProfilerUnavailableException`.
+- Off Linux, the OS sampler is not available yet: under NativeAOT the cpu and wall profiles are refused with `ProfilerUnavailableException`.
 
 ## Limitations
 
@@ -97,5 +101,5 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 - No source lines in the profile yet (DWARF is not read); `-disasm` gets them from the binary. Methods inlined by ILC show as their caller.
 - The name guess turns every `_` in a type name into `.` (ILC writes both as `_`).
 - Under JIT, the names of JIT-compiled methods need `DOTNET_PerfMapEnabled=1` (the runtime then writes `/tmp/perf-<pid>.map`); without it they show as `[memfd:doublemapper]`. The default `CpuSampler.Runtime` gives better names under JIT.
-- The wall, allocs, mutex and heap profiles under NativeAOT need a reader of EventPipe's nettrace format that does not use TraceEvent's TraceLog; they are not done yet.
+- The wall profile under NativeAOT counts every thread the runtime knows, also the profiler's own threads (the perf reader, the diagnostics socket loop). The AOT SampleProfiler does not say whether a thread was running, so there is no runtime-sampled cpu profile under AOT; the OS sampler gives it.
 - The overhead is not measured yet. One ring buffer of 256 KB and one file descriptor per thread.

@@ -68,7 +68,7 @@ Sample: [samples/Benchmarks](../samples/Benchmarks/Program.cs)
 
 ## NativeAOT and the OS CPU sampler (Linux)
 
-The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profile is sampled by the OS with `perf_event_open`, and `wall`, `allocs`, `mutex` and `heap` are refused at the start (`ProfilerUnavailableException`, 503 on the endpoints) until dotnet-pprof can read EventPipe traces without TraceEvent. Under JIT, `CpuSampler = CpuSampler.Os` picks the OS sampler for the CPU profile.
+The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profile is sampled by the OS with `perf_event_open`, the wall profile comes from the SampleProfiler, read with dotnet-pprof's own nettrace reader. `allocs`, `mutex` and `heap` are refused at the start (`ProfilerUnavailableException`, 503 on the endpoints): the .NET 10 AOT runtime records those events without call stacks. Under JIT, `CpuSampler = CpuSampler.Os` picks the OS sampler for the CPU profile.
 
 ```csharp
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });                              // JIT: EventPipe, NativeAOT: perf_event

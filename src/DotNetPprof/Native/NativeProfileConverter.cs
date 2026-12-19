@@ -5,19 +5,22 @@ using DotNetPprof.Proto;
 namespace DotNetPprof.Native;
 
 /// <summary>
-/// Turns the raw samples of an OS sampler into a pprof CPU profile. Shared by every OS.
+/// Turns raw address samples (the OS sampler, or the SampleProfiler of a NativeAOT app) into a pprof profile.
+/// Shared by every OS.
 /// Unlike the EventPipe profiles, every location keeps its address and mapping, so
 /// <c>go tool pprof -addresses</c> and <c>-disasm</c> work at the instruction level.
 /// </summary>
 internal static class NativeProfileConverter
 {
-    public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols)
+    public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space, stacks by frame pointers)";
+
+    public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment)
     {
         var b = new ProfileBuilder()
             .AddSampleType("samples", "count")
-            .AddSampleType("cpu", "nanoseconds")
-            .SetPeriod("cpu", "nanoseconds", samples.PeriodNanos)
-            .AddComment("dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space, stacks by frame pointers)");
+            .AddSampleType(valueType, "nanoseconds")
+            .SetPeriod(valueType, "nanoseconds", samples.PeriodNanos)
+            .AddComment(comment);
 
         // Resolve first, so the symbolizer knows every mapping before the locations point to them.
         var frames = new Dictionary<(ulong Address, bool Return), ResolvedFrame>();

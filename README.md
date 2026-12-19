@@ -78,6 +78,6 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 - `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
 - Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL.
 - The overhead of recording on throughput is not measured yet.
-- Under NativeAOT only the CPU profile works for now (Linux); `wall`, `allocs`, `mutex` and `heap` are refused at the start.
+- Under NativeAOT (Linux), `cpu` and `wall` work; `allocs`, `mutex` and `heap` are refused at the start, because the .NET 10 AOT runtime records those events without call stacks.
 
 Details: [docs/reference.md](docs/reference.md#known-limitations).

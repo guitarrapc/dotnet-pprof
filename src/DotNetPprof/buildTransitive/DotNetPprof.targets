@@ -1,0 +1,9 @@
+<Project>
+  <!--
+    NativeAOT drops EventPipe and the diagnostics port unless EventSource support is on. The wall profile of an
+    AOT app needs them, so turn it on unless the app decided otherwise. JIT apps have it on already.
+  -->
+  <PropertyGroup>
+    <EventSourceSupport Condition="'$(EventSourceSupport)' == '' and '$(PublishAot)' == 'true'">true</EventSourceSupport>
+  </PropertyGroup>
+</Project>

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using DotNetPprof.EventPipe;
 using DotNetPprof.Native;
 using DotNetPprof.Proto;
 
@@ -10,8 +11,9 @@ namespace DotNetPprof;
 /// source of each profile kind, so the API is the same under JIT and NativeAOT:
 /// <list type="bullet">
 /// <item>JIT: EventPipe for every kind (the CPU profile from the OS sampler with <see cref="CpuSampler.Os"/>).</item>
-/// <item>NativeAOT: the CPU profile from the OS sampler. The EventPipe kinds are refused at the start:
-/// their conversion uses TraceEvent's TraceLog, which needs reflection that AOT removes.</item>
+/// <item>NativeAOT: the CPU profile from the OS sampler, the wall profile from the SampleProfiler read with
+/// our own nettrace reader. Allocs, mutex and heap are refused at the start: in .NET 10 the AOT runtime
+/// records those events without call stacks.</item>
 /// </list>
 /// </summary>
 internal sealed class ProfileRecording
@@ -21,13 +23,15 @@ internal sealed class ProfileRecording
 
     private readonly NativeCpuRecording? _native;
     private readonly EventPipeRecording? _eventPipe;
+    private readonly AotWallRecording? _aotWall;
     private readonly SemaphoreSlim? _gate;
     private readonly DateTimeOffset _start;
     private readonly Stopwatch _sw;
     private int _stopped;
 
-    private ProfileRecording(NativeCpuRecording? native, EventPipeRecording? eventPipe, SemaphoreSlim? gate, DateTimeOffset start, Stopwatch sw)
+    private ProfileRecording(NativeCpuRecording? native, EventPipeRecording? eventPipe, AotWallRecording? aotWall, SemaphoreSlim? gate, DateTimeOffset start, Stopwatch sw)
     {
+        _aotWall = aotWall;
         _native = native;
         _eventPipe = eventPipe;
         _gate = gate;
@@ -50,14 +54,23 @@ internal sealed class ProfileRecording
         // A feature switch: NativeAOT compiles only this branch, so TraceEvent is trimmed away.
         if (!RuntimeFeature.IsDynamicCodeSupported)
         {
-            var refused = distinct.Where(k => k != ProfileKind.Cpu).ToArray();
+            var refused = distinct.Where(k => k is not (ProfileKind.Cpu or ProfileKind.Wall)).ToArray();
             if (refused.Length > 0)
                 throw new ProfilerUnavailableException(
-                    $"under NativeAOT only the cpu profile is available for now; {string.Join(", ", refused).ToLowerInvariant()} " +
-                    "need EventPipe events that dotnet-pprof cannot read in an AOT app yet.");
+                    $"under NativeAOT only the cpu and wall profiles are available; {string.Join(", ", refused).ToLowerInvariant()} " +
+                    "need allocation, contention or GC events with call stacks, which the .NET 10 NativeAOT runtime does not record.");
             if (cpuSampler == CpuSampler.Runtime)
                 throw new ProfilerUnavailableException("under NativeAOT the cpu profile comes from the OS sampler; CpuSampler.Runtime needs JIT.");
-            return StartGated(inProcess, () => (NativeCpuRecording.Start(), null));
+            if (!inProcess)
+                throw new NotSupportedException("Under NativeAOT only the current process can be recorded.");
+            var cpu = distinct.Contains(ProfileKind.Cpu);
+            var wall = distinct.Contains(ProfileKind.Wall);
+            return StartGated(inProcess, () =>
+            {
+                var native = cpu ? NativeCpuRecording.Start() : null;
+                try { return (native, null, wall ? AotWallRecording.Start() : null); }
+                catch { native?.Abort(); throw; }
+            });
         }
 
         var osCpu = distinct.Contains(ProfileKind.Cpu) && cpuSampler == CpuSampler.Os;
@@ -70,7 +83,7 @@ internal sealed class ProfileRecording
             try
             {
                 var eventPipe = eventPipeKinds.Length > 0 ? EventPipeRecording.Start(eventPipeKinds, pid) : null;
-                return (native, eventPipe);
+                return (native, eventPipe, null);
             }
             catch
             {
@@ -80,7 +93,7 @@ internal sealed class ProfileRecording
         });
     }
 
-    private static ProfileRecording StartGated(bool inProcess, Func<(NativeCpuRecording?, EventPipeRecording?)> start)
+    private static ProfileRecording StartGated(bool inProcess, Func<(NativeCpuRecording?, EventPipeRecording?, AotWallRecording?)> start)
     {
         var gate = inProcess ? Gate : null;
         if (gate is not null && !gate.Wait(0)) throw new ProfilerBusyException("profiling is already in use");
@@ -88,8 +101,8 @@ internal sealed class ProfileRecording
         {
             var sw = Stopwatch.StartNew();
             var startTime = DateTimeOffset.UtcNow;
-            var (native, eventPipe) = start();
-            return new ProfileRecording(native, eventPipe, gate, startTime, sw);
+            var (native, eventPipe, aotWall) = start();
+            return new ProfileRecording(native, eventPipe, aotWall, gate, startTime, sw);
         }
         catch
         {
@@ -121,6 +134,12 @@ internal sealed class ProfileRecording
             if (_eventPipe is not null)
                 foreach (var (kind, profile) in await _eventPipe.StopAsync().ConfigureAwait(false))
                     result[kind] = profile;
+            if (_aotWall is not null)
+            {
+                var wall = await _aotWall.StopAsync().ConfigureAwait(false);
+                wall.SetTime(_start, _sw.Elapsed);
+                result[ProfileKind.Wall] = wall;
+            }
             if (nativeError is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(nativeError);
             if (cpu is not null) result[ProfileKind.Cpu] = cpu;
             return result;
