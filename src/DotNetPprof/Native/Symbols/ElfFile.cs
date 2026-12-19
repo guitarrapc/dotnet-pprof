@@ -26,7 +26,41 @@ internal sealed class ElfFile
     public bool HasFullSymbols { get; private set; }
     public IReadOnlyList<(ulong Offset, ulong VirtualAddress, ulong FileSize)> LoadSegments { get; private set; } = [];
 
+    private Section[] _sections = [];
+    private byte[] _sectionNames = [];
+    private const ulong SHF_COMPRESSED = 0x800;
+
     private ElfFile(string path) => Path = path;
+
+    /// <summary>True when the file has a section of this name.</summary>
+    public bool HasSection(string name) => _sections.Any(s => CString(_sectionNames, (int)s.Name) == name);
+
+    /// <summary>The contents of a section (decompressed when it is a zlib SHF_COMPRESSED one), or empty when there is none.</summary>
+    public byte[] ReadSection(string name)
+    {
+        foreach (var s in _sections)
+        {
+            if (CString(_sectionNames, (int)s.Name) != name || s.Size == 0 || s.Size > int.MaxValue) continue;
+            try
+            {
+                using var handle = File.OpenHandle(Path);
+                var data = ReadAt(handle, s.Offset, (int)s.Size);
+                if ((s.Flags & SHF_COMPRESSED) == 0) return data;
+                // Elf64_Chdr: u32 type (1 = zlib); u32 reserved; u64 size; u64 alignment
+                if (data.Length < 24 || BinaryPrimitives.ReadUInt32LittleEndian(data) != 1) return [];
+                var size = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(8));
+                if (size > int.MaxValue) return [];
+                var output = new byte[size];
+                using var zlib = new System.IO.Compression.ZLibStream(new MemoryStream(data, 24, data.Length - 24), System.IO.Compression.CompressionMode.Decompress);
+                zlib.ReadExactly(output);
+                return output;
+            }
+            catch (IOException) { return []; }
+            catch (UnauthorizedAccessException) { return []; }
+            catch (InvalidDataException) { return []; }
+        }
+        return [];
+    }
 
     /// <summary>Reads the file. Returns null when it is not a 64-bit little-endian ELF file or cannot be read.</summary>
     public static ElfFile? TryRead(string path)
@@ -97,11 +131,14 @@ internal sealed class ElfFile
             sections[i] = new Section(
                 BinaryPrimitives.ReadUInt32LittleEndian(s),
                 BinaryPrimitives.ReadUInt32LittleEndian(s[4..]),
+                BinaryPrimitives.ReadUInt64LittleEndian(s[8..]),
                 BinaryPrimitives.ReadUInt64LittleEndian(s[24..]),
                 BinaryPrimitives.ReadUInt64LittleEndian(s[32..]),
                 BinaryPrimitives.ReadUInt32LittleEndian(s[40..]));
         }
         var names = shstrndx < shnum ? ReadAt(handle, sections[shstrndx].Offset, (int)sections[shstrndx].Size) : [];
+        _sections = sections;
+        _sectionNames = names;
 
         Section? symtab = null, dynsym = null;
         foreach (var s in sections)
@@ -215,5 +252,5 @@ internal sealed class ElfFile
         return Encoding.UTF8.GetString(bytes, offset, end - offset);
     }
 
-    private readonly record struct Section(uint Name, uint Type, ulong Offset, ulong Size, uint Link);
+    private readonly record struct Section(uint Name, uint Type, ulong Flags, ulong Offset, ulong Size, uint Link);
 }

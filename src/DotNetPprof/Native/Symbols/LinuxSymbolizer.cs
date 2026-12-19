@@ -19,6 +19,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
     private readonly List<CodeMapping> _ordered = []; // newest last: a later mapping at the same place wins
     private readonly Dictionary<string, ElfFile?> _elf = new();
     private readonly Dictionary<string, ElfFile?> _debug = new();
+    private readonly Dictionary<string, DwarfLines> _lines = new();
     private readonly HashSet<CodeMapping> _used = [];
     private readonly HashSet<string> _notes = [];
     private readonly string _perfMapPath;
@@ -173,8 +174,12 @@ internal sealed class LinuxSymbolizer : ISymbolizer
             if (elf.TryToSymbolAddress(lookup, mapping.Start, mapping.FileOffset, out var symbolAddress))
             {
                 var symbols = SymbolsFor(elf);
-                if (symbols.TryFind(symbolAddress, out var raw, out _))
-                    return new ResolvedFrame(mapping, mapping.File == _exe ? NameFormatter.Format(raw) : raw, raw);
+                if (symbols.TryFind(symbolAddress, out var raw, out var start, out var end))
+                {
+                    LinesFor(elf).TryFind(symbolAddress, out var file, out var line, start, end);
+                    return new ResolvedFrame(mapping, mapping.File == _exe ? NameFormatter.Format(raw) : raw, raw,
+                        SourceFile: line > 0 ? file : null, SourceLine: line);
+                }
             }
         }
         var label = MappingLabel(mapping.File);
@@ -319,6 +324,32 @@ internal sealed class LinuxSymbolizer : ISymbolizer
                 _notes.Add($"no symbols for {Path.GetFileName(elf.Path)}: keep the .dbg file next to it (NativeAOT StripSymbols) or publish with -p:StripSymbols=false");
         }
         return debug?.Symbols ?? elf.Symbols;
+    }
+
+    /// <summary>
+    /// The DWARF line table of the file, or of its separate debug file (NativeAOT's <c>.dbg</c>). Decoded once,
+    /// when the first frame of the file resolves.
+    /// </summary>
+    private DwarfLines LinesFor(ElfFile elf)
+    {
+        if (_lines.TryGetValue(elf.Path, out var lines)) return lines;
+        lines = DwarfLines.Empty;
+        var source = elf.HasSection(".debug_line") ? elf : DebugFile(elf);
+        if (source is not null)
+        {
+            lines = DwarfLines.Parse(source.ReadSection(".debug_line"), source.ReadSection(".debug_line_str"), source.ReadSection(".debug_str"));
+            if (lines.Count > 0 && LooksLikeApp(elf.Path)) _notes.Add($"source lines from the DWARF of {Path.GetFileName(source.Path)}");
+        }
+        _lines[elf.Path] = lines;
+        return lines;
+    }
+
+    /// <summary>The separate debug file of the file, when there is one with a line table and the same build id.</summary>
+    private ElfFile? DebugFile(ElfFile elf)
+    {
+        if (_debug.TryGetValue(elf.Path, out var debug) && debug is not null && debug.HasSection(".debug_line")) return debug;
+        return DebugCandidates(elf).Where(p => p != elf.Path && File.Exists(p)).Select(ElfFile.TryRead)
+            .FirstOrDefault(d => d is not null && d.HasSection(".debug_line") && (d.BuildId is null || elf.BuildId is null || d.BuildId == elf.BuildId));
     }
 
     private static IEnumerable<string> DebugCandidates(ElfFile elf)

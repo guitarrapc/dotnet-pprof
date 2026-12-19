@@ -81,6 +81,7 @@ internal static class NativeProfileConverter
             if (source.InlinedName is null) callee = null;
             if (locations.TryGetValue((address, returnAddress, callee, frame.Function), out var id)) return id;
             var mappingId = frame.Mapping is { } m ? mappingIds[m] : 0;
+            if (source.File is null && frame.SourceFile is not null) source = new SourceLines.Frame(frame.SourceFile, frame.SourceLine);
             id = b.AddressLocation(mappingId, address, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line,
                 source.InlinedName is { } inlined ? (inlined, source.InlinedFile ?? "") : null);
             locations[(address, returnAddress, callee, frame.Function)] = id;

@@ -1,0 +1,4 @@
+<Project>
+  <!-- Projects here reference DotNetPprof by project, which skips the package's buildTransitive targets: import them. -->
+  <Import Project="$(MSBuildThisFileDirectory)src/DotNetPprof/buildTransitive/DotNetPprof.targets" />
+</Project>

@@ -6,4 +6,15 @@
   <PropertyGroup>
     <EventSourceSupport Condition="'$(EventSourceSupport)' == '' and '$(PublishAot)' == 'true'">true</EventSourceSupport>
   </PropertyGroup>
+
+  <!--
+    TraceEvent copies Windows-only native files (KernelTraceControl, msdia140 for three architectures, and two COM
+    interop assemblies, about 10 MB) into every output. They serve ETW kernel sessions and PDB reading, which
+    DotNetPprof never uses, so leave them out.
+  -->
+  <Target Name="DotNetPprofDropTraceEventNative" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <None Remove="@(None)" Condition="'%(Filename)%(Extension)' == 'KernelTraceControl.dll' or '%(Filename)%(Extension)' == 'KernelTraceControl.Win61.dll' or '%(Filename)%(Extension)' == 'msdia140.dll' or '%(Filename)%(Extension)' == 'TraceReloggerLib.dll' or '%(Filename)%(Extension)' == 'Dia2Lib.dll'" />
+    </ItemGroup>
+  </Target>
 </Project>
