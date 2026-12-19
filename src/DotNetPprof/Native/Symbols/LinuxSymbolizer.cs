@@ -204,7 +204,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         return null;
     }
 
-    private static ulong? X64CallTarget(ulong returnAddress)
+    internal static ulong? X64CallTarget(ulong returnAddress)
     {
         Span<byte> code = stackalloc byte[6];
         if (returnAddress < 6 || !LinuxInterop.TryRead(returnAddress - 6, code)) return null;
@@ -217,7 +217,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
 
     // FixupPrecode starts with jmp [rip+disp32]; StubPrecode (mov r10, [rip+x]) and the call counting stub
     // (mov rax, [rip+x]) reach one a few instructions in.
-    private static ulong? X64StubTarget(ulong stubAddress)
+    internal static ulong? X64StubTarget(ulong stubAddress)
     {
         Span<byte> stub = stackalloc byte[24];
         if (!LinuxInterop.TryRead(stubAddress, stub)) return null;
