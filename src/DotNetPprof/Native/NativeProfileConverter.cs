@@ -15,8 +15,17 @@ internal static class NativeProfileConverter
     public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space, stacks by frame pointers)";
 
     public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment,
-        string countType = "samples", SourceLines? lines = null)
+        string countType = "samples", SourceLines? lines = null) =>
+        Convert([(samples, null)], symbols, valueType, comment, countType, lines);
+
+    /// <summary>
+    /// One profile of several sample sets, for example the on-CPU and off-CPU halves of the wall profile.
+    /// A set with a state gets the label <c>thread_state</c> on its samples. The period is the first set's.
+    /// </summary>
+    public static ProfileBuilder Convert(IReadOnlyList<(SampleSet Samples, string? State)> parts, ISymbolizer symbols, string valueType,
+        string comment, string countType = "samples", SourceLines? lines = null)
     {
+        var samples = parts[0].Samples;
         var b = new ProfileBuilder()
             .AddSampleType(countType, "count")
             .AddSampleType(valueType, "nanoseconds")
@@ -31,7 +40,7 @@ internal static class NativeProfileConverter
             if (!frames.TryGetValue(key, out var frame)) frames[key] = frame = symbols.Resolve(address, returnAddress);
             return frame;
         }
-        var stacks = new List<(int Tid, ulong[] Stack, long Count, long Value)>();
+        var stacks = new List<(int Tid, ulong[] Stack, long Count, long Value, string? State)>();
         var repaired = 0;
         var targets = new Dictionary<ulong, ulong?>();
         ulong? CallTarget(ulong returnAddress)
@@ -39,13 +48,16 @@ internal static class NativeProfileConverter
             if (!targets.TryGetValue(returnAddress, out var target)) targets[returnAddress] = target = symbols.CallTarget(returnAddress);
             return target;
         }
-        foreach (var (tid, raw, count) in samples.Stacks)
+        foreach (var (set, state) in parts)
         {
-            var stack = WithLeafCaller(raw, Frame);
-            for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
-            stack = RepairHiddenCallers(stack, Frame, CallTarget, ref repaired);
-            for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
-            stacks.Add((tid, stack, count, samples.ValueOf(tid, raw)));
+            foreach (var (tid, raw, count) in set.Stacks)
+            {
+                var stack = WithLeafCaller(raw, Frame);
+                for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
+                stack = RepairHiddenCallers(stack, Frame, CallTarget, ref repaired);
+                for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
+                stacks.Add((tid, stack, count, set.ValueOf(tid, raw), state));
+            }
         }
 
         // pprof takes the first mapping as the main binary: the executable, then by address.
@@ -72,22 +84,30 @@ internal static class NativeProfileConverter
             return id;
         }
 
-        foreach (var (tid, stack, count, value) in stacks)
+        foreach (var (tid, stack, count, value, state) in stacks)
         {
             var ids = new ulong[stack.Length];
             for (var i = 0; i < stack.Length; i++)
                 ids[i] = LocationOf(stack[i], i > 0, i > 0 ? frames[(stack[i - 1], i > 1)].Function : null);
             var labels = new List<(string Key, string? Str, long Num)> { ("thread", null, tid) };
-            if (samples.ThreadNames.TryGetValue(tid, out var name)) labels.Add(("thread_name", name, 0));
+            if (ThreadName(tid) is { } name) labels.Add(("thread_name", name, 0));
+            if (state is not null) labels.Add(("thread_state", state, 0));
             b.AddSample(ids, [count, value], labels);
         }
         if (repaired > 0)
             b.AddComment($"dotnet-pprof native: {repaired} stacks fixed where the frame-pointer walk skips or doubles a .NET frame (OSR or frameless methods)");
 
-        b.AddComment($"dotnet-pprof native: samples={samples.Samples} lost={samples.Lost} throttled={samples.Throttled}");
+        b.AddComment($"dotnet-pprof native: samples={parts.Sum(p => p.Samples.Samples)} lost={parts.Sum(p => p.Samples.Lost)} throttled={parts.Sum(p => p.Samples.Throttled)}");
         foreach (var note in symbols.Notes) b.AddComment("dotnet-pprof native: " + note);
-        foreach (var note in samples.Notes.Distinct().Take(10)) b.AddComment("dotnet-pprof native: " + note);
+        foreach (var note in parts.SelectMany(p => p.Samples.Notes).Distinct().Take(10)) b.AddComment("dotnet-pprof native: " + note);
         return b;
+
+        string? ThreadName(int tid)
+        {
+            foreach (var (set, _) in parts)
+                if (set.ThreadNames.TryGetValue(tid, out var name)) return name;
+            return null;
+        }
     }
 
     /// <summary>

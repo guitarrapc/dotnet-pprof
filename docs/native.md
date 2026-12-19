@@ -4,13 +4,15 @@ The API is the same under JIT and NativeAOT: `Pprof.Start`, `MapPprof` and `/deb
 
 | | cpu | wall | block | allocs, mutex, heap |
 |---|---|---|---|---|
-| JIT (Linux) | the OS (Linux perf_event), names from the runtime's jitdump, source lines from the JIT's events | EventPipe | the OS (perf_event context switches) | EventPipe |
+| JIT (Linux) | the OS (Linux perf_event), names from the runtime's jitdump, source lines from the JIT's events | the OS (on-CPU samples + context switches); EventPipe where switches are refused | the OS (perf_event context switches) | EventPipe |
 | JIT where perf_event cannot run (Windows, macOS, perf_event refused, another process) | the runtime (EventPipe SampleProfiler), marked `APPROXIMATE` in the profile's comments | EventPipe | not available | EventPipe |
-| NativeAOT (Linux) | the OS (Linux perf_event) | the SampleProfiler, read without TraceEvent, names from ELF symbols | the OS | **not available**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
+| NativeAOT (Linux) | the OS (Linux perf_event) | the OS; where switches are refused, the SampleProfiler, read without TraceEvent, names from ELF symbols | the OS | **not available**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
 
 Why allocs, mutex and heap are not available under NativeAOT: in .NET 10 the AOT runtime records allocation and contention events without call stacks (its `EventPipeEnableStackwalk` setting is off, and turning it on crashed the process at the start of a session in our test), and the type name of an allocation is `NULL`. A profile without stacks would only be a total.
 
-The wall profile of an AOT app needs EventPipe in the binary: the DotNetPprof package sets `<EventSourceSupport>true</EventSourceSupport>` for projects with `PublishAot` unless the project sets it. That adds about 2.5 MB to the binary.
+The wall profile comes from the OS where it can: on-CPU samples of the task clock (as the cpu profile) plus every interval a thread was off the CPU, blocked or preempted, from the kernel's context switches (as the block profile, preempted time included). Its samples carry `thread_state` `running` or `off-cpu`. This needs what the block profile needs (`kernel.perf_event_paranoid` 1 or lower, or `CAP_PERFMON`); otherwise the wall profile comes from the runtime's SampleProfiler as before. The reason is cost: the SampleProfiler suspends every thread each millisecond, which slowed a busy app by 22% (JIT) and 42% (NativeAOT) in `benchmarks/Overhead`; the OS wall profile costs about 3%. Two differences: every thread of the process is in it (the runtime's native threads too, not only managed ones), and a thread that stays blocked for the whole recording, never switching in or out, is not seen (the kernel gives a thread's stack only when it switches).
+
+The SampleProfiler fallback of an AOT app needs EventPipe in the binary: the DotNetPprof package sets `<EventSourceSupport>true</EventSourceSupport>` for projects with `PublishAot` unless the project sets it. That adds about 2.5 MB to the binary.
 
 The CPU profile comes from the OS wherever it can (`CpuSampler.Auto`, the default) because that is the real CPU time. The runtime's SampleProfiler counts a thread as on CPU while it runs managed code, also while it waits for a core: with more busy threads than cores it shows more CPU than the threads used. Where the OS sampler cannot run, the profile falls back to it and says so (`go tool pprof -comments cpu.pb.gz` shows `APPROXIMATE cpu: ... because <reason>`). `CpuSampler.Runtime` picks the runtime's sampler on purpose, `CpuSampler.Os` fails instead of falling back.
 
@@ -110,15 +112,15 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 
 - **Linux only** for now, x64 and arm64 (both run in CI). On arm64 a leaf function that saves no frame record has its return address only in the link register: the sampler records x30 with each sample and puts the caller back when it is not already the next frame.
 - **Call stacks follow frame pointers.** .NET code (JIT and NativeAOT) keeps them. Code without them loses its callers: a leaf of generated code that does not push `rbp` / `x29` shows its caller's caller, and libraries built with `-fomit-frame-pointer` cut the stack. Make generated blocks keep the frame pointer (`push rbp; mov rbp, rsp` ... `pop rbp; ret`), as the sample does.
-- User space only (no kernel frames), CPU time only (no wall clock).
+- User space only (no kernel frames).
 - Threads that exist at start are opened one by one; threads started later inherit the events (one buffer per CPU), so a short-lived thread is sampled too.
 - No source lines in the profile yet (DWARF is not read); `-disasm` gets them from the binary. Methods inlined by ILC show as their caller.
 - The name guess turns every `_` in a type name into `.` (ILC writes both as `_`).
 - Under JIT, managed code is anonymous memory (JIT code) or bytes of a `.dll` mapping (ReadyToRun code) to the OS. For the recording the runtime is asked, through the diagnostics port, for a jitdump (`/tmp/jit-<pid>.dump`, every JIT and ReadyToRun method in use): it is turned off and deleted at the end, unless the app set `DOTNET_PerfMapEnabled` itself. Source lines of JIT code come from a small EventPipe session (the JIT's IL-to-native maps) and the app's portable PDBs; ReadyToRun code (the framework) has names but no lines.
 - Under JIT, a frame-pointer walk skips a caller in two cases: a method the JIT compiled without a frame (optimized code may omit it), and an OSR method (a long loop moved to optimized code while it runs), which saves the frame pointer of its tier-0 version's caller. The call instruction before each return address tells which method was called there; when that is not the frame below it, the hidden method is put back (x64: `call rel32`, `call [rip+cell]`; arm64: `bl`, and `blr` after the target was loaded with movz/movk, adrp/add or ldr; the profile's comments count them). Calls through a register (virtual, interface, delegate) cannot be read this way.
 - The runtime's own native code (`libcoreclr.so`, `libclrjit.so`) is stripped: it shows as `[libcoreclr.so]`.
-- The wall profile under NativeAOT counts every thread the runtime knows, also the profiler's own threads (the perf reader, the diagnostics socket loop). The AOT SampleProfiler does not say whether a thread was running, so there is no runtime-sampled cpu profile under AOT; the OS sampler gives it.
-- The overhead is not measured yet. One ring buffer of 128 KB per CPU and one file descriptor per thread and CPU.
+- The SampleProfiler wall profile (the fallback) under NativeAOT counts every thread the runtime knows, also the profiler's own threads (the perf reader, the diagnostics socket loop). The AOT SampleProfiler does not say whether a thread was running, so there is no runtime-sampled cpu profile under AOT; the OS sampler gives it.
+- One ring buffer of 128 KB per CPU and one file descriptor per thread and CPU, per sampler (cpu, and context switches for block and wall). The overhead is measured with `benchmarks/` (see its README): about 2–3% for cpu, wall and block together on a busy 4-core machine, and about 50 KB/s allocated while recording.
 
 ## Accuracy
 

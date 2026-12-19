@@ -35,7 +35,7 @@ go tool pprof -http=: http://127.0.0.1:5199/debug/pprof/profile?seconds=30
 | Path | Content | Source | Default seconds |
 |---|---|---|---|
 | `/debug/pprof/profile` | CPU (threads running managed code only) | SampleProfiler (1 ms) | 30 |
-| `/debug/pprof/wall` | Wall clock (all managed threads, also waiting ones) | SampleProfiler (1 ms) | 30 |
+| `/debug/pprof/wall` | Wall clock (also waiting threads) | Linux: OS on-CPU samples + context switches; elsewhere, or where switches are refused: SampleProfiler (1 ms) | 30 |
 | `/debug/pprof/allocs` | Allocations (the type is added as the leaf frame `[alloc] TypeName`) | GC AllocationTick (about every 100 KB) | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | Contention Start/Stop | 10 |
 | `/debug/pprof/heap` | Live heap: allocations of the recording still alive after a full GC at its end (`inuse_space`, like Go's heap profile) | AllocationTick + GC survival and movement events | 30 |
@@ -69,7 +69,7 @@ Sample: [samples/Benchmarks](../samples/Benchmarks/Program.cs)
 
 ## NativeAOT and the OS CPU sampler (Linux)
 
-The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profile is sampled by the OS with `perf_event_open`, the wall profile comes from the SampleProfiler, read with dotnet-pprof's own nettrace reader. `allocs`, `mutex` and `heap` are refused at the start (`ProfilerUnavailableException`, 503 on the endpoints): the .NET 10 AOT runtime records those events without call stacks. Under JIT on Linux the CPU profile comes from the OS sampler too (the default `CpuSampler.Auto`); where it cannot run, from the runtime's SampleProfiler, marked `APPROXIMATE` in the comments.
+The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profile is sampled by the OS with `perf_event_open`, the wall profile from the OS too (on-CPU samples and context switches), or where context switches are refused from the SampleProfiler, read with dotnet-pprof's own nettrace reader. `allocs`, `mutex` and `heap` are refused at the start (`ProfilerUnavailableException`, 503 on the endpoints): the .NET 10 AOT runtime records those events without call stacks. Under JIT on Linux the CPU profile comes from the OS sampler too (the default `CpuSampler.Auto`); where it cannot run, from the runtime's SampleProfiler, marked `APPROXIMATE` in the comments.
 
 ```csharp
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });                              // JIT: EventPipe, NativeAOT: perf_event

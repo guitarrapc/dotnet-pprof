@@ -25,7 +25,8 @@ internal sealed class ProfileRecording
     // Same idea as Go: one profile at a time per process, a second start fails at once.
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
-    private readonly List<(ProfileKind Kind, NativeRecording Recording)> _native;
+    private readonly NativeRecording? _native;
+    private readonly HashSet<ProfileKind> _nativeKinds;
     private readonly EventPipeRecording? _eventPipe;
     private readonly AotWallRecording? _aotWall;
     private readonly string? _cpuFallback;
@@ -37,6 +38,7 @@ internal sealed class ProfileRecording
     private ProfileRecording(Parts parts, SemaphoreSlim? gate, DateTimeOffset start, Stopwatch sw)
     {
         _native = parts.Native;
+        _nativeKinds = parts.NativeKinds;
         _eventPipe = parts.EventPipe;
         _aotWall = parts.AotWall;
         _cpuFallback = parts.CpuFallback;
@@ -48,7 +50,9 @@ internal sealed class ProfileRecording
     /// <summary>What a recording is made of; filled as each part starts, so a failure can stop the started ones.</summary>
     private sealed class Parts
     {
-        public List<(ProfileKind Kind, NativeRecording Recording)> Native { get; } = [];
+        /// <summary>The OS samplers, and the kinds they make (cpu, block, wall).</summary>
+        public NativeRecording? Native { get; set; }
+        public HashSet<ProfileKind> NativeKinds { get; } = [];
         public EventPipeRecording? EventPipe { get; set; }
         public AotWallRecording? AotWall { get; set; }
         /// <summary>Why the CPU profile comes from the runtime's sampler although the OS one was wanted (CpuSampler.Auto).</summary>
@@ -56,7 +60,7 @@ internal sealed class ProfileRecording
 
         public void Abort()
         {
-            foreach (var (_, r) in Native) r.Abort();
+            Native?.Dispose();
             // An EventPipe or AOT wall part is always started last, so nothing else is running here.
         }
     }
@@ -90,9 +94,9 @@ internal sealed class ProfileRecording
             if (!inProcess)
                 throw new NotSupportedException("Under NativeAOT only the current process can be recorded.");
             var wall = distinct.Contains(ProfileKind.Wall);
-            return StartGated(inProcess, distinct.Contains(ProfileKind.Cpu), block, parts =>
+            return StartGated(inProcess, distinct.Contains(ProfileKind.Cpu), block, wall, parts =>
             {
-                if (wall) parts.AotWall = AotWallRecording.Start();
+                if (wall && !parts.NativeKinds.Contains(ProfileKind.Wall)) parts.AotWall = AotWallRecording.Start();
             });
         }
 
@@ -107,15 +111,16 @@ internal sealed class ProfileRecording
                 : !OperatingSystem.IsLinux() ? "the OS sampler is Linux only for now"
                 : null;
         var osCpu = wantCpu && (cpuSampler == CpuSampler.Os || (cpuSampler == CpuSampler.Auto && fallback is null));
-        return StartGated(inProcess, osCpu, block, parts =>
+        // The wall profile from the OS too (the runtime's SampleProfiler suspends every thread each millisecond),
+        // where perf_event allows the context switches; otherwise from the runtime.
+        var osWall = distinct.Contains(ProfileKind.Wall) && inProcess && OperatingSystem.IsLinux();
+        return StartGated(inProcess, osCpu, block, osWall, parts =>
         {
-            var eventPipeKinds = distinct
-                .Where(k => k != ProfileKind.Block && !(k == ProfileKind.Cpu && parts.Native.Exists(n => n.Kind == ProfileKind.Cpu)))
-                .ToArray();
+            var eventPipeKinds = distinct.Where(k => !parts.NativeKinds.Contains(k) && k != ProfileKind.Block).ToArray();
             // OS-sampled profiles under JIT take their source lines from the JIT's events: a session runs for them
             // too (with no kinds of its own if need be). Without it the profiles are still right, without lines.
             if (eventPipeKinds.Length > 0) parts.EventPipe = EventPipeRecording.Start(eventPipeKinds, pid);
-            else if (parts.Native.Count > 0)
+            else if (parts.Native is not null)
             {
                 try { parts.EventPipe = EventPipeRecording.Start([], pid); }
                 catch (ProfilerUnavailableException) { }
@@ -123,7 +128,7 @@ internal sealed class ProfileRecording
         }, cpuFallback: fallback, allowCpuFallback: cpuSampler == CpuSampler.Auto);
     }
 
-    private static ProfileRecording StartGated(bool inProcess, bool osCpu, bool block, Action<Parts> startRuntimePart,
+    private static ProfileRecording StartGated(bool inProcess, bool osCpu, bool block, bool osWall, Action<Parts> startRuntimePart,
         string? cpuFallback = null, bool allowCpuFallback = false)
     {
         var gate = inProcess ? Gate : null;
@@ -134,19 +139,53 @@ internal sealed class ProfileRecording
             var sw = Stopwatch.StartNew();
             var startTime = DateTimeOffset.UtcNow;
             parts.CpuFallback = cpuFallback;
-            if (osCpu)
+            if (osCpu || block || osWall)
             {
-                try
+                // Under NativeAOT the wall profile can come from the runtime instead: a missing OS is no error for it.
+                NativeRecording native;
+                try { native = NativeRecording.Create(cpu: osCpu); }
+                catch (ProfilerUnavailableException e) when (!block && (!osCpu || allowCpuFallback))
                 {
-                    parts.Native.Add((ProfileKind.Cpu, NativeRecording.Start(PerfMode.Cpu)));
+                    if (osCpu) parts.CpuFallback = e.Message;
+                    native = null!;
                 }
-                catch (ProfilerUnavailableException e) when (allowCpuFallback)
+                if (native is not null)
                 {
-                    // CpuSampler.Auto under JIT: the runtime's sampler instead, and the profile says so.
-                    parts.CpuFallback = e.Message;
+                    parts.Native = native;
+                    if (osCpu || osWall)
+                    {
+                        try
+                        {
+                            native.StartCpu();
+                            if (osCpu) parts.NativeKinds.Add(ProfileKind.Cpu);
+                        }
+                        catch (ProfilerUnavailableException e) when (!osCpu || allowCpuFallback)
+                        {
+                            // CpuSampler.Auto under JIT: the runtime's sampler instead, and the profile says so.
+                            if (osCpu) parts.CpuFallback = e.Message;
+                        }
+                    }
+                    var wallFromOs = osWall && native.HasCpu;
+                    if (block || wallFromOs)
+                    {
+                        try
+                        {
+                            native.StartSwitches(wall: wallFromOs);
+                            if (block) parts.NativeKinds.Add(ProfileKind.Block);
+                            if (native.HasWall) parts.NativeKinds.Add(ProfileKind.Wall);
+                        }
+                        catch (ProfilerUnavailableException) when (!block)
+                        {
+                            // Context switches need kernel.perf_event_paranoid 1 or lower: the wall profile comes from the runtime then.
+                        }
+                    }
+                    if (parts.NativeKinds.Count == 0)
+                    {
+                        native.Dispose();
+                        parts.Native = null;
+                    }
                 }
             }
-            if (block) parts.Native.Add((ProfileKind.Block, NativeRecording.Start(PerfMode.OffCpu)));
             startRuntimePart(parts);
             return new ProfileRecording(parts, gate, startTime, sw);
         }
@@ -169,15 +208,15 @@ internal sealed class ProfileRecording
             var result = new Dictionary<ProfileKind, ProfileBuilder>();
             Exception? error = null;
             // The OS samplers stop first, so the end of the EventPipe session (its rundown) is not in their profiles.
-            var stopped = new List<(ProfileKind Kind, NativeRecording Recording)>();
-            foreach (var (kind, recording) in _native)
+            var nativeStopped = false;
+            if (_native is not null)
             {
                 try
                 {
-                    recording.StopSampling();
-                    stopped.Add((kind, recording));
+                    _native.StopSampling();
+                    nativeStopped = true;
                 }
-                catch (Exception e) { error ??= e; recording.Abort(); }
+                catch (Exception e) { error ??= e; _native.Dispose(); }
             }
             var nativeElapsed = _sw.Elapsed;
             IReadOnlyDictionary<ProfileKind, ProfileBuilder> eventPipeProfiles = new Dictionary<ProfileKind, ProfileBuilder>();
@@ -187,15 +226,22 @@ internal sealed class ProfileRecording
                 catch (Exception) when (_eventPipe.LinesOnly) { } // only the source lines are missing then
                 catch (Exception e) { error ??= e; }
             }
-            foreach (var (kind, recording) in stopped)
+            if (nativeStopped)
             {
                 try
                 {
-                    var profile = await Task.Run(() => recording.Convert(_eventPipe?.Lines)).ConfigureAwait(false);
-                    profile.SetTime(_start, nativeElapsed);
-                    result[kind] = profile;
+                    foreach (var kind in _nativeKinds)
+                    {
+                        try
+                        {
+                            var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines)).ConfigureAwait(false);
+                            profile.SetTime(_start, nativeElapsed);
+                            result[kind] = profile;
+                        }
+                        catch (Exception e) { error ??= e; }
+                    }
                 }
-                catch (Exception e) { error ??= e; }
+                finally { _native!.Dispose(); }
             }
             foreach (var (kind, profile) in eventPipeProfiles)
             {

@@ -147,6 +147,14 @@ if [ "$(uname -s)" = Linux ]; then
     near "jit wall Sleep1000" "$(cum_ms "$work/check-jit-out/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
     near "jit wall WaitLock" "$(cum_ms "$work/check-jit-out/wall.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
     if [ -n "$block_args" ]; then
+      # With context switches allowed, the wall profile comes from the OS (no thread suspension by the runtime).
+      go tool pprof -comments "$work/check-jit-out/wall.pb.gz" | grep -q "wall clock from the OS" \
+        || fail "jit wall: not from the OS: $(go tool pprof -comments "$work/check-jit-out/wall.pb.gz")"
+      go tool pprof -comments "$work/check-out/wall.pb.gz" | grep -q "wall clock from the OS" \
+        || fail "aot wall: not from the OS: $(go tool pprof -comments "$work/check-out/wall.pb.gz")"
+      echo "ok: the wall profiles come from the OS"
+    fi
+    if [ -n "$block_args" ]; then
       near "jit block Sleep1000" "$(cum_ms "$work/check-jit-out/block.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
       near "jit block WaitLock" "$(cum_ms "$work/check-jit-out/block.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
     fi
@@ -158,6 +166,11 @@ if [ "$(uname -s)" = Linux ]; then
       go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "APPROXIMATE cpu" \
         || fail "jit cpu without perf_event: no fallback note: $(go tool pprof -comments "$work/check-noperf/cpu.pb.gz")"
       echo "ok: without perf_event the jit cpu profile falls back and says it is approximate"
+      # The wall profile falls back to the runtime's SampleProfiler, with the same values.
+      "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf-wall" --no-block >/dev/null
+      cp "$work/check-noperf-wall/expected.txt" "$work/check-out/expected.txt"
+      near "jit wall without perf_event Sleep1000" "$(cum_ms "$work/check-noperf-wall/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+      if go tool pprof -comments "$work/check-noperf-wall/wall.pb.gz" | grep -q "wall clock from the OS"; then fail "jit wall without perf_event: still from the OS"; fi
     fi
     # Threads started after the profile are sampled too.
     go tool pprof -tags "$native" | grep -q ': worker$' || { go tool pprof -tags "$native"; fail "no samples of the worker threads"; }
