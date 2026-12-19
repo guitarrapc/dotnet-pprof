@@ -59,7 +59,8 @@ echo "ok: exit code 3 and the files open"
 
 echo "== Heap profile: a leak shows as live bytes, its fix does not"
 # inuse_mb <profile>: the live bytes of a heap profile, in MB (integer).
-inuse_mb() { go tool pprof -top -unit=MB "$1" 2>/dev/null | sed -nE 's/.*Total samples = ([0-9.]+)MB.*/\1/p' | cut -d. -f1; }
+# An empty profile (nothing left alive) prints "Total samples = 0" without a unit.
+inuse_mb() { go tool pprof -top -unit=MB "$1" 2>/dev/null | sed -nE 's/.*Total samples = ([0-9.]+)(MB)?( .*)?$/\1/p' | cut -d. -f1; }
 tuning="$root/samples/TuningConsole"
 rm -rf "$tuning/out"
 (cd "$tuning" && dotnet run -c "$config" --no-build -- leak v0 && dotnet run -c "$config" --no-build -- leak v1)
