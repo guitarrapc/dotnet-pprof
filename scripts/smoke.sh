@@ -97,7 +97,7 @@ if [ "$(uname -s)" = Linux ]; then
     # C#-like names from the .dbg file, the C# caller of a native library, and the code in memfd.
     expect "$native" 'NativeAotSample\.Work\.IsPrime$'
     expect "$native" 'System\.Security\.Cryptography\.SHA256\.HashData$'
-    if [ "$rid" = linux-x64 ]; then
+    if [ -n "$rid" ]; then
       expect "$native" ' jit_block_hot$'
       expect "$native" '\[memfd:sample-jit\]$'
       # The generated code is called from C#: its caller is on the stack (frame pointers in the block).
@@ -139,6 +139,7 @@ if [ "$(uname -s)" = Linux ]; then
     dotnet build "$root/samples/ProfileCheck" -c "$config" -p:PublishAot=false -o "$work/check-jit" --nologo -v q
     dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-jit-out" $([ -n "$block_args" ] || echo --no-block) >/dev/null
     cp "$work/check-jit-out/expected.txt" "$work/check-out/expected.txt"
+    go tool pprof -comments "$work/check-jit-out/cpu.pb.gz"
     near "jit cpu Spin1000" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
     near "jit cpu HoldLock" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
     go tool pprof -comments "$work/check-jit-out/cpu.pb.gz" | grep -q "sampled by the OS" \

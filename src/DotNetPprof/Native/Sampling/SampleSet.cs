@@ -14,6 +14,12 @@ internal sealed class SampleSet
     /// <summary>Nanoseconds one sample stands for (CPU or wall time), or 1 when each sample carries its own value.</summary>
     public required long PeriodNanos { get; init; }
 
+    /// <summary>
+    /// Marks the last address of a stack as the link register of the sample (arm64), not a frame: a leaf that
+    /// saved no frame record has its caller only there. The converter decides whether it is a frame.
+    /// </summary>
+    public const ulong LinkRegisterTag = 1UL << 63;
+
     public long Samples { get; private set; }
     public long Lost { get; set; }
     public long Throttled { get; set; }

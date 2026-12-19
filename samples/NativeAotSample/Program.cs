@@ -103,31 +103,45 @@ static class Work
 /// <summary>
 /// Machine code written at run time into a memfd and mapped executable, as a dynamic recompiler does
 /// (written through a read-write mapping, run through a read-execute one). Each block keeps a frame
-/// pointer (push rbp; mov rbp, rsp) so the sampler can walk back to the C# caller.
+/// pointer (x64: push rbp; mov rbp, rsp, arm64: stp x29, x30) so the sampler can walk back to the C# caller.
 /// </summary>
 sealed unsafe partial class GeneratedCode : IDisposable
 {
     public const int BlockSize = 64;
     private const int Size = 4096;
 
-    // void spin(long n): push rbp; mov rbp, rsp; loop: dec rdi; jnz loop; pop rbp; ret
-    private static readonly byte[] Spin = [0x55, 0x48, 0x89, 0xE5, 0x48, 0xFF, 0xCF, 0x75, 0xFB, 0x5D, 0xC3];
+    // void spin(long n)
+    private static readonly byte[] Spin = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+        ? Arm64Code(
+            0xA9BF7BFD,  // stp x29, x30, [sp, #-16]!
+            0x910003FD,  // mov x29, sp
+            0xF1000400,  // loop: subs x0, x0, #1
+            0x54FFFFE1,  // b.ne loop
+            0xA8C17BFD,  // ldp x29, x30, [sp], #16
+            0xD65F03C0)  // ret
+        : [0x55, 0x48, 0x89, 0xE5, 0x48, 0xFF, 0xCF, 0x75, 0xFB, 0x5D, 0xC3]; // push rbp; mov rbp, rsp; loop: dec rdi; jnz loop; pop rbp; ret
+
+    private static byte[] Arm64Code(params uint[] instructions) =>
+        instructions.SelectMany(BitConverter.GetBytes).ToArray();
 
     private readonly int _fd;
     private readonly byte* _rw;
     private readonly byte* _rx;
 
-    public static bool IsAvailable => RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    public static bool IsAvailable => RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64;
 
     public GeneratedCode()
     {
         _fd = MemfdCreate("sample-jit", 0);
         if (_fd < 0 || Ftruncate(_fd, Size) != 0) throw new InvalidOperationException("memfd_create failed");
         _rw = (byte*)Mmap(null, Size, 0x1 | 0x2, 0x01, _fd, 0); // PROT_READ|PROT_WRITE, MAP_SHARED
-        _rx = (byte*)Mmap(null, Size, 0x1 | 0x4, 0x01, _fd, 0); // PROT_READ|PROT_EXEC, MAP_SHARED
-        if (_rw == (byte*)-1 || _rx == (byte*)-1) throw new InvalidOperationException("mmap failed");
+        if (_rw == (byte*)-1) throw new InvalidOperationException("mmap failed");
         Spin.CopyTo(new Span<byte>(_rw, Spin.Length));
         Spin.CopyTo(new Span<byte>(_rw + BlockSize, Spin.Length));
+        // Mapped executable only after the code is written: on arm64 the kernel makes the instruction cache
+        // see the page when it first maps it executable.
+        _rx = (byte*)Mmap(null, Size, 0x1 | 0x4, 0x01, _fd, 0); // PROT_READ|PROT_EXEC, MAP_SHARED
+        if (_rx == (byte*)-1) throw new InvalidOperationException("mmap failed");
     }
 
     public nint Named => (nint)_rx;

@@ -41,8 +41,9 @@ internal static class NativeProfileConverter
         }
         foreach (var (tid, raw, count) in samples.Stacks)
         {
-            for (var i = 0; i < raw.Length; i++) Frame(raw[i], i > 0);
-            var stack = RepairHiddenCallers(raw, Frame, CallTarget, ref repaired);
+            var stack = WithLeafCaller(raw, Frame);
+            for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
+            stack = RepairHiddenCallers(stack, Frame, CallTarget, ref repaired);
             for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
             stacks.Add((tid, stack, count, samples.ValueOf(tid, raw)));
         }
@@ -87,6 +88,25 @@ internal static class NativeProfileConverter
         foreach (var note in symbols.Notes) b.AddComment("dotnet-pprof native: " + note);
         foreach (var note in samples.Notes.Distinct().Take(10)) b.AddComment("dotnet-pprof native: " + note);
         return b;
+    }
+
+    /// <summary>
+    /// arm64: the sampler appends the link register (x30), tagged. A leaf that saved no frame record (most small
+    /// leaves, libc's syscall wrappers) still has its return address there, and the frame-record walk went
+    /// from the leaf straight to its caller's caller. It is the caller when it is in neither the leaf (which
+    /// then made calls of its own) nor the next frame (a leaf with a frame record, where x30 is that frame).
+    /// </summary>
+    private static ulong[] WithLeafCaller(ulong[] raw, Func<ulong, bool, ResolvedFrame> frame)
+    {
+        if (raw.Length == 0 || (raw[^1] & SampleSet.LinkRegisterTag) == 0) return raw;
+        var lr = raw[^1] & ~SampleSet.LinkRegisterTag;
+        var stack = raw[..^1];
+        if (stack.Length == 0) return stack;
+        if (stack.Length > 1 && lr == stack[1]) return stack;
+        var caller = frame(lr, true);
+        if (caller.Mapping is null || caller.SystemName == frame(stack[0], false).SystemName) return stack;
+        if (stack.Length > 1 && caller.SystemName == frame(stack[1], true).SystemName) return stack;
+        return [stack[0], lr, .. stack[1..]];
     }
 
     // JIT code is in anonymous or memfd memory; ReadyToRun code in a .dll mapping has no IL maps in the trace.
