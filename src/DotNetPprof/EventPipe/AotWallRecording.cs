@@ -67,7 +67,8 @@ internal sealed class AotWallRecording
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
             var tid = (int)e.ThreadId;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
-            list.Add((e.Timestamp, e.Stack.ToArray()));
+            // EventPipe walks at most 100 frames: mark a stack that long as cut.
+            list.Add((e.Timestamp, e.Stack.Length >= ProfileConverter.EventPipeMaxStack ? [.. e.Stack, SampleSet.TruncatedFrame] : e.Stack.ToArray()));
         });
         // Each sample stands for the real time until the next sample of its thread, not a nominal 1 ms.
         var nanosPerTick = 1_000_000_000.0 / reader.QpcFrequency;

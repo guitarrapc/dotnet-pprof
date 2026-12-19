@@ -5,13 +5,13 @@ using Microsoft.Diagnostics.Tracing.Parsers.Clr;
 namespace DotNetPprof;
 
 /// <summary>
-/// Builds a Go-style heap profile from a recording: AllocationTick gives a sampled object (address, type, stack)
+/// Builds a Go-style heap profile from a recording: AllocationSampled gives a randomly sampled object (address, type, stack)
 /// about every 100 KB, and the GC survival and movement events follow that object through each GC.
 /// The recording ends with a full blocking GC, so a sample still tracked after it is an object that is alive.
 /// </summary>
 internal static class HeapConverter
 {
-    private sealed record Sample(ulong[] Stack, long Bytes, int Index);
+    private sealed record Sample(ulong[] Stack, double Objects, double Bytes, int Index);
 
     private const int BlockingGCType = 0; // GCType: 0 NonConcurrentGC, 1 BackgroundGC, 2 ForegroundGC
 
@@ -22,7 +22,8 @@ internal static class HeapConverter
             .AddSampleType("alloc_space", "bytes")
             .AddSampleType("inuse_objects", "count")
             .AddSampleType("inuse_space", "bytes") // last = the default view, like Go's heap profile
-            .AddComment("dotnet-pprof: heap = sampled allocations (~100 KB) of the recording still alive after the full GC at its end");
+            .AddComment("dotnet-pprof: heap = randomly sampled allocations (AllocationSampled, ~100 KB on average) of the recording still alive " +
+                "after the full GC at its end; the values are unbiased estimates of objects and bytes");
 
         var all = new List<Sample>();
         var live = new Dictionary<ulong, (Sample Sample, int Gen)>();
@@ -43,17 +44,19 @@ internal static class HeapConverter
             if (ev.ProviderName != ProfileConverter.RuntimeProvider) continue;
             switch (ev)
             {
-                case GCAllocationTickTraceData tick:
+                case AllocationSampledTraceData allocation:
                 {
-                    var typeName = tick.TypeName;
+                    var typeName = allocation.TypeName;
                     var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
                     var stack = ProfileConverter.Stack(b, lines, ev.CallStack(), leaf);
                     if (stack.Length == 0) continue;
-                    var sample = new Sample(stack, ProfileConverter.AllocationBytes(ev), all.Count);
+                    var (objects, bytes) = ProfileConverter.AllocationEstimate(ProfileConverter.ObjectSize(ev));
+                    var sample = new Sample(stack, objects, bytes, all.Count);
                     all.Add(sample);
                     // A new object at this address means the object tracked there before is gone.
                     // Small objects start in gen0; large and pinned ones live in heaps only a gen2 GC collects.
-                    if (tick.Address != 0) live[tick.Address] = (sample, tick.AllocationKind == GCAllocationKind.Small ? 0 : 2);
+                    var address = (ulong)System.Convert.ToInt64(ev.PayloadByName("Address") ?? 0L);
+                    if (address != 0) live[address] = (sample, allocation.AllocationKind == GCAllocationKind.Small ? 0 : 2);
                     break;
                 }
                 case GCStartTraceData start:
@@ -86,11 +89,13 @@ internal static class HeapConverter
 
         // Keyed by sample: one object can only be counted once.
         var alive = live.Values.Select(v => v.Sample).Where(s => s.Index < beforeLastFullGC).ToHashSet(ReferenceEqualityComparer.Instance);
+        var sums = new EstimateSums(4);
         foreach (var s in all)
         {
             var isLive = alive.Contains(s);
-            b.AddSample(s.Stack, [1, s.Bytes, isLive ? 1 : 0, isLive ? s.Bytes : 0]);
+            sums.Add(s.Stack, s.Objects, s.Bytes, isLive ? s.Objects : 0, isLive ? s.Bytes : 0);
         }
+        sums.AddTo(b);
         b.AddComment($"dotnet-pprof heap: sampled={all.Count} alive={alive.Count} after_last_full_gc={all.Count - beforeLastFullGC} full_gcs={fullGCs}");
         if (fullGCs == 0)
             b.AddComment("dotnet-pprof: WARNING no full blocking GC was recorded, so inuse is empty");

@@ -359,7 +359,7 @@ Duration: 10.18s, Total samples = 544.09kB
 
 - Go's heap profile is a snapshot since the start of the process, because Go's runtime samples allocations all the time. .NET does not, so dotnet-pprof records for `seconds` (default 30) and keeps the sampled allocations of that window that are still alive at its end. That is the part of a leak that matters: what the app keeps while it runs. Objects allocated before the recording are not in it.
 - At the end of the recording it runs a full blocking GC (`GC.Collect()`), like Go's `/debug/pprof/heap?gc=1`. That is a pause for the app.
-- Values are estimates from sampling: one sample about every 100 KB allocated (GC AllocationTick), followed through each GC by the GC's survival and movement events. A leak of a few objects that are allocated rarely may not be sampled; a steady leak is.
+- Values are estimates from sampling: one random sample about every 100 KB allocated (GC AllocationSampled, scaled to unbiased estimates), followed through each GC by the GC's survival and movement events. A leak of a few objects that are allocated rarely may not be sampled; a steady leak is.
 - The profile also has `alloc_space` and `alloc_objects` (SAMPLE menu, or `-sample_index=alloc_space`): everything sampled in the window, alive or not.
 - In-process only: `Pprof.Start(new() { Heap = "heap.pb.gz" })` and `/debug/pprof/heap`. Not for BenchmarkDotNet.
 

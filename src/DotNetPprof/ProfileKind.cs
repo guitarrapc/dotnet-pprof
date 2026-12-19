@@ -9,7 +9,10 @@ public enum ProfileKind
     Cpu,
     /// <summary>Samples of all managed threads, also blocked or waiting ones (wall clock).</summary>
     Wall,
-    /// <summary>Allocation sampling (GC AllocationTick, about every 100 KB per heap).</summary>
+    /// <summary>
+    /// Allocations: a random sample of the objects (GC AllocationSampled, about one per 100 KB), each scaled to the
+    /// objects and bytes it stands for, so alloc_objects and alloc_space are unbiased estimates.
+    /// </summary>
     Allocs,
     /// <summary>Lock contention: count and wait time, at the stack that waited.</summary>
     Mutex,

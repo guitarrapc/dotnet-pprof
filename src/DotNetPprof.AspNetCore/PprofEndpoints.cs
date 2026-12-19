@@ -92,9 +92,9 @@ public static class PprofEndpoints
         <html><head><title>/debug/pprof</title></head><body>
         <h1>/debug/pprof (.NET)</h1>
         <table>
-        <tr><td><a href="profile?seconds=30">profile</a></td><td>CPU (threads running managed code), seconds=30</td></tr>
+        <tr><td><a href="profile?seconds=30">profile</a></td><td>CPU (Linux: every thread, all code; elsewhere threads running managed code), seconds=30</td></tr>
         <tr><td><a href="wall?seconds=30">wall</a></td><td>Wall clock (all managed threads, also waiting), seconds=30</td></tr>
-        <tr><td><a href="allocs?seconds=10">allocs</a></td><td>Allocation sampling (AllocationTick), seconds=10</td></tr>
+        <tr><td><a href="allocs?seconds=10">allocs</a></td><td>Allocations (randomized sampling, estimated objects and bytes), seconds=10</td></tr>
         <tr><td><a href="mutex?seconds=10">mutex</a></td><td>Lock contention, seconds=10</td></tr>
         <tr><td><a href="heap?seconds=30">heap</a></td><td>Live heap: sampled allocations of the last seconds still alive after a full GC, seconds=30</td></tr>
         <tr><td><a href="block?seconds=10">block</a></td><td>Off-CPU: where threads block and for how long (Linux perf_event), seconds=10</td></tr>

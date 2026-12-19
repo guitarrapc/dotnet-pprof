@@ -444,6 +444,21 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private static ulong RegsUser => SampleLinkRegister ? PERF_SAMPLE_REGS_USER : 0;
 
+    // The kernel walks at most kernel.perf_event_max_stack user frames (127 by default; root can raise it).
+    private static readonly int MaxStack = int.TryParse(ReadSmall("/proc/sys/kernel/perf_event_max_stack"), out var max) && max > 0 ? max : 127;
+
+    /// <summary>A walk that reached the kernel's limit was cut: its root becomes a frame that says so, not a wrong caller.</summary>
+    private int MarkTruncated(int frames, int n)
+    {
+        if (frames < MaxStack || n == _stackScratch.Length) return n;
+        _set.Truncated++;
+        _stackScratch[n++] = SampleSet.TruncatedFrame;
+        return n;
+    }
+
+    /// <summary>The depth limit of the kernel's stack walk, for the profile's note.</summary>
+    public static int StackLimit => MaxStack;
+
     /// <summary>
     /// After the call chain, with REGS_USER (arm64): u64 abi; u64 x30 if abi is not 0. Appends x30, tagged, so the
     /// converter can put the caller of a leaf without a frame record back.
@@ -473,13 +488,16 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         var n = 0;
         // In the kernel the chain holds the user part only: the kernel is one frame on top of it.
         if (inKernel) _stackScratch[n++] = SampleSet.KernelFrame;
+        var frames = 0;
         foreach (var addr in chain)
         {
             if (addr >= PERF_CONTEXT_MAX) continue; // PERF_CONTEXT_USER and friends mark where a part starts
             if (n == _stackScratch.Length) break;
             _stackScratch[n++] = addr;
+            frames++;
         }
         if (n == 0) _stackScratch[n++] = ip;
+        n = MarkTruncated(frames, n);
         n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
         _set.Add(tid, _stackScratch.AsSpan(0, n), _set.PeriodNanos, Epoch(time));
     }
@@ -524,6 +542,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             if (n == _stackScratch.Length) break;
             _stackScratch[n++] = addr;
         }
+        n = MarkTruncated(n, n);
         n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
         // No user frames (the thread was in the kernel only): still a switch, but nothing to attribute it to.
         _switches.Add((time, SwitchKind.OutSample, tid, n == 0 ? null : Intern(_stackScratch.AsSpan(0, n))));
