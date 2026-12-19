@@ -172,6 +172,12 @@ if [ "$(uname -s)" = Linux ]; then
       near "jit wall without perf_event Sleep1000" "$(cum_ms "$work/check-noperf-wall/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
       if go tool pprof -comments "$work/check-noperf-wall/wall.pb.gz" | grep -q "wall clock from the OS"; then fail "jit wall without perf_event: still from the OS"; fi
     fi
+    # An app published ReadyToRun: its precompiled methods get their lines from the image's debug info.
+    dotnet publish "$root/samples/ConsoleSample" -c "$config" -r "$rid" --self-contained false -p:PublishReadyToRun=true -o "$work/r2r" --nologo -v q
+    (cd "$work/r2r" && ./ConsoleSample >/dev/null)
+    go tool pprof -list 'Work\.Hash' "$work/r2r/out/cpu.pb.gz" | grep -E '^ +[^ ]+ +[0-9.]+m?s +35:' >/dev/null \
+      || { go tool pprof -list 'Work\.Hash' "$work/r2r/out/cpu.pb.gz" | head -20; fail "ReadyToRun: no source lines for Work.Hash"; }
+    echo "ok: ReadyToRun code has source lines"
     # Threads started after the profile are sampled too.
     go tool pprof -tags "$native" | grep -q ': worker$' || { go tool pprof -tags "$native"; fail "no samples of the worker threads"; }
     echo "ok: worker threads are sampled"

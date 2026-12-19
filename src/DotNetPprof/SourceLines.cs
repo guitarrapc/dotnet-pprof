@@ -108,8 +108,15 @@ internal sealed class SourceLines
         return result;
     }
 
-    /// <summary>The same for a bare address (the OS sampler under JIT): the method comes from the trace's load events.</summary>
-    public Frame Get(ulong address, bool caller, string? callee = null)
+    private readonly Dictionary<string, ReadyToRunImage?> _readyToRun = new(StringComparer.Ordinal);
+    private readonly HashSet<ulong> _readyToRunTried = [];
+
+    /// <summary>
+    /// The same for a bare address (the OS sampler under JIT): the method comes from the trace's load events.
+    /// <paramref name="mapping"/> is the file mapping the address is in: precompiled (ReadyToRun) code has no IL
+    /// map in the trace, so its map is read from the image.
+    /// </summary>
+    public Frame Get(ulong address, bool caller, string? callee = null, (string File, ulong Start, ulong FileOffset)? mapping = null)
     {
         var key = (address, caller, callee);
         if (_addressCache.TryGetValue(key, out var hit)) return hit;
@@ -125,11 +132,42 @@ internal sealed class SourceLines
                 else { found = mid; lo = mid + 1; }
             }
             if (found >= 0 && lookup < _methods[found].End)
-                result = Lookup(_methods[found].Token, _methods[found].Module, address, caller, callee);
+            {
+                var m = _methods[found];
+                if (mapping is { } file) AddReadyToRunMap(m.Start, m.End, file);
+                result = Lookup(m.Token, m.Module, address, caller, callee);
+            }
         }
         catch (Exception) { }
         _addressCache[key] = result;
         return result;
+    }
+
+    private void AddReadyToRunMap(ulong start, ulong end, (string File, ulong Start, ulong FileOffset) mapping)
+    {
+        if (!_readyToRunTried.Add(start) || HasMap(start)) return;
+        // Lines need the portable PDB next to the assembly: without one (the framework) the image is not read.
+        if (!_readyToRun.TryGetValue(mapping.File, out var image))
+            _readyToRun[mapping.File] = image = File.Exists(Path.ChangeExtension(mapping.File, ".pdb")) ? ReadyToRunImage.TryOpen(mapping.File) : null;
+        if (image is null || start < mapping.Start) return;
+        var rva = image.FileOffsetToRva((long)(start - mapping.Start + mapping.FileOffset));
+        if (rva < 0 || image.Bounds((uint)rva) is not var (native, il)) return;
+        var block = (start, end, native, il);
+        var at = _code.FindIndex(c => c.Start > start);
+        _code.Insert(at < 0 ? _code.Count : at, block);
+    }
+
+    private bool HasMap(ulong start)
+    {
+        int lo = 0, hi = _code.Count - 1;
+        while (lo <= hi)
+        {
+            var mid = (lo + hi) >>> 1;
+            if (start < _code[mid].Start) hi = mid - 1;
+            else if (start >= _code[mid].End) lo = mid + 1;
+            else return true;
+        }
+        return false;
     }
 
     private Frame Lookup(TraceCodeAddress address, bool caller, string? callee) =>

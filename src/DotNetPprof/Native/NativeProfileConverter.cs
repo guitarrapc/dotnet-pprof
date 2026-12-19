@@ -73,8 +73,9 @@ internal static class NativeProfileConverter
         {
             var frame = frames[(address, returnAddress)];
             SourceLines.Frame source = default;
-            if (lines is not null && frame.Mapping is { } jm && !IsFileBacked(jm.File))
-                source = lines.Get(address, returnAddress, callee);
+            if (lines is not null && frame.Mapping is { } jm)
+                source = lines.Get(address, returnAddress, callee,
+                    IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
             if (source.InlinedName is null) callee = null;
             if (locations.TryGetValue((address, returnAddress, callee), out var id)) return id;
             var mappingId = frame.Mapping is { } m ? mappingIds[m] : 0;
