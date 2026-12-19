@@ -15,14 +15,36 @@ namespace DotNetPprof.Native.Sampling.Linux;
 /// buffers and looks for new threads in /proc/self/task every <see cref="RescanInterval"/>, so a thread
 /// that starts and ends between two scans is not seen.
 /// </remarks>
+/// <summary>What a <see cref="PerfEventSource"/> samples.</summary>
+internal enum PerfMode
+{
+    /// <summary>Every period of a thread's CPU time (task clock): the CPU profile. Needs perf_event_paranoid 2 or lower.</summary>
+    Cpu,
+    /// <summary>
+    /// Every time a thread leaves the CPU without being preempted (it blocks: a lock, I/O, a sleep), with how long it
+    /// stayed off: the block (off-CPU) profile. The switch happens in the kernel, so this needs perf_event_paranoid 1 or lower.
+    /// </summary>
+    OffCpu,
+}
+
 internal sealed unsafe class PerfEventSource : ISampleSource
 {
+    // The reader threads of every running source: no source samples them.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> ReaderTids = new();
+
     private static readonly TimeSpan DrainInterval = TimeSpan.FromMilliseconds(10);
     private static readonly TimeSpan RescanInterval = TimeSpan.FromMilliseconds(100);
 
     // include/uapi/linux/perf_event.h
     private const uint PERF_TYPE_SOFTWARE = 1;
     private const ulong PERF_COUNT_SW_TASK_CLOCK = 1;
+    private const ulong PERF_COUNT_SW_CONTEXT_SWITCHES = 3;
+    private const ulong PERF_SAMPLE_TIME = 1UL << 2;
+    private const ulong FlagSampleIdAll = 1UL << 18;
+    private const ulong FlagContextSwitch = 1UL << 26;
+    private const uint PERF_RECORD_SWITCH = 14;
+    private const ushort PERF_RECORD_MISC_SWITCH_OUT = 0x2000;
+    private const ushort PERF_RECORD_MISC_SWITCH_OUT_PREEMPT = 0x4000;
     private const ulong PERF_SAMPLE_IP = 1UL << 0;
     private const ulong PERF_SAMPLE_TID = 1UL << 1;
     private const ulong PERF_SAMPLE_CALLCHAIN = 1UL << 5;
@@ -37,6 +59,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong PERF_CONTEXT_MAX = unchecked((ulong)-4095);
 
     private readonly long _periodNanos;
+    private readonly PerfMode _mode;
+    // OffCpu: the stack of the switch-out of each thread, until it runs again.
+    private readonly Dictionary<int, (ulong Time, ulong[] Stack)> _offCpu = new();
     private readonly int _dataPages;
     private readonly Action? _onRescan;
     private readonly Dictionary<int, RingBuffer> _threads = new();
@@ -52,15 +77,16 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <param name="periodNanos">CPU time between two samples of a thread.</param>
     /// <param name="dataPages">Ring buffer pages per thread, a power of two.</param>
     /// <param name="onRescan">Called on the reader thread at every scan for new threads (the symbolizer looks at the mappings then).</param>
-    public PerfEventSource(long periodNanos, int dataPages, Action? onRescan)
+    public PerfEventSource(long periodNanos, int dataPages, Action? onRescan, PerfMode mode = PerfMode.Cpu)
     {
+        _mode = mode;
         if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("perf_event_open is Linux only.");
         if (dataPages <= 0 || (dataPages & (dataPages - 1)) != 0)
             throw new ArgumentOutOfRangeException(nameof(dataPages), dataPages, "Must be a power of two.");
         _periodNanos = periodNanos;
         _dataPages = dataPages;
         _onRescan = onRescan;
-        _set = new SampleSet { PeriodNanos = periodNanos };
+        _set = new SampleSet { PeriodNanos = mode == PerfMode.Cpu ? periodNanos : 1 };
     }
 
     public void Start()
@@ -90,6 +116,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private void ReaderLoop()
     {
         _readerTid = GetTid();
+        ReaderTids[_readerTid] = 0;
         try
         {
             // The first scan runs here, so the reader can leave its own thread out and so a refusal
@@ -99,6 +126,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         catch (Exception e)
         {
             _startError = e;
+            ReaderTids.TryRemove(_readerTid, out _);
             CloseAll();
             _started.Set();
             return;
@@ -119,6 +147,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 }
             }
             DrainAll();
+            FlushOffCpu();
             _onRescan?.Invoke();
         }
         catch (Exception e)
@@ -129,6 +158,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         finally
         {
             CloseAll();
+            ReaderTids.TryRemove(_readerTid, out _);
         }
     }
 
@@ -137,7 +167,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         var alive = new HashSet<int>();
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
-            if (!int.TryParse(Path.GetFileName(dir), out var tid) || tid == _readerTid) continue;
+            if (!int.TryParse(Path.GetFileName(dir), out var tid) || ReaderTids.ContainsKey(tid)) continue;
             alive.Add(tid);
             if (_threads.ContainsKey(tid) || _refused.Contains(tid)) continue;
             var buffer = Open(tid, throwOnRefusal: first && _threads.Count == 0);
@@ -167,20 +197,33 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         new Span<byte>(attr, (int)PERF_ATTR_SIZE_VER5).Clear();
         *(uint*)(attr + 0) = PERF_TYPE_SOFTWARE;   // type
         *(uint*)(attr + 4) = PERF_ATTR_SIZE_VER5;  // size
-        // The task clock counts the CPU time of this thread only. It is a software event, so it also works
-        // in VMs and containers without a hardware PMU, and its period is in nanoseconds.
-        *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
-        *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
-        *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN; // sample_type
-        // User space only: kernel.perf_event_paranoid 2 (the usual default) allows that for our own threads.
-        *(ulong*)(attr + 40) = FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel;
+        if (_mode == PerfMode.Cpu)
+        {
+            // The task clock counts the CPU time of this thread only. It is a software event, so it also works
+            // in VMs and containers without a hardware PMU, and its period is in nanoseconds.
+            *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
+            *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
+            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN; // sample_type
+            // User space only: kernel.perf_event_paranoid 2 (the usual default) allows that for our own threads.
+            *(ulong*)(attr + 40) = FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel;
+        }
+        else
+        {
+            // One sample per context switch (its user call chain is where the thread blocked), and switch records
+            // with timestamps that tell when it runs again and whether it was preempted.
+            *(ulong*)(attr + 8) = PERF_COUNT_SW_CONTEXT_SWITCHES;
+            *(ulong*)(attr + 16) = 1;
+            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN;
+            // The switch is in the kernel, so the kernel cannot be excluded; its frames are left out of the chain.
+            *(ulong*)(attr + 40) = FlagExcludeHv | FlagExcludeCallchainKernel | FlagContextSwitch | FlagSampleIdAll;
+        }
         *(uint*)(attr + 48) = 0; // wakeup_events: we poll
 
         var fd = PerfEventOpen(attr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
         if (fd < 0)
         {
             if (errno == ESRCH) return null; // the thread ended meanwhile
-            var error = Refusal(errno);
+            var error = Refusal(errno, _mode);
             if (throwOnRefusal) throw error;
             _set.Notes.Add($"thread {tid} not sampled: {error.Message}");
             return null;
@@ -203,16 +246,20 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         return new RingBuffer(fd, (byte*)map, length, pageSize);
     }
 
-    internal static ProfilerUnavailableException Refusal(int errno)
+    internal static ProfilerUnavailableException Refusal(int errno, PerfMode mode = PerfMode.Cpu)
     {
+        var needed = mode == PerfMode.Cpu ? 2 : 1;
+        var what = mode == PerfMode.Cpu
+            ? "sampling the user space of your own process"
+            : "the block (off-CPU) profile, which samples context switches in the kernel,";
         var paranoidText = ReadSmall("/proc/sys/kernel/perf_event_paranoid");
         var paranoid = int.TryParse(paranoidText, out var level) ? level : (int?)null;
         return errno switch
         {
-            EACCES or EPERM when paranoid > 2 => new ProfilerUnavailableException(
+            EACCES or EPERM when paranoid > needed => new ProfilerUnavailableException(
                 $"perf_event_open was refused (errno {errno}): kernel.perf_event_paranoid is {paranoid}, " +
-                "and sampling the user space of your own process needs 2 or lower. " +
-                "Allow it with: sudo sysctl kernel.perf_event_paranoid=2 (or give the process CAP_PERFMON)."),
+                $"and {what} needs {needed} or lower. " +
+                $"Allow it with: sudo sysctl kernel.perf_event_paranoid={needed} (or give the process CAP_PERFMON)."),
             EACCES or EPERM => new ProfilerUnavailableException(
                 $"perf_event_open was refused (errno {errno}) although kernel.perf_event_paranoid is {paranoidText ?? "unknown"}. " +
                 "In a container the default seccomp profile blocks it: run with --cap-add PERFMON " +
@@ -234,12 +281,18 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private void Drain(RingBuffer buffer)
     {
-        buffer.Read((type, record) =>
+        buffer.Read((type, misc, record) =>
         {
             switch (type)
             {
+                case PERF_RECORD_SAMPLE when _mode == PerfMode.OffCpu:
+                    ParseSwitchSample(record);
+                    break;
                 case PERF_RECORD_SAMPLE:
                     ParseSample(record);
+                    break;
+                case PERF_RECORD_SWITCH when _mode == PerfMode.OffCpu:
+                    ParseSwitch(misc, record);
                     break;
                 case PERF_RECORD_LOST when record.Length >= 16:
                     _set.Lost += (long)MemoryMarshal.Read<ulong>(record[8..]);
@@ -273,6 +326,54 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _set.Add(tid, _stackScratch.AsSpan(0, n));
     }
 
+    // OffCpu PERF_RECORD_SAMPLE with IP | TID | TIME | CALLCHAIN: u64 ip; u32 pid, tid; u64 time; u64 nr; u64 ips[nr].
+    private void ParseSwitchSample(ReadOnlySpan<byte> body)
+    {
+        if (body.Length < 32) return;
+        var tid = MemoryMarshal.Read<int>(body[12..]);
+        var time = MemoryMarshal.Read<ulong>(body[16..]);
+        var nr = MemoryMarshal.Read<ulong>(body[24..]);
+        var chain = MemoryMarshal.Cast<byte, ulong>(body[32..]);
+        if ((ulong)chain.Length < nr) return;
+        var n = 0;
+        foreach (var addr in chain[..(int)nr])
+        {
+            if (addr >= PERF_CONTEXT_MAX) continue;
+            if (n == _stackScratch.Length) break;
+            _stackScratch[n++] = addr;
+        }
+        if (n == 0) return; // no user frames (the leaf ip is in the kernel)
+        _offCpu[tid] = (time, _stackScratch.AsSpan(0, n).ToArray());
+    }
+
+    // PERF_RECORD_SWITCH: only the sample_id (u32 pid, tid; u64 time); misc says out or in, and preempted.
+    private void ParseSwitch(ushort misc, ReadOnlySpan<byte> body)
+    {
+        if (body.Length < 16) return;
+        var tid = MemoryMarshal.Read<int>(body[4..]);
+        var time = MemoryMarshal.Read<ulong>(body[8..]);
+        if ((misc & PERF_RECORD_MISC_SWITCH_OUT) != 0)
+        {
+            // Preempted: the thread wanted to run, so that time is not blocking.
+            if ((misc & PERF_RECORD_MISC_SWITCH_OUT_PREEMPT) != 0) _offCpu.Remove(tid);
+            _lastTime = Math.Max(_lastTime, time);
+            return;
+        }
+        _lastTime = Math.Max(_lastTime, time);
+        if (_offCpu.Remove(tid, out var off) && time >= off.Time)
+            _set.Add(tid, off.Stack, (long)(time - off.Time));
+    }
+
+    private ulong _lastTime;
+
+    /// <summary>Threads still off the CPU when the recording ends count until the last event seen.</summary>
+    private void FlushOffCpu()
+    {
+        foreach (var (tid, off) in _offCpu)
+            if (_lastTime > off.Time) _set.Add(tid, off.Stack, (long)(_lastTime - off.Time));
+        _offCpu.Clear();
+    }
+
     private void CloseAll()
     {
         foreach (var buffer in _threads.Values) buffer.Dispose();
@@ -293,7 +394,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     {
         private byte[] _record = new byte[4096];
 
-        public delegate void RecordHandler(uint type, ReadOnlySpan<byte> record);
+        public delegate void RecordHandler(uint type, ushort misc, ReadOnlySpan<byte> record);
 
         public void Read(RecordHandler handle)
         {
@@ -315,7 +416,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 if (size < 8 || tail + size > head) break;
                 if (_record.Length < size) _record = new byte[size];
                 Copy(data, dataSize, tail, size, _record);
-                handle(type, _record.AsSpan(8, size - 8));
+                handle(type, MemoryMarshal.Read<ushort>(_record.AsSpan(4)), _record.AsSpan(8, size - 8));
                 tail += size;
             }
             Volatile.Write(ref tailRef, tail); // release: the kernel may reuse the space now

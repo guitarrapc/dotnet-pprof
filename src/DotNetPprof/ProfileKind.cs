@@ -16,6 +16,12 @@ public enum ProfileKind
     /// what the app keeps while it runs: the shape of a leak. In-process only.
     /// </summary>
     Heap,
+    /// <summary>
+    /// Off-CPU time, like Go's block profile: where threads leave the CPU without being preempted (a lock, I/O,
+    /// a sleep, a wait) and how long they stay off. Sampled by the OS (Linux perf_event context switches), so it
+    /// works the same under JIT and NativeAOT. Needs kernel.perf_event_paranoid 1 or lower (or CAP_PERFMON).
+    /// </summary>
+    Block,
 }
 
 /// <summary>Who takes the samples of the CPU profile.</summary>

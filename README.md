@@ -52,6 +52,7 @@ $ go tool pprof -http=: 'http://127.0.0.1:5000/debug/pprof/profile?seconds=30'
 | `/debug/pprof/allocs` | Allocations | 10 |
 | `/debug/pprof/mutex` | Lock contention | 10 |
 | `/debug/pprof/heap` | Allocations still alive after a full GC at the end (`inuse_space`) | 30 |
+| `/debug/pprof/block` | Off-CPU: where threads block and for how long (Linux, also NativeAOT) | 10 |
 
 **BenchmarkDotNet** (like `go test -bench -cpuprofile`):
 
@@ -78,6 +79,6 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 - `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
 - Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL.
 - The overhead of recording on throughput is not measured yet.
-- Under NativeAOT (Linux), `cpu` and `wall` work; `allocs`, `mutex` and `heap` are refused at the start, because the .NET 10 AOT runtime records those events without call stacks.
+- Under NativeAOT (Linux), `cpu`, `wall` and `block` work; `allocs`, `mutex` and `heap` are refused at the start, because the .NET 10 AOT runtime records those events without call stacks. `block` needs `kernel.perf_event_paranoid` 1 or lower.
 
 Details: [docs/reference.md](docs/reference.md#known-limitations).

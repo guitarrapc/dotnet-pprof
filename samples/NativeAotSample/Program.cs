@@ -10,7 +10,14 @@ using DotNetPprof;
 //   dotnet publish -c Release -r linux-x64 && ./bin/Release/net10.0/linux-x64/publish/NativeAotSample
 //   go tool pprof -top out/cpu.pb.gz     (the OS sampler: CPU time of every kind of code)
 //   go tool pprof -top out/wall.pb.gz    (the runtime's SampleProfiler: also time spent waiting)
-using var profile = Pprof.Start(new() { Cpu = "out/cpu.pb.gz", Wall = "out/wall.pb.gz" });
+//   go tool pprof -top out/block.pb.gz   (with --block: where threads block, and for how long)
+using var profile = Pprof.Start(new()
+{
+    Cpu = "out/cpu.pb.gz",
+    Wall = "out/wall.pb.gz",
+    // Off-CPU time (where threads block): needs kernel.perf_event_paranoid 1 or lower.
+    Block = args.Contains("--block") ? "out/block.pb.gz" : null,
+});
 
 Console.WriteLine($"primes: {Work.Primes(400)}");
 Console.WriteLine($"hash rounds: {Work.Hash(300)}");
@@ -21,6 +28,7 @@ sleeper.Start();
 workers.ForEach(t => t.Start());
 workers.ForEach(t => t.Join());
 sleeper.Join();
+Console.WriteLine($"lock count: {Work.Contend(4, 300)}");
 Console.WriteLine("workers: done");
 if (GeneratedCode.IsAvailable)
 {
@@ -55,6 +63,23 @@ static class Work
         for (var d = 2; d * d <= n; d++)
             if (n % d == 0) return false;
         return true;
+    }
+
+    private static readonly Lock Gate = new();
+
+    // Threads that wait for one lock: in the block profile, at the lock.
+    public static long Contend(int threads, int milliseconds)
+    {
+        long n = 0;
+        var end = Environment.TickCount64 + milliseconds;
+        var all = Enumerable.Range(0, threads).Select(_ => new Thread(() =>
+        {
+            while (Environment.TickCount64 < end)
+                lock (Gate) { n++; Thread.Sleep(1); } // holds the lock while it sleeps: the others block
+        }) { Name = "contender" }).ToList();
+        all.ForEach(t => t.Start());
+        all.ForEach(t => t.Join());
+        return n;
     }
 
     // Waits without using the CPU: in the wall profile, not in the CPU profile.

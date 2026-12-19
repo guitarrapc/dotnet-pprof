@@ -14,10 +14,11 @@ internal static class NativeProfileConverter
 {
     public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space, stacks by frame pointers)";
 
-    public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment)
+    public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment,
+        string countType = "samples")
     {
         var b = new ProfileBuilder()
-            .AddSampleType("samples", "count")
+            .AddSampleType(countType, "count")
             .AddSampleType(valueType, "nanoseconds")
             .SetPeriod(valueType, "nanoseconds", samples.PeriodNanos)
             .AddComment(comment);
@@ -50,7 +51,7 @@ internal static class NativeProfileConverter
             for (var i = 0; i < stack.Length; i++) ids[i] = locations[(stack[i], i > 0)];
             var labels = new List<(string Key, string? Str, long Num)> { ("thread", null, tid) };
             if (samples.ThreadNames.TryGetValue(tid, out var name)) labels.Add(("thread_name", name, 0));
-            b.AddSample(ids, [count, count * samples.PeriodNanos], labels);
+            b.AddSample(ids, [count, samples.ValueOf(tid, stack)], labels);
         }
 
         b.AddComment($"dotnet-pprof native: samples={samples.Samples} lost={samples.Lost} throttled={samples.Throttled}");

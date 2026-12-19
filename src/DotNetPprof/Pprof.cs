@@ -8,6 +8,8 @@ public sealed class PprofOptions
     public string? Allocs { get; init; }
     public string? Mutex { get; init; }
     public string? Heap { get; init; }
+    /// <summary>Off-CPU time (Go's block profile), from the OS: Linux only, kernel.perf_event_paranoid 1 or lower.</summary>
+    public string? Block { get; init; }
 
     /// <summary>
     /// Who samples the CPU profile. <see cref="CpuSampler.Auto"/>: the runtime (EventPipe) under JIT,
@@ -22,6 +24,7 @@ public sealed class PprofOptions
         if (Allocs is not null) yield return (ProfileKind.Allocs, Allocs);
         if (Mutex is not null) yield return (ProfileKind.Mutex, Mutex);
         if (Heap is not null) yield return (ProfileKind.Heap, Heap);
+        if (Block is not null) yield return (ProfileKind.Block, Block);
     }
 }
 

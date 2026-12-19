@@ -73,11 +73,15 @@ echo "ok: leak ${leak} MB in use, fixed ${fixed} MB"
 echo "== NativeAOT sample (Pprof.Start: the CPU profile comes from perf_event, Linux only)"
 if [ "$(uname -s)" = Linux ]; then
   paranoid="$(cat /proc/sys/kernel/perf_event_paranoid)"
-  if [ "$paranoid" -gt 2 ] && [ -n "${CI:-}" ]; then
-    # Hosted runners restrict perf events; allow user-space sampling of our own processes.
-    sudo sysctl -q kernel.perf_event_paranoid=2
-    paranoid=2
+  if [ "$paranoid" -gt 1 ] && [ -n "${CI:-}" ]; then
+    # Hosted runners restrict perf events. 2 allows the cpu profile; the block profile samples context
+    # switches in the kernel and needs 1.
+    sudo sysctl -q kernel.perf_event_paranoid=1
+    paranoid=1
   fi
+  # The block profile needs paranoid 1 or lower, or root (CAP_PERFMON).
+  block_args=""
+  if [ "$paranoid" -le 1 ] || [ "$(id -u)" = 0 ]; then block_args="--block"; fi
   if [ "$paranoid" -gt 2 ]; then
     echo "skip: kernel.perf_event_paranoid is $paranoid (needs 2 or lower)"
   else
@@ -85,7 +89,7 @@ if [ "$(uname -s)" = Linux ]; then
     aot="$work/aot"
     dotnet publish "$root/samples/NativeAotSample" -c "$config" -r "$rid" -o "$aot" --nologo -v q
     set +e
-    (cd "$work" && "$aot/NativeAotSample" --exit)
+    (cd "$work" && "$aot/NativeAotSample" --exit $block_args)
     code=$?
     set -e
     [ "$code" = 3 ] || fail "NativeAOT sample exit code was $code, expected 3"
@@ -104,6 +108,13 @@ if [ "$(uname -s)" = Linux ]; then
     # Wall clock under NativeAOT: the SampleProfiler read without TraceEvent, names from ELF symbols.
     expect "$work/out/wall.pb.gz" 'NativeAotSample\.Work\.Wait$'
     go tool pprof -top "$work/out/wall.pb.gz" | grep -q 'Type: wall' || fail "wall.pb.gz is not a wall profile"
+    if [ -n "$block_args" ]; then
+      # Off-CPU time: the contending threads wait in the lock.
+      expect "$work/out/block.pb.gz" 'System\.Threading\.Lock\.Enter'
+      expect "$work/out/block.pb.gz" 'NativeAotSample\.Work\.Contend'
+    else
+      echo "skip block: kernel.perf_event_paranoid is $paranoid (needs 1 or lower)"
+    fi
     # Threads started after the profile are sampled too.
     go tool pprof -tags "$native" | grep -q ': worker$' || { go tool pprof -tags "$native"; fail "no samples of the worker threads"; }
     echo "ok: worker threads are sampled"

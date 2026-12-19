@@ -2,11 +2,11 @@
 
 The API is the same under JIT and NativeAOT: `Pprof.Start`, `MapPprof` and `/debug/pprof/profile` do not change. What changes is where the samples come from:
 
-| | cpu | wall | allocs, mutex, heap |
-|---|---|---|---|
-| JIT (default) | the runtime (EventPipe SampleProfiler) | EventPipe | EventPipe |
-| JIT with `CpuSampler = CpuSampler.Os` | the OS (Linux perf_event) | EventPipe | EventPipe |
-| NativeAOT (Linux) | the OS (Linux perf_event) | the SampleProfiler, read without TraceEvent, names from ELF symbols | **not available**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
+| | cpu | wall | block | allocs, mutex, heap |
+|---|---|---|---|---|
+| JIT (default) | the runtime (EventPipe SampleProfiler) | EventPipe | the OS (perf_event context switches) | EventPipe |
+| JIT with `CpuSampler = CpuSampler.Os` | the OS (Linux perf_event) | EventPipe | the OS | EventPipe |
+| NativeAOT (Linux) | the OS (Linux perf_event) | the SampleProfiler, read without TraceEvent, names from ELF symbols | the OS | **not available**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
 
 Why allocs, mutex and heap are not available under NativeAOT: in .NET 10 the AOT runtime records allocation and contention events without call stacks (its `EventPipeEnableStackwalk` setting is off, and turning it on crashed the process at the start of a session in our test), and the type name of an allocation is `NULL`. A profile without stacks would only be a total.
 
@@ -48,6 +48,18 @@ Output of [samples/NativeAotSample](../samples/NativeAotSample/Program.cs) (Nati
 ```
 
 `jit_block_hot` and `[memfd:sample-jit]` are two blocks of machine code the sample writes into a memfd at run time; the first one is named with `NativeCode.Register`.
+
+## Block (off-CPU) profile
+
+```csharp
+using var _ = Pprof.Start(new() { Block = "block.pb.gz" });   // or GET /debug/pprof/block?seconds=10
+```
+
+Like Go's block profile, it shows where threads wait and for how long: values are `contentions` (count) and `delay` (nanoseconds). The OS records it, so it is the same under JIT and NativeAOT and covers every kind of wait: a lock (`System.Threading.Lock.Enter...`, `Monitor.Enter`), I/O, `Thread.Sleep`, an idle thread pool. Under NativeAOT it stands in for the mutex profile.
+
+- perf_event samples every context switch of each thread with its user call chain, and switch records tell when the thread runs again. A switch where the thread was preempted (it still wanted to run) is not counted.
+- The switch happens in the kernel, so the kernel cannot be excluded from the event: this needs `kernel.perf_event_paranoid` **1** or lower (the CPU profile needs 2), or `CAP_PERFMON`. The kernel frames are left out of the stacks.
+- Idle threads (the finalizer, the socket event loop, waiting thread pool workers) are counted too; `-focus` or `-tagfocus=thread_name=...` narrows it down.
 
 ## Names for generated code
 

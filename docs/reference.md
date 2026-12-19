@@ -39,6 +39,7 @@ go tool pprof -http=: http://127.0.0.1:5199/debug/pprof/profile?seconds=30
 | `/debug/pprof/allocs` | Allocations (the type is added as the leaf frame `[alloc] TypeName`) | GC AllocationTick (about every 100 KB) | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | Contention Start/Stop | 10 |
 | `/debug/pprof/heap` | Live heap: allocations of the recording still alive after a full GC at its end (`inuse_space`, like Go's heap profile) | AllocationTick + GC survival and movement events | 30 |
+| `/debug/pprof/block` | Off-CPU (like Go's block profile): where threads leave the CPU without being preempted, and for how long. Linux only, the same under JIT and NativeAOT | perf_event context switches (`kernel.perf_event_paranoid` 1 or lower) | 10 |
 
 Only one profile runs at a time. A second request gets 409. When the diagnostics port is not available, the endpoints return 503 with the reason. Errors are plain text with the `X-Go-Pprof` header, like Go's, so `go tool pprof` prints the reason (`server response: 409 Conflict - profiling is already in use`).
 
