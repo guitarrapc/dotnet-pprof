@@ -194,6 +194,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private void Rescan(bool first)
     {
+        if (first) CheckDescriptorBudget();
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
             if (!int.TryParse(Path.GetFileName(dir), out var tid) || ReaderTids.ContainsKey(tid)) continue;
@@ -205,6 +206,31 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             throw new ProfilerUnavailableException("perf_event_open: no thread of this process could be sampled.");
         _onRescan?.Invoke();
     }
+
+    /// <summary>
+    /// The sampler opens one file descriptor per thread and CPU. Running out of descriptors would break the app
+    /// (the runtime itself fails without one, and so does the app's next socket or file), so the start is refused
+    /// when the descriptors would not fit into what is free under <c>ulimit -n</c>, with room left for the app.
+    /// </summary>
+    private void CheckDescriptorBudget()
+    {
+        if (LinuxInterop.OpenFileLimit() is not { } limit) return;
+        _cpus ??= OnlineCpus();
+        var threads = 0;
+        foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
+            if (int.TryParse(Path.GetFileName(dir), out var tid) && !ReaderTids.ContainsKey(tid)) threads++;
+        var open = Directory.EnumerateFileSystemEntries("/proc/self/fd").LongCount();
+        var needed = (long)threads * _cpus.Length;
+        var headroom = Math.Max(MinFreeDescriptors, limit / 4);
+        if (open + needed + headroom <= limit) return;
+        throw new ProfilerUnavailableException(
+            $"perf_event needs {needed} file descriptors ({threads} threads x {_cpus.Length} CPUs), but ulimit -n is {limit} " +
+            $"with {open} open, and {headroom} must stay free for the app. Raise the limit (ulimit -n, systemd LimitNOFILE, " +
+            "docker --ulimit nofile) to at least " + (open + needed + headroom) + ".");
+    }
+
+    // The descriptors that always stay free for the app, at the least (a quarter of the limit when that is more).
+    private const long MinFreeDescriptors = 256;
 
     private static int[] OnlineCpus()
     {

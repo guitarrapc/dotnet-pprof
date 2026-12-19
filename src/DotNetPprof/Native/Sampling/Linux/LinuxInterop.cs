@@ -89,4 +89,24 @@ internal static unsafe partial class LinuxInterop
     }
 
     public static int GetTid() => (int)Syscall0(GettidNumber);
+
+    private const int RLIMIT_NOFILE = 7; // the same on x86-64 and arm64 (asm-generic)
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RLimit
+    {
+        public ulong Current;
+        public ulong Max;
+    }
+
+    [LibraryImport(Libc, EntryPoint = "getrlimit", SetLastError = true)]
+    private static partial int GetRLimit(int resource, RLimit* limit);
+
+    /// <summary>The soft limit of open file descriptors (ulimit -n), or null when it cannot be read or is unlimited.</summary>
+    public static long? OpenFileLimit()
+    {
+        RLimit limit;
+        if (GetRLimit(RLIMIT_NOFILE, &limit) != 0 || limit.Current > long.MaxValue) return null;
+        return (long)limit.Current;
+    }
 }
