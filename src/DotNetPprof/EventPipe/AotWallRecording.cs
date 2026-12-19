@@ -60,13 +60,23 @@ internal sealed class AotWallRecording
         await _copy.ConfigureAwait(false);
         _session.Dispose();
 
-        var samples = new SampleSet { PeriodNanos = SampleIntervalNanos };
+        var byThread = new Dictionary<int, List<(long Time, ulong[] Stack)>>();
         var reader = new NettraceReader();
         reader.Read(_trace.GetBuffer().AsSpan(0, (int)_trace.Length), (in TraceEventRecord e) =>
         {
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
-            samples.Add((int)e.ThreadId, e.Stack);
+            var tid = (int)e.ThreadId;
+            if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
+            list.Add((e.Timestamp, e.Stack.ToArray()));
         });
+        // Each sample stands for the real time until the next sample of its thread, not a nominal 1 ms.
+        var nanosPerTick = 1_000_000_000.0 / reader.QpcFrequency;
+        var samples = new SampleSet { PeriodNanos = SampleIntervalNanos };
+        foreach (var (tid, list) in byThread)
+        {
+            var weights = SampleIntervals.Weights(list.Select(s => (long)(s.Time * nanosPerTick)).ToList(), SampleIntervalNanos);
+            for (var i = 0; i < list.Count; i++) samples.Add(tid, list[i].Stack, weights[i]);
+        }
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
             if (!int.TryParse(Path.GetFileName(dir), out var tid)) continue;

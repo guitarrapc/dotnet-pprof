@@ -109,9 +109,22 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 - **Linux only** for now. Tested on x64; arm64 has the syscall numbers but is not tested yet.
 - **Call stacks follow frame pointers.** .NET code (JIT and NativeAOT) keeps them. Code without them loses its callers: a leaf of generated code that does not push `rbp` / `x29` shows its caller's caller, and libraries built with `-fomit-frame-pointer` cut the stack. Make generated blocks keep the frame pointer (`push rbp; mov rbp, rsp` ... `pop rbp; ret`), as the sample does.
 - User space only (no kernel frames), CPU time only (no wall clock).
-- Threads are found every 100 ms: a thread that starts and ends between two scans is not sampled.
+- Threads that exist at start are opened one by one; threads started later inherit the events (one buffer per CPU), so a short-lived thread is sampled too.
 - No source lines in the profile yet (DWARF is not read); `-disasm` gets them from the binary. Methods inlined by ILC show as their caller.
 - The name guess turns every `_` in a type name into `.` (ILC writes both as `_`).
-- Under JIT, the names of JIT-compiled methods need `DOTNET_PerfMapEnabled=1` (the runtime then writes `/tmp/perf-<pid>.map`); without it they show as `[memfd:doublemapper]`. The default `CpuSampler.Runtime` gives better names under JIT.
+- Under JIT, the OS sampler asks the runtime for `/tmp/perf-<pid>.map` at start (as `DOTNET_PerfMapEnabled=1` does), so JIT methods get perf-map names such as `void [App] Check::Run[QuickJitted]`. If that fails they show as `[memfd:doublemapper]`. The default `CpuSampler.Runtime` gives better names under JIT.
+- Under JIT, the OS sampler can lose frames: the frame-pointer chain through tier-0/OSR code and through the runtime's own native code (`libcoreclr.so`, stripped) is not always intact. A wait inside `Monitor.Enter` under JIT may show without its managed callers in the block profile; the mutex profile (EventPipe) covers locks under JIT.
+- Under JIT, the runtime-sampled cpu profile (the default) counts a thread as on CPU while it is runnable, also when it is preempted: with more busy threads than cores it shows more than the kernel's CPU time. `CpuSampler.Os` counts real CPU time.
 - The wall profile under NativeAOT counts every thread the runtime knows, also the profiler's own threads (the perf reader, the diagnostics socket loop). The AOT SampleProfiler does not say whether a thread was running, so there is no runtime-sampled cpu profile under AOT; the OS sampler gives it.
-- The overhead is not measured yet. One ring buffer of 256 KB and one file descriptor per thread.
+- The overhead is not measured yet. One ring buffer of 128 KB per CPU and one file descriptor per thread and CPU.
+
+## Accuracy
+
+`samples/ProfileCheck` runs threads with a known workload (spin 1000 ms, spin 500 ms, sleep 1000 ms, hold a lock 600 ms, wait for it) and writes what the kernel says each thread used (`/proc/thread-self/stat`) next to the profiles; `scripts/smoke.sh` checks that each profile is within 15% of it. On a 4-vCPU Linux VM (.NET 10):
+
+| | cpu (vs kernel user time) | wall (vs elapsed) | block (vs elapsed) |
+|---|---|---|---|
+| NativeAOT | spin 991 / 990 ms, lock holder 590 / 580 ms | sleep 999.8 / 1000, lock waiter 597 / 596 | sleep 1000.2 / 1000, lock waiter 596.6 / 596 |
+| JIT (default) | over-counts preempted time (see above) | sleep 1000.2 / 1001, lock waiter 599.8 / 600 | sleep 1000.1 / 1001 |
+
+The runtime's SampleProfiler fires every ~1.2–1.4 ms, not every 1 ms; each sample is weighted by the time to the thread's next sample, so wall time adds up.

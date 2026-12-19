@@ -115,6 +115,35 @@ if [ "$(uname -s)" = Linux ]; then
     else
       echo "skip block: kernel.perf_event_paranoid is $paranoid (needs 1 or lower)"
     fi
+    # The values, against a workload with a known split (samples/ProfileCheck): each thread reports its user
+    # CPU time from the kernel and its elapsed time; the profiles must agree within 15 %.
+    dotnet publish "$root/samples/ProfileCheck" -c "$config" -r "$rid" -o "$work/check" --nologo -v q
+    "$work/check/ProfileCheck" "$work/check-out" $([ -n "$block_args" ] || echo --no-block) >/dev/null
+    cum_ms() { go tool pprof -top -cum -nodecount=400 -unit=ms "$1" 2>/dev/null | grep -E "Check(\.|::)$2(\[[^]]*\])?$" | awk '{sub(/ms$/, "", $4); print $4}' | head -1; }
+    ref_ms() { sed -nE "s/^$1 .*$2=([0-9]+).*/\1/p" "$work/check-out/expected.txt"; }
+    near() { # near <what> <measured> <reference>
+      awk -v m="${2:-0}" -v r="$3" 'BEGIN { exit !(r > 0 && m >= r * 0.85 && m <= r * 1.15) }' \
+        || { cat "$work/check-out/expected.txt"; fail "$1: profile says ${2:-nothing} ms, the kernel/clock says $3 ms"; }
+      echo "ok: $1 $2 ms (reference $3 ms)"
+    }
+    near "cpu Spin1000" "$(cum_ms "$work/check-out/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
+    near "cpu HoldLock" "$(cum_ms "$work/check-out/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
+    near "wall Sleep1000" "$(cum_ms "$work/check-out/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+    near "wall WaitLock" "$(cum_ms "$work/check-out/wall.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
+    if [ -n "$block_args" ]; then
+      near "block Sleep1000" "$(cum_ms "$work/check-out/block.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+      near "block WaitLock" "$(cum_ms "$work/check-out/block.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
+    fi
+    # The same workload under JIT: wall and block must agree too. (The JIT cpu profile is the SampleProfiler's
+    # "running managed code", which also counts time a thread was preempted, so it is not compared to the kernel.)
+    dotnet build "$root/samples/ProfileCheck" -c "$config" -p:PublishAot=false -o "$work/check-jit" --nologo -v q
+    dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-jit-out" $([ -n "$block_args" ] || echo --no-block) >/dev/null
+    cp "$work/check-jit-out/expected.txt" "$work/check-out/expected.txt"
+    near "jit wall Sleep1000" "$(cum_ms "$work/check-jit-out/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+    near "jit wall WaitLock" "$(cum_ms "$work/check-jit-out/wall.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
+    if [ -n "$block_args" ]; then
+      near "jit block Sleep1000" "$(cum_ms "$work/check-jit-out/block.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+    fi
     # Threads started after the profile are sampled too.
     go tool pprof -tags "$native" | grep -q ': worker$' || { go tool pprof -tags "$native"; fail "no samples of the worker threads"; }
     echo "ok: worker threads are sampled"

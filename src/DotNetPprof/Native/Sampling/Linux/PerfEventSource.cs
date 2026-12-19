@@ -3,18 +3,6 @@ using static DotNetPprof.Native.Sampling.Linux.LinuxInterop;
 
 namespace DotNetPprof.Native.Sampling.Linux;
 
-/// <summary>
-/// Samples the threads of this process with perf_event_open: the kernel interrupts a running thread every
-/// <c>period</c> of its CPU time and writes its instruction pointer and its user-space call chain (walked
-/// along the frame pointers) into a ring buffer that we map. Same data as <c>perf record -g</c>, taken
-/// in-process: no perf binary, and it sees every kind of code (AOT, JIT, memfd, native libraries).
-/// </summary>
-/// <remarks>
-/// One event per thread (pid = tid, cpu = -1), each with its own ring buffer: the kernel does not let a
-/// per-thread event be inherited by new threads and mapped at the same time. A reader thread drains the
-/// buffers and looks for new threads in /proc/self/task every <see cref="RescanInterval"/>, so a thread
-/// that starts and ends between two scans is not seen.
-/// </remarks>
 /// <summary>What a <see cref="PerfEventSource"/> samples.</summary>
 internal enum PerfMode
 {
@@ -27,6 +15,19 @@ internal enum PerfMode
     OffCpu,
 }
 
+/// <summary>
+/// Samples the threads of this process with perf_event_open: the kernel interrupts a running thread every
+/// <c>period</c> of its CPU time and writes its instruction pointer and its user-space call chain (walked
+/// along the frame pointers) into a ring buffer that we map. Same data as <c>perf record -g</c>, taken
+/// in-process: no perf binary, and it sees every kind of code (AOT, JIT, memfd, native libraries).
+/// </summary>
+/// <remarks>
+/// Like <c>perf record -p</c> with inheritance: one event per (thread, CPU) for the threads that exist at the
+/// start, with <c>inherit</c>, so every thread they create later is followed by the kernel from its first
+/// instruction. The events of one CPU all write into one ring buffer (PERF_EVENT_IOC_SET_OUTPUT), so the
+/// locked memory is one buffer per CPU, whatever the number of threads. A reader thread drains the buffers
+/// every 10 ms.
+/// </remarks>
 internal sealed unsafe class PerfEventSource : ISampleSource
 {
     // The reader threads of every running source: no source samples them.
@@ -42,6 +43,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong PERF_SAMPLE_TIME = 1UL << 2;
     private const ulong FlagSampleIdAll = 1UL << 18;
     private const ulong FlagContextSwitch = 1UL << 26;
+    private const ulong FlagUseClockId = 1UL << 25;
+    private const int CLOCK_MONOTONIC = 1;
     private const uint PERF_RECORD_SWITCH = 14;
     private const ushort PERF_RECORD_MISC_SWITCH_OUT = 0x2000;
     private const ushort PERF_RECORD_MISC_SWITCH_OUT_PREEMPT = 0x4000;
@@ -52,6 +55,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong FlagExcludeHv = 1UL << 6;
     private const ulong FlagExcludeCallchainKernel = 1UL << 21;
     private const nuint PERF_FLAG_FD_CLOEXEC = 8;
+    private const ulong FlagInherit = 1UL << 1;
+    private const nuint PERF_EVENT_IOC_SET_OUTPUT = 0x2405;
     private const uint PERF_ATTR_SIZE_VER5 = 112; // has sample_max_stack (Linux 4.8)
     private const uint PERF_RECORD_LOST = 2;
     private const uint PERF_RECORD_THROTTLE = 5;
@@ -64,8 +69,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private readonly Dictionary<int, (ulong Time, ulong[] Stack)> _offCpu = new();
     private readonly int _dataPages;
     private readonly Action? _onRescan;
-    private readonly Dictionary<int, RingBuffer> _threads = new();
-    private readonly HashSet<int> _refused = new();
+    private readonly Dictionary<int, RingBuffer> _buffers = new(); // by CPU
+    private readonly List<int> _redirected = []; // events that write into another event's buffer
+    private int _threadsOpened;
     private readonly ManualResetEventSlim _started = new();
     private Exception? _startError;
     private Thread? _reader;
@@ -77,6 +83,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <param name="periodNanos">CPU time between two samples of a thread.</param>
     /// <param name="dataPages">Ring buffer pages per thread, a power of two.</param>
     /// <param name="onRescan">Called on the reader thread at every scan for new threads (the symbolizer looks at the mappings then).</param>
+    /// <param name="mode">CPU samples, or off-CPU (context switch) samples.</param>
     public PerfEventSource(long periodNanos, int dataPages, Action? onRescan, PerfMode mode = PerfMode.Cpu)
     {
         _mode = mode;
@@ -146,7 +153,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                     Rescan(first: false);
                 }
             }
-            DrainAll();
+            DrainAll(final: true);
             FlushOffCpu();
             _onRescan?.Invoke();
         }
@@ -164,34 +171,65 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private void Rescan(bool first)
     {
-        var alive = new HashSet<int>();
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
             if (!int.TryParse(Path.GetFileName(dir), out var tid) || ReaderTids.ContainsKey(tid)) continue;
-            alive.Add(tid);
-            if (_threads.ContainsKey(tid) || _refused.Contains(tid)) continue;
-            var buffer = Open(tid, throwOnRefusal: first && _threads.Count == 0);
-            if (buffer is null) { _refused.Add(tid); continue; }
-            _threads[tid] = buffer;
-            var name = ThreadName(tid);
-            if (name is not null) _set.NameThread(tid, name);
+            // Only the threads of the start are opened: the ones created later inherit their events.
+            if (first && OpenThread(tid, throwOnRefusal: _threadsOpened == 0)) _threadsOpened++;
+            if (!_set.ThreadNames.ContainsKey(tid) && ThreadName(tid) is { } name) _set.NameThread(tid, name);
         }
-
-        // Threads that ended: read what is left, then release the buffer (the tid may be reused).
-        foreach (var tid in _threads.Keys.Where(t => !alive.Contains(t)).ToArray())
-        {
-            Drain(_threads[tid]);
-            _threads[tid].Dispose();
-            _threads.Remove(tid);
-        }
-        _refused.IntersectWith(alive);
-
-        if (first && _threads.Count == 0)
+        if (first && _threadsOpened == 0)
             throw new ProfilerUnavailableException("perf_event_open: no thread of this process could be sampled.");
         _onRescan?.Invoke();
     }
 
-    private RingBuffer? Open(int tid, bool throwOnRefusal)
+    private static int[] OnlineCpus()
+    {
+        // "0-3,8-11"
+        var cpus = new List<int>();
+        var text = File.ReadAllText("/sys/devices/system/cpu/online").Trim();
+        foreach (var part in text.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var range = part.Split('-');
+            var from = int.Parse(range[0]);
+            var to = range.Length > 1 ? int.Parse(range[1]) : from;
+            for (var c = from; c <= to; c++) cpus.Add(c);
+        }
+        return cpus.ToArray();
+    }
+
+    private int[]? _cpus;
+
+    /// <summary>Opens one event per CPU for the thread. False when the thread ended meanwhile or was refused.</summary>
+    private bool OpenThread(int tid, bool throwOnRefusal)
+    {
+        _cpus ??= OnlineCpus();
+        foreach (var cpu in _cpus)
+        {
+            var fd = OpenEvent(tid, cpu, throwOnRefusal);
+            if (fd < 0) return false;
+            if (!_buffers.ContainsKey(cpu))
+            {
+                var buffer = Map(fd, throwOnRefusal);
+                if (buffer is null) { Close(fd); return false; }
+                _buffers[cpu] = buffer;
+            }
+            else if (Ioctl(fd, PERF_EVENT_IOC_SET_OUTPUT, _buffers[cpu].Fd) != 0)
+            {
+                var errno = Marshal.GetLastSystemError();
+                Close(fd);
+                _set.Notes.Add($"thread {tid}: PERF_EVENT_IOC_SET_OUTPUT failed (errno {errno})");
+                return false;
+            }
+            else
+            {
+                _redirected.Add(fd);
+            }
+        }
+        return true;
+    }
+
+    private int OpenEvent(int tid, int cpu, bool throwOnRefusal)
     {
         var attr = stackalloc byte[(int)PERF_ATTR_SIZE_VER5];
         new Span<byte>(attr, (int)PERF_ATTR_SIZE_VER5).Clear();
@@ -205,7 +243,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
             *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN; // sample_type
             // User space only: kernel.perf_event_paranoid 2 (the usual default) allows that for our own threads.
-            *(ulong*)(attr + 40) = FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel;
+            *(ulong*)(attr + 40) = FlagInherit | FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel;
         }
         else
         {
@@ -215,35 +253,33 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             *(ulong*)(attr + 16) = 1;
             *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN;
             // The switch is in the kernel, so the kernel cannot be excluded; its frames are left out of the chain.
-            *(ulong*)(attr + 40) = FlagExcludeHv | FlagExcludeCallchainKernel | FlagContextSwitch | FlagSampleIdAll;
+            *(ulong*)(attr + 40) = FlagInherit | FlagExcludeHv | FlagExcludeCallchainKernel | FlagContextSwitch | FlagSampleIdAll | FlagUseClockId;
+            // CLOCK_MONOTONIC, the clock of Stopwatch on Linux: the reader can tell which records are surely all in.
+            *(int*)(attr + 92) = CLOCK_MONOTONIC;
         }
         *(uint*)(attr + 48) = 0; // wakeup_events: we poll
 
-        var fd = PerfEventOpen(attr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
-        if (fd < 0)
-        {
-            if (errno == ESRCH) return null; // the thread ended meanwhile
-            var error = Refusal(errno, _mode);
-            if (throwOnRefusal) throw error;
-            _set.Notes.Add($"thread {tid} not sampled: {error.Message}");
-            return null;
-        }
+        var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
+        if (fd >= 0) return fd;
+        if (errno == ESRCH) return -1; // the thread ended meanwhile
+        var error = Refusal(errno, _mode);
+        if (throwOnRefusal) throw error;
+        _set.Notes.Add($"thread {tid} not sampled: {error.Message}");
+        return -1;
+    }
 
+    private RingBuffer? Map(int fd, bool throwOnRefusal)
+    {
         var pageSize = Environment.SystemPageSize;
         var length = (nuint)((1 + _dataPages) * pageSize);
         var map = Mmap(null, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (map == (void*)-1)
-        {
-            var mmapErrno = Marshal.GetLastSystemError();
-            Close(fd);
-            var message = $"mmap of the perf ring buffer failed (errno {mmapErrno}). " +
-                "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK); " +
-                "fewer buffer pages need less.";
-            if (throwOnRefusal) throw new ProfilerUnavailableException(message);
-            _set.Notes.Add($"thread {tid} not sampled: {message}");
-            return null;
-        }
-        return new RingBuffer(fd, (byte*)map, length, pageSize);
+        if (map != (void*)-1) return new RingBuffer(fd, (byte*)map, length, pageSize);
+        var mmapErrno = Marshal.GetLastSystemError();
+        var message = $"mmap of the perf ring buffer failed (errno {mmapErrno}). " +
+            "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK).";
+        if (throwOnRefusal) throw new ProfilerUnavailableException(message);
+        _set.Notes.Add(message);
+        return null;
     }
 
     internal static ProfilerUnavailableException Refusal(int errno, PerfMode mode = PerfMode.Cpu)
@@ -274,9 +310,13 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         };
     }
 
-    private void DrainAll()
+    private void DrainAll(bool final = false)
     {
-        foreach (var buffer in _threads.Values) Drain(buffer);
+        // Records of one thread can be in different CPU buffers (it blocks on one CPU, wakes on another).
+        // Everything written before this point is in some buffer once all are read: process those in time order.
+        var safe = (ulong)System.Diagnostics.Stopwatch.GetTimestamp();
+        foreach (var buffer in _buffers.Values) Drain(buffer);
+        if (_mode == PerfMode.OffCpu) ProcessSwitches(final ? ulong.MaxValue : safe);
     }
 
     private void Drain(RingBuffer buffer)
@@ -326,6 +366,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _set.Add(tid, _stackScratch.AsSpan(0, n));
     }
 
+    private enum SwitchKind { OutSample, OutPreempted, Out, In }
+    private readonly List<(ulong Time, SwitchKind Kind, int Tid, ulong[]? Stack)> _switches = [];
+
     // OffCpu PERF_RECORD_SAMPLE with IP | TID | TIME | CALLCHAIN: u64 ip; u32 pid, tid; u64 time; u64 nr; u64 ips[nr].
     private void ParseSwitchSample(ReadOnlySpan<byte> body)
     {
@@ -342,8 +385,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             if (n == _stackScratch.Length) break;
             _stackScratch[n++] = addr;
         }
-        if (n == 0) return; // no user frames (the leaf ip is in the kernel)
-        _offCpu[tid] = (time, _stackScratch.AsSpan(0, n).ToArray());
+        // No user frames (the thread was in the kernel only): still a switch, but nothing to attribute it to.
+        _switches.Add((time, SwitchKind.OutSample, tid, n == 0 ? null : _stackScratch.AsSpan(0, n).ToArray()));
     }
 
     // PERF_RECORD_SWITCH: only the sample_id (u32 pid, tid; u64 time); misc says out or in, and preempted.
@@ -352,16 +395,38 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (body.Length < 16) return;
         var tid = MemoryMarshal.Read<int>(body[4..]);
         var time = MemoryMarshal.Read<ulong>(body[8..]);
-        if ((misc & PERF_RECORD_MISC_SWITCH_OUT) != 0)
+        var kind = (misc & PERF_RECORD_MISC_SWITCH_OUT) == 0 ? SwitchKind.In
+            : (misc & PERF_RECORD_MISC_SWITCH_OUT_PREEMPT) != 0 ? SwitchKind.OutPreempted : SwitchKind.Out;
+        _switches.Add((time, kind, tid, null));
+    }
+
+    /// <summary>Pairs each switch-out with the next switch-in of the same thread, for the records older than <paramref name="upTo"/>.</summary>
+    private void ProcessSwitches(ulong upTo)
+    {
+        // The sample of a switch comes just before its switch-out record, at the same time: keep them in that order.
+        _switches.Sort((a, b) => a.Time != b.Time ? a.Time.CompareTo(b.Time) : a.Kind.CompareTo(b.Kind));
+        var done = 0;
+        foreach (var (time, kind, tid, stack) in _switches)
         {
-            // Preempted: the thread wanted to run, so that time is not blocking.
-            if ((misc & PERF_RECORD_MISC_SWITCH_OUT_PREEMPT) != 0) _offCpu.Remove(tid);
+            if (time >= upTo) break;
+            done++;
             _lastTime = Math.Max(_lastTime, time);
-            return;
+            switch (kind)
+            {
+                case SwitchKind.OutSample:
+                    if (stack is not null) _offCpu[tid] = (time, stack);
+                    else _offCpu.Remove(tid);
+                    break;
+                case SwitchKind.OutPreempted:
+                    _offCpu.Remove(tid); // it wanted to run: that time is not blocking
+                    break;
+                case SwitchKind.In:
+                    if (_offCpu.Remove(tid, out var off) && time >= off.Time)
+                        _set.Add(tid, off.Stack, (long)(time - off.Time));
+                    break;
+            }
         }
-        _lastTime = Math.Max(_lastTime, time);
-        if (_offCpu.Remove(tid, out var off) && time >= off.Time)
-            _set.Add(tid, off.Stack, (long)(time - off.Time));
+        _switches.RemoveRange(0, done);
     }
 
     private ulong _lastTime;
@@ -376,8 +441,10 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private void CloseAll()
     {
-        foreach (var buffer in _threads.Values) buffer.Dispose();
-        _threads.Clear();
+        foreach (var fd in _redirected) Close(fd);
+        _redirected.Clear();
+        foreach (var buffer in _buffers.Values) buffer.Dispose();
+        _buffers.Clear();
     }
 
     private static string? ThreadName(int tid) => ReadSmall($"/proc/self/task/{tid}/comm");
@@ -392,6 +459,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <summary>One mapped perf ring buffer: a metadata page, then 2^n data pages.</summary>
     private sealed class RingBuffer(int fd, byte* map, nuint length, int pageSize) : IDisposable
     {
+        public int Fd => fd;
         private byte[] _record = new byte[4096];
 
         public delegate void RecordHandler(uint type, ushort misc, ReadOnlySpan<byte> record);

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
 using DotNetPprof.Native.Symbols;
@@ -13,7 +14,7 @@ namespace DotNetPprof.Native;
 internal sealed class NativeRecording
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(1); // the same period as SampleProfiler
-    private const int BufferPages = 64; // 256 KB per thread with 4 KB pages
+    private const int BufferPages = 32; // 128 KB per CPU with 4 KB pages (one buffer per CPU, shared by all threads)
 
     private readonly ISampleSource _source;
     private readonly ISymbolizer _symbolizer;
@@ -33,10 +34,28 @@ internal sealed class NativeRecording
             throw new ProfilerUnavailableException(mode == PerfMode.Cpu
                 ? "the OS CPU sampler (used under NativeAOT) is available on Linux only for now (perf_event); Windows and macOS are planned."
                 : "the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
+        if (RuntimeFeature.IsDynamicCodeSupported) EnablePerfMap();
         var symbolizer = new LinuxSymbolizer();
         var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, symbolizer.Snapshot, mode);
         source.Start();
         return new NativeRecording(source, symbolizer, mode);
+    }
+
+    /// <summary>
+    /// Under JIT the OS sees JIT code as anonymous memory: ask the runtime to write /tmp/perf-&lt;pid&gt;.map
+    /// (the same as DOTNET_PerfMapEnabled=1, through the diagnostics port), with the methods compiled so far.
+    /// </summary>
+    private static void EnablePerfMap()
+    {
+        try
+        {
+            new Microsoft.Diagnostics.NETCore.Client.DiagnosticsClient(Environment.ProcessId)
+                .EnablePerfMap(Microsoft.Diagnostics.NETCore.Client.PerfMapType.PerfMap);
+        }
+        catch (Exception)
+        {
+            // Without the map, JIT methods show as [memfd:doublemapper]; the profile is still written.
+        }
     }
 
     public ProfileBuilder Stop()

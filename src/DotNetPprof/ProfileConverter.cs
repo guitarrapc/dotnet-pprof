@@ -34,6 +34,8 @@ internal static class ProfileConverter
                 ? "dotnet-pprof: wall clock, all managed threads incl. waiting ones"
                 : "dotnet-pprof: on-CPU approximation, threads running managed code only");
 
+        // First every sample of every thread, so that each one can be weighted with the real interval.
+        var byThread = new Dictionary<int, List<(long Time, ulong[] Stack, string State, bool Managed)>>();
         var stateCounts = new Dictionary<string, int>();
         foreach (var ev in log.Events)
         {
@@ -44,12 +46,26 @@ internal static class ProfileConverter
             var raw = ev.PayloadByName("Type");
             var state = raw is null ? "Unknown" : raw.ToString()!;
             stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1;
-            if (!wall && System.Convert.ToInt32(raw ?? 0) != 2) continue;
-
-            var stack = Stack(b, lines, ev.CallStack(), leaf: null, sampledIP: true);
-            if (stack.Length == 0) continue;
-            b.AddSample(stack, [1, SampleIntervalNanos], [("thread", null, ev.ThreadID), ("thread_state", state, 0)]);
+            var managed = System.Convert.ToInt32(raw ?? 0) == 2;
+            var stack = !wall && !managed ? [] : Stack(b, lines, ev.CallStack(), leaf: null, sampledIP: true);
+            if (!byThread.TryGetValue(ev.ThreadID, out var list)) byThread[ev.ThreadID] = list = [];
+            list.Add(((long)(ev.TimeStampRelativeMSec * 1_000_000), stack, state, managed));
         }
+        long sampledNanos = 0, samples = 0;
+        foreach (var (tid, list) in byThread)
+        {
+            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos);
+            for (var i = 0; i < list.Count; i++)
+            {
+                var (_, stack, state, managed) = list[i];
+                if ((!wall && !managed) || stack.Length == 0) continue;
+                b.AddSample(stack, [1, weights[i]], [("thread", null, tid), ("thread_state", state, 0)]);
+                sampledNanos += weights[i];
+                samples++;
+            }
+        }
+        if (samples > 0)
+            b.AddComment($"dotnet-pprof: {sampledNanos / samples / 1000} us per sample on average (the SampleProfiler aims at 1000)");
         b.AddComment("dotnet-pprof thread samples: " + string.Join(" ", stateCounts.Select(kv => $"{kv.Key}={kv.Value}")));
         return b;
     }
