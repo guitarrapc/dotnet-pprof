@@ -1,0 +1,101 @@
+# NativeAOT and the OS CPU sampler (Linux)
+
+The API is the same under JIT and NativeAOT: `Pprof.Start`, `MapPprof` and `/debug/pprof/profile` do not change. What changes is who takes the CPU samples:
+
+| | CPU profile | wall, allocs, mutex, heap |
+|---|---|---|
+| JIT (default) | the runtime (EventPipe SampleProfiler) | EventPipe |
+| JIT with `CpuSampler = CpuSampler.Os` | the OS (Linux perf_event) | EventPipe |
+| NativeAOT | the OS (Linux perf_event) | **not available yet**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
+
+The OS sampler covers what the runtime's sampler cannot:
+
+- **NativeAOT apps.** No EventPipe session and no TraceEvent on this path: the TraceEvent code is trimmed away, so an AOT app publishes without trim or AOT warnings, and the profile shows the AOT-compiled code, not a JIT run of it.
+- **Code generated at run time** (a dynamic recompiler, code in `memfd` or anonymous memory), and **native libraries** (OpenSSL, libc, your own `.so`). The SampleProfiler only sees threads while they run managed code.
+- **Instruction level.** Every frame keeps its address, so `-addresses` and `-disasm` show where in a method the time goes.
+
+```csharp
+using DotNetPprof;
+
+using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });   // the same line under JIT and NativeAOT
+
+// Under JIT, the OS sampler on request (for example to see generated code):
+using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", Allocs = "allocs.pb.gz", CpuSampler = CpuSampler.Os });
+```
+
+A project with `PublishAot=true` also behaves like NativeAOT under `dotnet run` (the SDK turns dynamic code off there too), so what you see in development is what the AOT build does.
+
+```console
+$ dotnet publish -c Release -r linux-x64      # PublishAot=true
+$ ./bin/Release/net10.0/linux-x64/publish/MyApp
+$ go tool pprof -top cpu.pb.gz
+```
+
+Output of [samples/NativeAotSample](../samples/NativeAotSample/Program.cs) (NativeAOT, Linux x64):
+
+```text
+      flat  flat%   sum%        cum   cum%
+     402ms 30.99% 30.99%      402ms 30.99%  jit_block_hot
+     383ms 29.53% 60.52%      383ms 29.53%  NativeAotSample.Work.IsPrime
+     257ms 19.81% 80.34%      265ms 20.43%  [libcrypto.so.3]
+     200ms 15.42% 95.76%      200ms 15.42%  [memfd:sample-jit]
+       1ms 0.077% 98.30%      295ms 22.74%  System.Security.Cryptography.Interop.Crypto.EvpDigestOneShot
+         0     0% 98.30%      296ms 22.82%  System.Security.Cryptography.SHA256.HashData
+```
+
+`jit_block_hot` and `[memfd:sample-jit]` are two blocks of machine code the sample writes into a memfd at run time; the first one is named with `NativeCode.Register`.
+
+## Names for generated code
+
+The sampler sees generated code, but no file describes it. Register each block when you emit it:
+
+```csharp
+NativeCode.Register(entry, length, $"bb_{guestPc:x}");
+```
+
+- Registrations are kept until `NativeCode.Clear()`, also when no profile runs, so blocks emitted before the profile starts are named too. A later registration at the same start wins (a reused code cache slot).
+- `/tmp/perf-<pid>.map` (the perf map format, `START SIZE name` in hex) is read as well. .NET writes one for JIT code with `DOTNET_PerfMapEnabled=1`.
+- Code without a name keeps its address and gets the name of its mapping: `[memfd:<name>]`, `[anon]`. `go tool pprof -addresses` still tells the blocks apart.
+
+## Instruction level
+
+```console
+$ go tool pprof -top -addresses cpu.pb.gz
+     0.33s 25.48%  00005642a7661635 NativeAotSample.Work.IsPrime .../publish/NativeAotSample
+```
+
+`-disasm` needs the binary with its symbols: publish with `-p:StripSymbols=false` (the default puts them into a separate `.dbg` file, which has no code). The `pprof` binary of github.com/google/pprof (`go install github.com/google/pprof@latest`) showed the annotated instructions with source lines; `go tool pprof` of Go 1.24 printed the routine but no instructions.
+
+```console
+$ pprof -disasm 'IsPrime' cpu.pb.gz
+         .          .      9f633: idivl	%ecx
+     299ms      299ms      9f635: testl	%edx, %edx
+      71ms       71ms      9f639: incl	%ecx                               ;NativeAotSample_Work__IsPrime Program.cs:44
+```
+
+## How it works
+
+- `perf_event_open` on every thread of the process (`/proc/self/task`), as a software task-clock event: the kernel interrupts a thread after each 1 ms of its own CPU time (the SampleProfiler's period) and writes the instruction pointer and the user-space call chain into a ring buffer mapped into the process. A reader thread drains the buffers every 10 ms and looks for new threads every 100 ms.
+- The task clock is a software event, so it works in VMs and containers without a hardware PMU, and its period is in nanoseconds.
+- Names: `/proc/self/maps` (read during the recording, so code unmapped before the end is still known), then `NativeCode.Register`, the perf map, and the ELF symbols of each mapped file. For a NativeAOT app the symbols come from `<app>.dbg` next to the binary (found through `.gnu_debuglink`). ILC symbols (`S_P_CoreLib_System_Collections_Generic_List_1<Int32>__Add`) become C#-like names (`System.Collections.Generic.List<Int32>.Add`); the raw symbol is kept as the function's system name.
+- The OS-specific part is only the sampler (raw addresses per thread). Symbols and the pprof writer are shared, so Windows (ETW, or thread suspension and `RtlVirtualUnwind`) and macOS (Mach `thread_get_state` and frame pointers) can be added beside it.
+
+## Permissions
+
+User-space sampling of your own process is allowed with `kernel.perf_event_paranoid` 2 or lower, the upstream default. When it is refused, `Pprof.Start` throws `ProfilerUnavailableException` with the reason and the fix (the endpoints answer 503 with it):
+
+- `kernel.perf_event_paranoid` above 2 (Debian and Ubuntu ship kernels where 3 or 4 blocks everyone): `sudo sysctl kernel.perf_event_paranoid=2`, or give the process `CAP_PERFMON`.
+- Containers: the default seccomp profile of Docker blocks `perf_event_open`. Run with `--cap-add PERFMON` (Kubernetes: `securityContext.capabilities.add: [PERFMON]`) or a seccomp profile that allows it.
+- Off Linux, the OS sampler is not available yet: under NativeAOT the CPU profile is refused with `ProfilerUnavailableException`.
+
+## Limitations
+
+- **Linux only** for now. Tested on x64; arm64 has the syscall numbers but is not tested yet.
+- **Call stacks follow frame pointers.** .NET code (JIT and NativeAOT) keeps them. Code without them loses its callers: a leaf of generated code that does not push `rbp` / `x29` shows its caller's caller, and libraries built with `-fomit-frame-pointer` cut the stack. Make generated blocks keep the frame pointer (`push rbp; mov rbp, rsp` ... `pop rbp; ret`), as the sample does.
+- User space only (no kernel frames), CPU time only (no wall clock).
+- Threads are found every 100 ms: a thread that starts and ends between two scans is not sampled.
+- No source lines in the profile yet (DWARF is not read); `-disasm` gets them from the binary. Methods inlined by ILC show as their caller.
+- The name guess turns every `_` in a type name into `.` (ILC writes both as `_`).
+- Under JIT, the names of JIT-compiled methods need `DOTNET_PerfMapEnabled=1` (the runtime then writes `/tmp/perf-<pid>.map`); without it they show as `[memfd:doublemapper]`. The default `CpuSampler.Runtime` gives better names under JIT.
+- The wall, allocs, mutex and heap profiles under NativeAOT need a reader of EventPipe's nettrace format that does not use TraceEvent's TraceLog; they are not done yet.
+- The overhead is not measured yet. One ring buffer of 256 KB and one file descriptor per thread.

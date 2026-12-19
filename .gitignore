@@ -4,6 +4,7 @@ obj/
 *.user
 BenchmarkDotNet.Artifacts/
 samples/ConsoleSample/out/
+samples/NativeAotSample/out/
 *.pb.gz
 *.nettrace
 *.etlx

@@ -6,7 +6,7 @@
     <Authors>guitarrapc</Authors>
     <Copyright>Copyright (c) 2026 guitarrapc</Copyright>
     <Description>Profile .NET apps with pprof, as easily as in Go. Open the profiles directly with go tool pprof.</Description>
-    <PackageTags>pprof;profiler;profiling;flamegraph;diagnostics;performance;eventpipe</PackageTags>
+    <PackageTags>pprof;profiler;profiling;flamegraph;diagnostics;performance;eventpipe;nativeaot;perf</PackageTags>
     <PackageProjectUrl>https://github.com/guitarrapc/dotnet-pprof</PackageProjectUrl>
     <RepositoryUrl>https://github.com/guitarrapc/dotnet-pprof</RepositoryUrl>
     <RepositoryType>git</RepositoryType>

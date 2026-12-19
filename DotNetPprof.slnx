@@ -2,6 +2,7 @@
   <Folder Name="/samples/">
     <Project Path="samples/Benchmarks/Benchmarks.csproj" />
     <Project Path="samples/ConsoleSample/ConsoleSample.csproj" />
+    <Project Path="samples/NativeAotSample/NativeAotSample.csproj" />
     <Project Path="samples/SampleApp/SampleApp.csproj" />
     <Project Path="samples/TuningConsole/TuningConsole.csproj" />
     <Project Path="samples/TuningWeb/TuningWeb.csproj" />

@@ -18,8 +18,26 @@ public enum ProfileKind
     Heap,
 }
 
+/// <summary>Who takes the samples of the CPU profile.</summary>
+public enum CpuSampler
+{
+    /// <summary>The runtime under JIT (EventPipe SampleProfiler), the OS under NativeAOT.</summary>
+    Auto,
+    /// <summary>
+    /// The .NET runtime's SampleProfiler (EventPipe): threads while they run managed code, with source lines.
+    /// JIT only.
+    /// </summary>
+    Runtime,
+    /// <summary>
+    /// The operating system (Linux perf_event): the real CPU time of every thread, also in native libraries
+    /// and in code generated at run time, with an address per frame (-addresses, -disasm). Linux only for now;
+    /// call stacks follow frame pointers. Under JIT it needs DOTNET_PerfMapEnabled=1 for the names of JIT code.
+    /// </summary>
+    Os,
+}
+
 /// <summary>Another profile is being recorded in this process. Like Go, only one runs at a time.</summary>
 public sealed class ProfilerBusyException(string message) : Exception(message);
 
 /// <summary>The runtime's diagnostics port cannot be reached, so no EventPipe session can start.</summary>
-public sealed class ProfilerUnavailableException(string message, Exception inner) : Exception(message, inner);
+public sealed class ProfilerUnavailableException(string message, Exception? inner = null) : Exception(message, inner);

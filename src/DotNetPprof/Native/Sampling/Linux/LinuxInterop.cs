@@ -1,0 +1,68 @@
+using System.Runtime.InteropServices;
+
+namespace DotNetPprof.Native.Sampling.Linux;
+
+/// <summary>The few libc calls the perf_event sampler needs. LibraryImport only, so NativeAOT can call them.</summary>
+internal static unsafe partial class LinuxInterop
+{
+    private const string Libc = "libc";
+
+    public const int PROT_READ = 0x1;
+    public const int PROT_WRITE = 0x2;
+    public const int MAP_SHARED = 0x01;
+
+    public const int EPERM = 1;
+    public const int ENOENT = 2;
+    public const int ESRCH = 3;
+    public const int EACCES = 13;
+    public const int ENODEV = 19;
+    public const int EINVAL = 22;
+    public const int EMFILE = 24;
+    public const int ENOSYS = 38;
+    public const int EOPNOTSUPP = 95;
+
+    // syscall() takes varargs. Its integer arguments travel in the same registers as a normal call on
+    // x86-64 and arm64 Linux, and glibc and musl only copy the registers, so a fixed signature is safe.
+    [LibraryImport(Libc, EntryPoint = "syscall", SetLastError = true)]
+    private static partial long Syscall5(long number, void* a1, int a2, int a3, int a4, nuint a5);
+
+    [LibraryImport(Libc, EntryPoint = "syscall", SetLastError = true)]
+    private static partial long Syscall0(long number);
+
+    [LibraryImport(Libc, EntryPoint = "mmap", SetLastError = true)]
+    public static partial void* Mmap(void* addr, nuint length, int prot, int flags, int fd, nint offset);
+
+    [LibraryImport(Libc, EntryPoint = "munmap", SetLastError = true)]
+    public static partial int Munmap(void* addr, nuint length);
+
+    [LibraryImport(Libc, EntryPoint = "close", SetLastError = true)]
+    public static partial int Close(int fd);
+
+    private static long PerfEventOpenNumber => RuntimeInformation.ProcessArchitecture switch
+    {
+        Architecture.X64 => 298,
+        Architecture.Arm64 or Architecture.LoongArch64 or Architecture.RiscV64 => 241,
+        Architecture.X86 => 336,
+        Architecture.Arm => 364,
+        var a => throw new PlatformNotSupportedException($"perf_event_open: unknown syscall number on {a}"),
+    };
+
+    private static long GettidNumber => RuntimeInformation.ProcessArchitecture switch
+    {
+        Architecture.X64 => 186,
+        Architecture.Arm64 or Architecture.LoongArch64 or Architecture.RiscV64 => 178,
+        Architecture.X86 => 224,
+        Architecture.Arm => 224,
+        var a => throw new PlatformNotSupportedException($"gettid: unknown syscall number on {a}"),
+    };
+
+    /// <summary>perf_event_open(attr, pid, cpu, group_fd, flags). Returns the fd, or -1 with the errno.</summary>
+    public static int PerfEventOpen(void* attr, int tid, int cpu, int groupFd, nuint flags, out int errno)
+    {
+        var fd = Syscall5(PerfEventOpenNumber, attr, tid, cpu, groupFd, flags);
+        errno = fd < 0 ? Marshal.GetLastSystemError() : 0;
+        return (int)fd;
+    }
+
+    public static int GetTid() => (int)Syscall0(GettidNumber);
+}

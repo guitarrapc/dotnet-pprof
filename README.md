@@ -62,18 +62,22 @@ public class StringBuild { [Benchmark] public string Concat() { ... } }
 
 Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go tool pprof -diff_base a.pb.gz b.pb.gz`.
 
+**NativeAOT**: the same code works. Under NativeAOT the CPU profile is sampled by the OS (Linux `perf_event`), so it also shows code generated at run time (memfd) and native libraries, with an address per instruction. Under JIT, `CpuSampler = CpuSampler.Os` picks the same sampler. Details: [docs/native.md](docs/native.md).
+
 ## Docs
 
 - [docs/usage.md](docs/usage.md): walkthrough from the code to the flame graph, with GIFs and screenshots.
 - [docs/examples.md](docs/examples.md): find, fix and check, step by step with videos. Slow code and memory leaks, console and ASP.NET Core.
 - [docs/agents.md](docs/agents.md): for coding agents and scripts. Non-interactive commands, and a snippet for `AGENTS.md`.
+- [docs/native.md](docs/native.md): native CPU profiles for NativeAOT and generated code (Linux perf_event).
 - [docs/reference.md](docs/reference.md): details of each entry point, how it works, tested environments, all limitations.
 
 ## Limitations
 
-- CPU is an approximation (threads running managed code), and time in P/Invoke is counted differently on Windows and Linux.
+- CPU is an approximation (threads running managed code), and time in P/Invoke is counted differently on Windows and Linux. `CpuSampler.Os` (the default under NativeAOT) samples the real CPU time of all code, on Linux only.
 - `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
 - Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL.
 - The overhead of recording on throughput is not measured yet.
+- Under NativeAOT only the CPU profile works for now (Linux); `wall`, `allocs`, `mutex` and `heap` are refused at the start.
 
 Details: [docs/reference.md](docs/reference.md#known-limitations).

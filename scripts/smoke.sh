@@ -70,6 +70,49 @@ fixed="$(inuse_mb "$tuning/out/leak-v1.heap.pb.gz")"
 [ "${fixed:-999}" -le 20 ] || fail "fixed: ${fixed:-?} MB in use, expected almost nothing"
 echo "ok: leak ${leak} MB in use, fixed ${fixed} MB"
 
+echo "== NativeAOT sample (Pprof.Start: the CPU profile comes from perf_event, Linux only)"
+if [ "$(uname -s)" = Linux ]; then
+  paranoid="$(cat /proc/sys/kernel/perf_event_paranoid)"
+  if [ "$paranoid" -gt 2 ] && [ -n "${CI:-}" ]; then
+    # Hosted runners restrict perf events; allow user-space sampling of our own processes.
+    sudo sysctl -q kernel.perf_event_paranoid=2
+    paranoid=2
+  fi
+  if [ "$paranoid" -gt 2 ]; then
+    echo "skip: kernel.perf_event_paranoid is $paranoid (needs 2 or lower)"
+  else
+    case "$(uname -m)" in x86_64) rid=linux-x64 ;; aarch64) rid=linux-arm64 ;; *) rid="" ;; esac
+    aot="$work/aot"
+    dotnet publish "$root/samples/NativeAotSample" -c "$config" -r "$rid" -o "$aot" --nologo -v q
+    set +e
+    (cd "$work" && "$aot/NativeAotSample" --exit)
+    code=$?
+    set -e
+    [ "$code" = 3 ] || fail "NativeAOT sample exit code was $code, expected 3"
+    native="$work/out/cpu.pb.gz"
+    # C#-like names from the .dbg file, the C# caller of a native library, and the code in memfd.
+    expect "$native" 'NativeAotSample\.Work\.IsPrime$'
+    expect "$native" 'System\.Security\.Cryptography\.SHA256\.HashData$'
+    if [ "$rid" = linux-x64 ]; then
+      expect "$native" ' jit_block_hot$'
+      expect "$native" '\[memfd:sample-jit\]$'
+      # The generated code is called from C#: its caller is on the stack (frame pointers in the block).
+      go tool pprof -peek 'jit_block_hot' "$native" | grep -q 'GeneratedCode.Run' \
+        || { go tool pprof -peek 'jit_block_hot' "$native"; fail "jit_block_hot has no C# caller"; }
+      echo "ok: jit_block_hot is called from GeneratedCode.Run"
+    fi
+    # Threads started after the profile are sampled too.
+    go tool pprof -tags "$native" | grep -q ': worker$' || { go tool pprof -tags "$native"; fail "no samples of the worker threads"; }
+    echo "ok: worker threads are sampled"
+    # Instruction level: every location keeps its address.
+    go tool pprof -top -addresses "$native" | grep -Eq '^ +[0-9.]+m?s .* [0-9a-f]{8,} NativeAotSample\.Work\.IsPrime ' \
+      || { go tool pprof -top -addresses "$native" | head -20; fail "no addresses for NativeAotSample.Work.IsPrime"; }
+    echo "ok: -addresses shows NativeAotSample.Work.IsPrime per instruction"
+  fi
+else
+  echo "skip: not Linux"
+fi
+
 echo "== Web sample (go tool pprof <URL>)"
 port=5199
 ASPNETCORE_URLS="http://127.0.0.1:$port" dotnet run -c "$config" --no-build --no-launch-profile \
