@@ -50,6 +50,16 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong FlagSampleIdAll = 1UL << 18;
     private const ulong FlagContextSwitch = 1UL << 26;
     private const ulong FlagUseClockId = 1UL << 25;
+    private const ulong FlagWatermark = 1UL << 14;
+    private const ushort PERF_RECORD_MISC_CPUMODE_MASK = 0x7;
+    private const ushort PERF_RECORD_MISC_KERNEL = 0x1;
+
+    /// <summary>Cpu: whether the samples include the time in the kernel (else user space only). Known after <see cref="Start"/>.</summary>
+    public bool KernelSampled { get; private set; } = true;
+
+    /// <summary>The kernel time of the whole process while sampling, and of the reader thread (its own cost), in nanoseconds.</summary>
+    public (long Process, long Reader) SystemTime { get; private set; }
+    private long _processSystemStart, _readerSystemStart;
     private const int CLOCK_MONOTONIC = 1;
     private const uint PERF_RECORD_SWITCH = 14;
     private const ushort PERF_RECORD_MISC_SWITCH_OUT = 0x2000;
@@ -72,9 +82,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private readonly long _periodNanos;
     private readonly PerfMode _mode;
     // OffCpu: the stack of the switch-out of each thread, until it runs again.
-    private readonly Dictionary<int, (ulong Time, ulong[] Stack)> _offCpu = new();
+    private readonly Dictionary<int, (ulong Time, ulong[] Stack, int Epoch)> _offCpu = new();
     // OffCpu: the same, preempted switches included, for the wall profile's off-CPU part (null when not asked).
-    private readonly Dictionary<int, (ulong Time, ulong[] Stack)>? _offAll;
+    private readonly Dictionary<int, (ulong Time, ulong[] Stack, int Epoch)>? _offAll;
     private readonly SampleSet? _offAllSet;
     private readonly int _dataPages;
     private readonly Action? _onRescan;
@@ -128,7 +138,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _stopping = true;
         _reader?.Join();
         if (_offAllSet is not null)
+        {
             foreach (var (tid, name) in _set.ThreadNames) _offAllSet.NameThread(tid, name);
+            // One stream of records makes both: the same losses.
+            (_offAllSet.Records, _offAllSet.Lost, _offAllSet.Discarded) = (_set.Records, _set.Lost, _set.Discarded);
+        }
         return _set;
     }
 
@@ -161,14 +175,18 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             _started.Set();
             return;
         }
+        _processSystemStart = SystemTimeNanos(thread: false);
+        _readerSystemStart = SystemTimeNanos(thread: true);
         _started.Set();
 
         var lastScan = Environment.TickCount64;
         try
         {
+            var poll = _buffers.Values.Select(b => new PollFd { Fd = b.Fd, Events = POLLIN }).ToArray();
             while (!_stopping)
             {
-                Thread.Sleep(DrainInterval);
+                // Sleeps up to the drain interval, less when a buffer fills up.
+                fixed (PollFd* fds = poll) Poll(fds, (nuint)poll.Length, (int)DrainInterval.TotalMilliseconds);
                 DrainAll();
                 if (Environment.TickCount64 - lastScan >= RescanInterval.TotalMilliseconds)
                 {
@@ -177,6 +195,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 }
             }
             DrainAll(final: true);
+            SystemTime = (SystemTimeNanos(thread: false) - _processSystemStart, SystemTimeNanos(thread: true) - _readerSystemStart);
             FlushOffCpu();
             _onRescan?.Invoke();
         }
@@ -194,6 +213,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private void Rescan(bool first)
     {
+        if (first) CheckDescriptorBudget();
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
             if (!int.TryParse(Path.GetFileName(dir), out var tid) || ReaderTids.ContainsKey(tid)) continue;
@@ -205,6 +225,31 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             throw new ProfilerUnavailableException("perf_event_open: no thread of this process could be sampled.");
         _onRescan?.Invoke();
     }
+
+    /// <summary>
+    /// The sampler opens one file descriptor per thread and CPU. Running out of descriptors would break the app
+    /// (the runtime itself fails without one, and so does the app's next socket or file), so the start is refused
+    /// when the descriptors would not fit into what is free under <c>ulimit -n</c>, with room left for the app.
+    /// </summary>
+    private void CheckDescriptorBudget()
+    {
+        if (LinuxInterop.OpenFileLimit() is not { } limit) return;
+        _cpus ??= OnlineCpus();
+        var threads = 0;
+        foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
+            if (int.TryParse(Path.GetFileName(dir), out var tid) && !ReaderTids.ContainsKey(tid)) threads++;
+        var open = Directory.EnumerateFileSystemEntries("/proc/self/fd").LongCount();
+        var needed = (long)threads * _cpus.Length;
+        var headroom = Math.Max(MinFreeDescriptors, limit / 4);
+        if (open + needed + headroom <= limit) return;
+        throw new ProfilerUnavailableException(
+            $"perf_event needs {needed} file descriptors ({threads} threads x {_cpus.Length} CPUs), but ulimit -n is {limit} " +
+            $"with {open} open, and {headroom} must stay free for the app. Raise the limit (ulimit -n, systemd LimitNOFILE, " +
+            "docker --ulimit nofile) to at least " + (open + needed + headroom) + ".");
+    }
+
+    // The descriptors that always stay free for the app, at the least (a quarter of the limit when that is more).
+    private const long MinFreeDescriptors = 256;
 
     private static int[] OnlineCpus()
     {
@@ -264,9 +309,13 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // in VMs and containers without a hardware PMU, and its period is in nanoseconds.
             *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
             *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
-            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
-            // User space only: kernel.perf_event_paranoid 2 (the usual default) allows that for our own threads.
-            *(ulong*)(attr + 40) = FlagInherit | FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel;
+            // The time tells which registration named reused code memory when the sample was taken (NativeCode).
+            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
+            // With the kernel where allowed (perf_event_paranoid 1, CAP_PERFMON): time in system calls and page faults
+            // counts, at the user stack that entered the kernel. Otherwise user space only, which perf_event_paranoid 2
+            // (the usual default) allows for our own threads; the kernel time is then measured, not sampled.
+            *(ulong*)(attr + 40) = FlagInherit | FlagExcludeHv | FlagExcludeCallchainKernel | FlagUseClockId | (KernelSampled ? 0 : FlagExcludeKernel);
+            *(int*)(attr + 92) = CLOCK_MONOTONIC;
         }
         else
         {
@@ -280,12 +329,21 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // CLOCK_MONOTONIC, the clock of Stopwatch on Linux: the reader can tell which records are surely all in.
             *(int*)(attr + 92) = CLOCK_MONOTONIC;
         }
-        *(uint*)(attr + 48) = 0; // wakeup_events: we poll
+        // wakeup_watermark: the reader is woken when a buffer is half full, so a burst does not overflow it
+        // before the next drain (otherwise every 10 ms).
+        *(ulong*)(attr + 40) |= FlagWatermark;
+        *(uint*)(attr + 48) = (uint)(_dataPages * Environment.SystemPageSize / 2);
         if (SampleLinkRegister) *(ulong*)(attr + 80) = Arm64LinkRegister; // sample_regs_user
 
         var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
         if (fd >= 0) return fd;
         if (errno == ESRCH) return -1; // the thread ended meanwhile
+        if (_mode == PerfMode.Cpu && KernelSampled && _buffers.Count == 0 && errno is EACCES or EPERM)
+        {
+            // The first event: the kernel is not allowed here, user space may be.
+            KernelSampled = false;
+            return OpenEvent(tid, cpu, throwOnRefusal);
+        }
         var error = Refusal(errno, _mode);
         if (throwOnRefusal) throw error;
         _set.Notes.Add($"thread {tid} not sampled: {error.Message}");
@@ -345,23 +403,38 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private RingBuffer.RecordHandler? _onRecord;
 
-    private void Drain(RingBuffer buffer) => buffer.Read(_onRecord ??= OnRecord);
+    private Action? _onHead;
+
+    // The epoch starts are read after the kernel's write position: every reuse of code memory older than a sample
+    // in the buffer is known then.
+    private void Drain(RingBuffer buffer) => buffer.Read(_onRecord ??= OnRecord, _onHead ??= () => NativeCode.EpochStarts(_epochStarts));
+
+    private readonly List<long> _epochStarts = [];
+
+    /// <summary>The <see cref="NativeCode"/> epoch of a sample time (CLOCK_MONOTONIC, the clock of Stopwatch on Linux).</summary>
+    private int Epoch(ulong time) => NativeCode.EpochAt(_epochStarts, (long)time);
 
     private void OnRecord(uint type, ushort misc, ReadOnlySpan<byte> record)
     {
         switch (type)
         {
             case PERF_RECORD_SAMPLE when _mode == PerfMode.OffCpu:
+                _set.Records++;
                 ParseSwitchSample(record);
                 break;
             case PERF_RECORD_SAMPLE:
-                ParseSample(record);
+                _set.Records++;
+                ParseSample(record, (misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_KERNEL);
                 break;
             case PERF_RECORD_SWITCH when _mode == PerfMode.OffCpu:
+                _set.Records++;
                 ParseSwitch(misc, record);
                 break;
             case PERF_RECORD_LOST when record.Length >= 16:
                 _set.Lost += (long)MemoryMarshal.Read<ulong>(record[8..]);
+                // u64 id, lost; then the sample_id (u32 pid, tid; u64 time): the records lost in this buffer are older.
+                if (_mode == PerfMode.OffCpu && record.Length >= 32)
+                    _switches.Add((MemoryMarshal.Read<ulong>(record[24..]), SwitchKind.Lost, 0, null));
                 break;
             case PERF_RECORD_THROTTLE:
                 _set.Throttled++;
@@ -385,18 +458,21 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         return n;
     }
 
-    // PERF_RECORD_SAMPLE with IP | TID | CALLCHAIN: u64 ip; u32 pid, tid; u64 nr; u64 ips[nr].
-    private void ParseSample(ReadOnlySpan<byte> body)
+    // PERF_RECORD_SAMPLE with IP | TID | TIME | CALLCHAIN: u64 ip; u32 pid, tid; u64 time; u64 nr; u64 ips[nr].
+    private void ParseSample(ReadOnlySpan<byte> body, bool inKernel)
     {
-        if (body.Length < 24) return;
+        if (body.Length < 32) return;
         var ip = MemoryMarshal.Read<ulong>(body);
         var tid = MemoryMarshal.Read<int>(body[12..]);
-        var nr = MemoryMarshal.Read<ulong>(body[16..]);
-        var chain = MemoryMarshal.Cast<byte, ulong>(body[24..]);
+        var time = MemoryMarshal.Read<ulong>(body[16..]);
+        var nr = MemoryMarshal.Read<ulong>(body[24..]);
+        var chain = MemoryMarshal.Cast<byte, ulong>(body[32..]);
         if ((ulong)chain.Length < nr) return;
         chain = chain[..(int)nr];
 
         var n = 0;
+        // In the kernel the chain holds the user part only: the kernel is one frame on top of it.
+        if (inKernel) _stackScratch[n++] = SampleSet.KernelFrame;
         foreach (var addr in chain)
         {
             if (addr >= PERF_CONTEXT_MAX) continue; // PERF_CONTEXT_USER and friends mark where a part starts
@@ -404,11 +480,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             _stackScratch[n++] = addr;
         }
         if (n == 0) _stackScratch[n++] = ip;
-        n = AppendLinkRegister(body[(24 + (int)nr * 8)..], n);
-        _set.Add(tid, _stackScratch.AsSpan(0, n));
+        n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
+        _set.Add(tid, _stackScratch.AsSpan(0, n), Epoch(time));
     }
 
-    private enum SwitchKind { OutSample, OutPreempted, Out, In }
+    private enum SwitchKind { OutSample, OutPreempted, Out, In, Lost }
 
     // A thread blocks at the same few places again and again: each distinct stack is one array, kept until the end.
     private readonly HashSet<ulong[]>.AlternateLookup<ReadOnlySpan<ulong>> _interned = new HashSet<ulong[]>(StackComparer.Instance).GetAlternateLookup<ReadOnlySpan<ulong>>();
@@ -480,8 +556,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 case SwitchKind.OutSample:
                     if (stack is not null)
                     {
-                        _offCpu[tid] = (time, stack);
-                        if (_offAll is not null) _offAll[tid] = (time, stack);
+                        var epoch = Epoch(time);
+                        _offCpu[tid] = (time, stack, epoch);
+                        if (_offAll is not null) _offAll[tid] = (time, stack, epoch);
                     }
                     else
                     {
@@ -492,11 +569,18 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 case SwitchKind.OutPreempted:
                     _offCpu.Remove(tid); // it wanted to run: that time is not blocking (but it is wall time)
                     break;
+                case SwitchKind.Lost:
+                    // Records were lost before this point: the switch-in of any thread still off the CPU may be among
+                    // them, and pairing its switch-out with a later switch-in would count time it ran. Drop those.
+                    _set.Discarded += _offCpu.Count;
+                    _offCpu.Clear();
+                    _offAll?.Clear();
+                    break;
                 case SwitchKind.In:
                     if (_offCpu.Remove(tid, out var off) && time >= off.Time)
-                        _set.Add(tid, off.Stack, (long)(time - off.Time));
+                        _set.Add(tid, off.Stack, (long)(time - off.Time), off.Epoch);
                     if (_offAll is not null && _offAll.Remove(tid, out var all) && time >= all.Time)
-                        _offAllSet!.Add(tid, all.Stack, (long)(time - all.Time));
+                        _offAllSet!.Add(tid, all.Stack, (long)(time - all.Time), all.Epoch);
                     break;
             }
         }
@@ -509,11 +593,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private void FlushOffCpu()
     {
         foreach (var (tid, off) in _offCpu)
-            if (_lastTime > off.Time) _set.Add(tid, off.Stack, (long)(_lastTime - off.Time));
+            if (_lastTime > off.Time) _set.Add(tid, off.Stack, (long)(_lastTime - off.Time), off.Epoch);
         _offCpu.Clear();
         if (_offAll is null) return;
         foreach (var (tid, off) in _offAll)
-            if (_lastTime > off.Time) _offAllSet!.Add(tid, off.Stack, (long)(_lastTime - off.Time));
+            if (_lastTime > off.Time) _offAllSet!.Add(tid, off.Stack, (long)(_lastTime - off.Time), off.Epoch);
         _offAll.Clear();
     }
 
@@ -542,7 +626,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
         public delegate void RecordHandler(uint type, ushort misc, ReadOnlySpan<byte> record);
 
-        public void Read(RecordHandler handle)
+        public void Read(RecordHandler handle, Action? afterHead = null)
         {
             // struct perf_event_mmap_page: data_head at 1024, data_tail at 1032, data_offset 1040, data_size 1048.
             ref var headRef = ref *(ulong*)(map + 1024);
@@ -553,6 +637,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             var data = map + dataOffset;
 
             var head = Volatile.Read(ref headRef); // the kernel's write position (acquire)
+            afterHead?.Invoke();
             var tail = tailRef;
             while (tail + 8 <= head)
             {

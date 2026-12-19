@@ -28,6 +28,8 @@ using (Pprof.Start(new()
         ("spin1000", () => Check.Spin1000()),
         ("spin500", () => Check.Spin500()),
         ("sleep1000", () => Check.Sleep1000()),
+        // System calls: about half of its CPU time is in the kernel, which the cpu profile counts too.
+        ("syscalls", () => Check.Syscalls()),
         // holder takes the lock and spins in it for 600 ms; waiter blocks on it for those 600 ms.
         ("holder", () => Check.HoldLock(gate, holding)),
         ("waiter", () => { holding.Wait(); Check.WaitLock(gate); }),
@@ -38,7 +40,7 @@ using (Pprof.Start(new()
         var sw = Stopwatch.StartNew();
         t.Body();
         var (user1, system1) = ThreadCpu.Milliseconds();
-        lock (results) results.Add($"{t.Name} user_ms={user1 - user0} system_ms={system1 - system0} elapsed_ms={sw.ElapsedMilliseconds}");
+        lock (results) results.Add($"{t.Name} user_ms={user1 - user0} system_ms={system1 - system0} cpu_ms={user1 - user0 + system1 - system0} elapsed_ms={sw.ElapsedMilliseconds}");
     }) { Name = t.Name }).ToList();
     Thread.Sleep(100); // let the profiler settle before the threads start
     list.ForEach(t => t.Start());
@@ -52,6 +54,17 @@ static class Check
     [MethodImpl(MethodImplOptions.NoInlining)] public static long Spin1000() => Spin(1000);
     [MethodImpl(MethodImplOptions.NoInlining)] public static long Spin500() => Spin(500);
     [MethodImpl(MethodImplOptions.NoInlining)] public static void Sleep1000() => Thread.Sleep(1000);
+
+    // One-byte writes to /dev/null for a second, each a system call.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void Syscalls()
+    {
+        using var devNull = new FileStream("/dev/null", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, bufferSize: 0);
+        var end = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+        var one = new byte[1];
+        while (Stopwatch.GetTimestamp() < end)
+            for (var i = 0; i < 1000; i++) devNull.Write(one);
+    }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static long HoldLock(Lock gate, ManualResetEventSlim holding)

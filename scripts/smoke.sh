@@ -128,6 +128,10 @@ if [ "$(uname -s)" = Linux ]; then
     }
     near "cpu Spin1000" "$(cum_ms "$work/check-out/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
     near "cpu HoldLock" "$(cum_ms "$work/check-out/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
+    if [ -n "$block_args" ]; then
+      # Where the kernel may be sampled (as for block), the time in system calls counts: user + system.
+      near "cpu Syscalls (user + kernel)" "$(cum_ms "$work/check-out/cpu.pb.gz" Syscalls)" "$(ref_ms syscalls cpu_ms)"
+    fi
     near "wall Sleep1000" "$(cum_ms "$work/check-out/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
     near "wall WaitLock" "$(cum_ms "$work/check-out/wall.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
     if [ -n "$block_args" ]; then
@@ -142,6 +146,10 @@ if [ "$(uname -s)" = Linux ]; then
     go tool pprof -comments "$work/check-jit-out/cpu.pb.gz"
     near "jit cpu Spin1000" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
     near "jit cpu HoldLock" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
+    if [ -n "$block_args" ]; then
+      # Where the kernel may be sampled (as for block), the time in system calls counts: user + system.
+      near "jit cpu Syscalls (user + kernel)" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" Syscalls)" "$(ref_ms syscalls cpu_ms)"
+    fi
     go tool pprof -comments "$work/check-jit-out/cpu.pb.gz" | grep -q "sampled by the OS" \
       || fail "jit cpu: not from the OS sampler: $(go tool pprof -comments "$work/check-jit-out/cpu.pb.gz")"
     near "jit wall Sleep1000" "$(cum_ms "$work/check-jit-out/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"

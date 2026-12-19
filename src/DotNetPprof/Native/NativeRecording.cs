@@ -16,6 +16,9 @@ internal sealed class NativeRecording
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(1); // the same period as SampleProfiler
     private const int BufferPages = 32; // 128 KB per CPU with 4 KB pages (one buffer per CPU, shared by all threads)
+    // Context switches come in bursts of far more records than CPU samples: twice the buffer. Both fit, with their
+    // metadata pages, into what an unprivileged user may lock (kernel.perf_event_mlock_kb, 516 KB per CPU by default).
+    private const int SwitchBufferPages = 64;
 
     public const string OsWallComment =
         "dotnet-pprof: wall clock from the OS (Linux perf_event): on-CPU samples of the task clock, and every interval a thread was " +
@@ -43,7 +46,8 @@ internal sealed class NativeRecording
                 ? "the OS CPU sampler (used under NativeAOT) is available on Linux only for now (perf_event); Windows and macOS are planned."
                 : "the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
         var jit = RuntimeFeature.IsDynamicCodeSupported;
-        if (jit) ClrCodeMap.Acquire();
+        if (jit) ClrCodeMap.Acquire(); // names of managed code; throws when they cannot be had
+        NativeCode.Retain();
         return new NativeRecording(new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null), jit);
     }
 
@@ -67,7 +71,7 @@ internal sealed class NativeRecording
     /// <summary>Starts the context-switch sampler; <paramref name="wall"/> also keeps the preempted intervals, for the wall profile.</summary>
     public void StartSwitches(bool wall)
     {
-        var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall);
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall);
         source.Start();
         _switches = source;
         _wall = wall;
@@ -83,6 +87,7 @@ internal sealed class NativeRecording
         {
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
+            if (_cpu is not null && _cpuSamples is not null && !_cpu.KernelSampled) AddUnsampledKernelTime(_cpuSamples);
         }
         finally
         {
@@ -91,11 +96,27 @@ internal sealed class NativeRecording
         }
     }
 
+    /// <summary>
+    /// Where the kernel may not be sampled (perf_event_paranoid 2), the time the process spent in it is still part of
+    /// its CPU time: one frame with the measured total (getrusage), less what the samplers' own threads spent there.
+    /// </summary>
+    private void AddUnsampledKernelTime(SampleSet samples)
+    {
+        var (process, reader) = _cpu!.SystemTime;
+        var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0);
+        if (nanos <= 0) return;
+        samples.AddMeasured(0, [SampleSet.UnsampledKernelFrame], Math.Max(1, nanos / samples.PeriodNanos), nanos);
+        samples.Notes.Add($"{nanos / 1_000_000} ms in the kernel measured, not sampled (kernel.perf_event_paranoid is above 1): " +
+            "the frame \"[kernel, not sampled]\" has it. With 1 or lower (or CAP_PERFMON) it is sampled at the stack that entered the kernel.");
+    }
+
     /// <summary>The profile of one kind from what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).</summary>
     public ProfileBuilder Convert(ProfileKind kind, SourceLines? lines)
     {
         if (_cpu is not null && _cpuSamples is null && _switches is not null && _offCpuSamples is null)
             throw new InvalidOperationException("Sampling is not stopped.");
+        if (kind is ProfileKind.Cpu or ProfileKind.Wall) CheckLoss(kind, _cpuSamples!, "CPU samples");
+        if (kind is ProfileKind.Block or ProfileKind.Wall) CheckLoss(kind, _offCpuSamples!, "context switch records");
         return kind switch
         {
             ProfileKind.Cpu => NativeProfileConverter.Convert(_cpuSamples!, _symbolizer, lines: lines),
@@ -108,6 +129,21 @@ internal sealed class NativeRecording
         };
     }
 
+    /// <summary>The most a profile may lose of its records and still be written: its values would be off by about as much.</summary>
+    public const double MaxLoss = 0.01;
+
+    private static void CheckLoss(ProfileKind kind, SampleSet set, string what)
+    {
+        // Off-CPU intervals whose end may be lost are left out: their share is the error of the values.
+        var discarded = set.Discarded + set.Samples == 0 ? 0 : (double)set.Discarded / (set.Discarded + set.Samples);
+        if (set.LossRatio <= MaxLoss && discarded <= MaxLoss) return;
+        throw new ProfileDataLostException(
+            $"the {kind.ToString().ToLowerInvariant()} profile is not written: the kernel dropped {set.LossRatio:P1} of the {what} " +
+            $"({set.Lost} of {set.Lost + set.Records}; {discarded:P1} of the off-CPU intervals unknown) because the reader could not keep up, " +
+            "so its values would be wrong. " +
+            "This happens with very many context switches per second; profile a shorter, less switch-heavy stretch, or use the cpu profile.");
+    }
+
     private int _disposed;
 
     /// <summary>Stops and releases everything, profiles converted or not.</summary>
@@ -117,5 +153,6 @@ internal sealed class NativeRecording
         _cpu?.Dispose();
         _switches?.Dispose();
         if (_codeMap) ClrCodeMap.Release();
+        NativeCode.Release();
     }
 }

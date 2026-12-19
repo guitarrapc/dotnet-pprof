@@ -2,6 +2,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using DotNetPprof.Proto;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace DotNetPprof;
 
@@ -60,9 +62,11 @@ public static class PprofEndpoints
             await Error(ctx, StatusCodes.Status503ServiceUnavailable, e.Message);
             return;
         }
-        catch (Exception) when (response.HasStarted && !ctx.RequestAborted.IsCancellationRequested)
+        catch (Exception e) when (response.HasStarted && !ctx.RequestAborted.IsCancellationRequested)
         {
             // The status is already 200: cut the connection so the client reports an error instead of reading a bad profile.
+            // The client cannot be told why any more: the app's log says it.
+            ctx.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("DotNetPprof").LogError(e, "dotnet-pprof: the {Kind} profile failed: {Message}", kind, e.Message);
             ctx.Abort();
             throw;
         }

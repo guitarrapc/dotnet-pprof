@@ -24,21 +24,34 @@ internal static class ClrCodeMap
     private static bool SetByApp =>
         Environment.GetEnvironmentVariable("DOTNET_PerfMapEnabled") is { Length: > 0 } v && v != "0";
 
+    /// <summary>
+    /// Turns the jitdump on for a recording. Throws <see cref="ProfilerUnavailableException"/> when the runtime
+    /// cannot be asked: without it no managed method would have a name ([memfd:doublemapper] only).
+    /// </summary>
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Only called under JIT.")]
     public static void Acquire()
     {
         lock (Lock)
         {
-            if (s_users++ > 0 || SetByApp) return;
+            if (s_users > 0 || SetByApp)
+            {
+                s_users++;
+                return;
+            }
             try
             {
                 new DiagnosticsClient(Environment.ProcessId).EnablePerfMap(PerfMapType.JitDump);
-                s_enabledByUs = true;
             }
-            catch (Exception)
+            catch (Exception e)
             {
-                // No names for managed code then ([memfd:doublemapper], [System.Private.CoreLib.dll]); the values stay right.
+                throw new ProfilerUnavailableException(
+                    "the OS sampler cannot name .NET methods under JIT: the runtime's diagnostics port did not answer " +
+                    $"({e.GetType().Name}: {e.Message}), so it cannot be asked for a jitdump. Turn the port on (DOTNET_EnableDiagnostics " +
+                    "not 0, a writable temp directory), or start the app with DOTNET_PerfMapEnabled=1 so that the runtime writes the " +
+                    "names itself.", e);
             }
+            s_enabledByUs = true;
+            s_users++;
         }
     }
 

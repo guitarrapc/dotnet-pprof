@@ -25,6 +25,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
     private readonly string? _jitDumpPath;
     private readonly string? _exe = MainExecutable();
     private SymbolTable? _generated;
+    private RegisteredCode? _registered;
 
     // NativeAOT code is in the executable: only its symbols get C#-like names.
     internal static string? MainExecutable()
@@ -143,13 +144,19 @@ internal sealed class LinuxSymbolizer : ISymbolizer
             System.Buffers.Text.Utf8Parser.TryParse(text, out value, out var consumed, 'x') && consumed == text.Length;
     }
 
-    public ResolvedFrame Resolve(ulong address, bool returnAddress)
+    public ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = NativeCode.LatestEpoch)
     {
+        if (address == Sampling.SampleSet.KernelFrame) return new ResolvedFrame(null, "[kernel]", "[kernel]");
+        if (address == Sampling.SampleSet.UnsampledKernelFrame) return new ResolvedFrame(null, "[kernel, not sampled]", "[kernel, not sampled]");
         var lookup = returnAddress && address > 0 ? address - 1 : address;
         _generated ??= LoadGenerated();
 
         var mapping = FindMapping(lookup);
         if (mapping is not null) _used.Add(mapping);
+
+        // Registered blocks first: they win over the perf map and the jitdump, and they know reused memory.
+        if (_registered!.TryFind(lookup, epoch, out var registeredName, out _))
+            return new ResolvedFrame(mapping, registeredName, registeredName);
 
         if (_generated.TryFind(lookup, out var generatedName, out _))
             return ClrNames.TryFormat(generatedName, out var function, out var systemName)
@@ -180,7 +187,8 @@ internal sealed class LinuxSymbolizer : ISymbolizer
             return null;
         _generated ??= LoadGenerated();
         // Only calls made by generated code: native code is not decoded.
-        if (returnAddress == 0 || !_generated.TryFind(returnAddress - 1, out _, out _)) return null;
+        if (returnAddress == 0 || (!_generated.TryFind(returnAddress - 1, out _, out _) &&
+            !_registered!.TryFind(returnAddress - 1, NativeCode.LatestEpoch, out _, out _))) return null;
         var target = arch == System.Runtime.InteropServices.Architecture.X64 ? X64CallTarget(returnAddress) : Arm64.CallTarget(returnAddress);
         if (target is not { } t) return null;
 
@@ -188,6 +196,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         for (var hop = 0; hop < 4; hop++)
         {
             if (_generated.TryFind(t, out _, out var start)) return start;
+            if (_registered!.TryFind(t, NativeCode.LatestEpoch, out _, out start)) return start;
             var next = arch == System.Runtime.InteropServices.Architecture.X64 ? X64StubTarget(t) : Arm64.StubTarget(t);
             if (next is not { } n) return null;
             t = n;
@@ -283,9 +292,8 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
 
-        var registered = NativeCode.Snapshot();
-        if (registered.Count > 0) _notes.Add($"{registered.Count} names from NativeCode.Register");
-        foreach (var (start, size, name) in registered) Add(start, size, name); // registered last: they win over the perf map at the same start
+        _registered = new RegisteredCode(NativeCode.Snapshot());
+        if (_registered.Count > 0) _notes.Add($"{_registered.Count} names from NativeCode.Register");
         return new SymbolTable(starts, sizes, offsets, dumped?.Data ?? [], names);
     }
 

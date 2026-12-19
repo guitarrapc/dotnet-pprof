@@ -2,7 +2,10 @@ namespace DotNetPprof;
 
 public enum ProfileKind
 {
-    /// <summary>Samples of threads that run managed code (an on-CPU approximation).</summary>
+    /// <summary>
+    /// On-CPU time. On Linux sampled by the OS: every thread, all code, the time in the kernel included. Elsewhere
+    /// the runtime's approximation (threads running managed code), marked so in the profile's comments.
+    /// </summary>
     Cpu,
     /// <summary>Samples of all managed threads, also blocked or waiting ones (wall clock).</summary>
     Wall,
@@ -52,3 +55,9 @@ public sealed class ProfilerBusyException(string message) : Exception(message);
 
 /// <summary>The runtime's diagnostics port cannot be reached, so no EventPipe session can start.</summary>
 public sealed class ProfilerUnavailableException(string message, Exception? inner = null) : Exception(message, inner);
+
+/// <summary>
+/// The OS dropped so many of the recorded events (its buffers were full) that the profile's values would be wrong,
+/// so it is not written. The other profiles of the same recording are.
+/// </summary>
+public sealed class ProfileDataLostException(string message) : Exception(message);

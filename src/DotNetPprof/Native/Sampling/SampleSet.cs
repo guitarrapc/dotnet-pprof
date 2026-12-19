@@ -25,46 +25,72 @@ internal sealed class SampleSet
     /// </summary>
     public const ulong LinkRegisterTag = 1UL << 63;
 
+    /// <summary>The leaf of a sample taken while the thread ran in the kernel (a system call, a page fault). No user address is this high.</summary>
+    public const ulong KernelFrame = 0x7FFF_FFFF_FFFF_F000UL;
+
+    /// <summary>The one frame of the kernel time that could not be sampled (perf_event_paranoid 2): measured, not attributed.</summary>
+    public const ulong UnsampledKernelFrame = 0x7FFF_FFFF_FFFF_F010UL;
+
     public long Samples { get; private set; }
+    /// <summary>The records the sampler read (samples, and context switches for the off-CPU sampler).</summary>
+    public long Records { get; set; }
+    /// <summary>The records the kernel dropped because the buffer was full.</summary>
     public long Lost { get; set; }
+    /// <summary>Off-CPU intervals left out because their end may be among the lost records.</summary>
+    public long Discarded { get; set; }
+
+    /// <summary>The share of the records that the kernel dropped.</summary>
+    public double LossRatio => Lost + Records == 0 ? 0 : (double)Lost / (Lost + Records);
     public long Throttled { get; set; }
 
     /// <summary>Notes for the profile header, for example threads that could not be followed.</summary>
     public List<string> Notes { get; } = [];
 
-    public IEnumerable<(int Tid, ulong[] Stack, long Count)> Stacks =>
-        _counts.Select(kv => (kv.Key.Tid, kv.Key.Stack, kv.Value.Count));
-
-    /// <summary>The summed values per stack: the period times the count, or what <see cref="Add(int, ReadOnlySpan{ulong}, long)"/> gave.</summary>
-    public long ValueOf(int tid, ulong[] stack) => _counts[new StackKey(tid, stack)].Value;
+    /// <summary>
+    /// Every distinct stack of a thread with its count and its summed value (the period times the count, or what
+    /// <see cref="Add(int, ReadOnlySpan{ulong}, long, int)"/> gave). The epoch tells which names of generated code
+    /// were valid when the samples were taken (<see cref="NativeCode"/>).
+    /// </summary>
+    public IEnumerable<(int Tid, int Epoch, ulong[] Stack, long Count, long Value)> Stacks =>
+        _counts.Select(kv => (kv.Key.Tid, kv.Key.Epoch, kv.Key.Stack, kv.Value.Count, kv.Value.Value));
 
     public IReadOnlyDictionary<int, string> ThreadNames => _threadNames;
 
     /// <summary>Adds one sample. <paramref name="stack"/> is leaf first and is copied.</summary>
-    public void Add(int tid, ReadOnlySpan<ulong> stack) => Add(tid, stack, PeriodNanos);
+    public void Add(int tid, ReadOnlySpan<ulong> stack, int epoch = NativeCode.LatestEpoch) => Add(tid, stack, PeriodNanos, epoch);
 
     /// <summary>Adds one sample with its own value, for example the time a thread was blocked.</summary>
-    public void Add(int tid, ReadOnlySpan<ulong> stack, long value)
+    public void Add(int tid, ReadOnlySpan<ulong> stack, long value, int epoch = NativeCode.LatestEpoch)
     {
         // The sampler calls this for every sample (1000 per second and thread): a stack seen before costs
         // one hash and one compare, and no allocation. Only a new stack is copied.
         Samples++;
-        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, stack), out _);
+        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, epoch, stack), out _);
         entry = (entry.Count + 1, entry.Value + value);
+    }
+
+    /// <summary>Adds a measured value as <paramref name="count"/> samples at once.</summary>
+    public void AddMeasured(int tid, ReadOnlySpan<ulong> stack, long count, long value)
+    {
+        Samples += count;
+        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, NativeCode.LatestEpoch, stack), out _);
+        entry = (entry.Count + count, entry.Value + value);
     }
 
     public void NameThread(int tid, string name) => _threadNames[tid] = name;
 
-    private readonly struct StackKey(int tid, ulong[] stack)
+    private readonly struct StackKey(int tid, int epoch, ulong[] stack)
     {
         public int Tid { get; } = tid;
+        public int Epoch { get; } = epoch;
         public ulong[] Stack { get; } = stack;
     }
 
     /// <summary>A stack being looked up, not copied yet.</summary>
-    private readonly ref struct StackProbe(int tid, ReadOnlySpan<ulong> stack)
+    private readonly ref struct StackProbe(int tid, int epoch, ReadOnlySpan<ulong> stack)
     {
         public readonly int Tid = tid;
+        public readonly int Epoch = epoch;
         public readonly ReadOnlySpan<ulong> Stack = stack;
     }
 
@@ -72,11 +98,11 @@ internal sealed class SampleSet
     {
         public static readonly StackKeyComparer Instance = new();
 
-        public bool Equals(StackKey x, StackKey y) => x.Tid == y.Tid && x.Stack.AsSpan().SequenceEqual(y.Stack);
-        public int GetHashCode(StackKey key) => SampleSet.Hash(key.Tid, key.Stack);
-        public bool Equals(StackProbe probe, StackKey key) => probe.Tid == key.Tid && probe.Stack.SequenceEqual(key.Stack);
-        public int GetHashCode(StackProbe probe) => SampleSet.Hash(probe.Tid, probe.Stack);
-        public StackKey Create(StackProbe probe) => new(probe.Tid, probe.Stack.ToArray());
+        public bool Equals(StackKey x, StackKey y) => x.Tid == y.Tid && x.Epoch == y.Epoch && x.Stack.AsSpan().SequenceEqual(y.Stack);
+        public int GetHashCode(StackKey key) => SampleSet.Hash(key.Tid ^ (key.Epoch * 0x3D), key.Stack);
+        public bool Equals(StackProbe probe, StackKey key) => probe.Tid == key.Tid && probe.Epoch == key.Epoch && probe.Stack.SequenceEqual(key.Stack);
+        public int GetHashCode(StackProbe probe) => SampleSet.Hash(probe.Tid ^ (probe.Epoch * 0x3D), probe.Stack);
+        public StackKey Create(StackProbe probe) => new(probe.Tid, probe.Epoch, probe.Stack.ToArray());
 
     }
 

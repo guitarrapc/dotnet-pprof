@@ -29,8 +29,11 @@ internal interface ISymbolizer
     /// <summary>Looks at the memory map now. Called while sampling, so code that is unmapped before the end is still known.</summary>
     void Snapshot();
 
-    /// <summary>Resolves an address. A return address (not the leaf) is looked up one byte earlier, inside the call.</summary>
-    ResolvedFrame Resolve(ulong address, bool returnAddress);
+    /// <summary>
+    /// Resolves an address. A return address (not the leaf) is looked up one byte earlier, inside the call.
+    /// <paramref name="epoch"/>: when the sample was taken, for code memory that was reused (<see cref="NativeCode"/>).
+    /// </summary>
+    ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = NativeCode.LatestEpoch);
 
     /// <summary>
     /// The start of the method that the call just before <paramref name="returnAddress"/> calls, if the call
