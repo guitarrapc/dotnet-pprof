@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    CPU profiles from the OS sampler, for NativeAOT and for native code the runtime does not know
+    (code generated at run time into memfd, P/Invoke targets). No EventPipe and no TraceEvent, so the
+    package is trimming and NativeAOT safe.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Native CPU profiles for .NET (NativeAOT included) as pprof: the OS samples every thread, also run-time generated code. Linux perf_event today.</Description>
+    <PackageTags>$(PackageTags);nativeaot;perf;perf_event</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The protobuf writer is shared as source: this package must not depend on DotNetPprof (TraceEvent is not AOT safe). -->
+    <Compile Include="..\DotNetPprof\Proto\ProtoWriter.cs" Link="Proto\ProtoWriter.cs" />
+  </ItemGroup>
+
+</Project>

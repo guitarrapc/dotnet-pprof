@@ -1,0 +1,127 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using DotNetPprof.Native;
+
+// Native CPU profile: the OS samples every thread, so NativeAOT code, code generated at run time
+// (here: two blocks of x86-64 code in memfd, like a JIT of the app) and native libraries all show up.
+//
+//   dotnet publish -c Release -r linux-x64 && ./bin/Release/net10.0/linux-x64/publish/NativeAotSample
+//   go tool pprof -top out/native-cpu.pb.gz
+using var profile = NativePprof.StartCpuProfile("out/native-cpu.pb.gz");
+
+Console.WriteLine($"primes: {Work.Primes(400)}");
+Console.WriteLine($"hash rounds: {Work.Hash(300)}");
+// Threads that start after the profile: the sampler finds them within 100 ms.
+var workers = Enumerable.Range(0, 2).Select(_ => new Thread(() => Work.Primes(300)) { Name = "worker" }).ToList();
+workers.ForEach(t => t.Start());
+workers.ForEach(t => t.Join());
+Console.WriteLine("workers: done");
+if (GeneratedCode.IsAvailable)
+{
+    using var code = new GeneratedCode();
+    // One block is registered and gets its name; the other one stays "[memfd:sample-jit]" with its address.
+    NativeCode.Register(code.Named, GeneratedCode.BlockSize, "jit_block_hot");
+    code.Run(code.Named, milliseconds: 400);
+    code.Run(code.Unnamed, milliseconds: 200);
+    Console.WriteLine("generated code: ran two memfd blocks");
+}
+else
+{
+    Console.WriteLine($"generated code: skipped on {RuntimeInformation.ProcessArchitecture}");
+}
+
+// Environment.Exit skips Dispose; the session still writes the file on ProcessExit.
+if (args.Contains("--exit")) Environment.Exit(3);
+
+static class Work
+{
+    public static int Primes(int milliseconds)
+    {
+        var end = Environment.TickCount64 + milliseconds;
+        var count = 0;
+        for (var n = 2; Environment.TickCount64 < end; n++)
+            if (IsPrime(n)) count++;
+        return count;
+    }
+
+    private static bool IsPrime(int n)
+    {
+        for (var d = 2; d * d <= n; d++)
+            if (n % d == 0) return false;
+        return true;
+    }
+
+    public static int Hash(int milliseconds)
+    {
+        var data = new byte[4096];
+        var end = Environment.TickCount64 + milliseconds;
+        var n = 0;
+        while (Environment.TickCount64 < end)
+        {
+            SHA256.HashData(data); // OpenSSL: native code the runtime's sampler would not see
+            n++;
+        }
+        return n;
+    }
+}
+
+/// <summary>
+/// Machine code written at run time into a memfd and mapped executable, as a dynamic recompiler does
+/// (written through a read-write mapping, run through a read-execute one). Each block keeps a frame
+/// pointer (push rbp; mov rbp, rsp) so the sampler can walk back to the C# caller.
+/// </summary>
+sealed unsafe partial class GeneratedCode : IDisposable
+{
+    public const int BlockSize = 64;
+    private const int Size = 4096;
+
+    // void spin(long n): push rbp; mov rbp, rsp; loop: dec rdi; jnz loop; pop rbp; ret
+    private static readonly byte[] Spin = [0x55, 0x48, 0x89, 0xE5, 0x48, 0xFF, 0xCF, 0x75, 0xFB, 0x5D, 0xC3];
+
+    private readonly int _fd;
+    private readonly byte* _rw;
+    private readonly byte* _rx;
+
+    public static bool IsAvailable => RuntimeInformation.ProcessArchitecture == Architecture.X64;
+
+    public GeneratedCode()
+    {
+        _fd = MemfdCreate("sample-jit", 0);
+        if (_fd < 0 || Ftruncate(_fd, Size) != 0) throw new InvalidOperationException("memfd_create failed");
+        _rw = (byte*)Mmap(null, Size, 0x1 | 0x2, 0x01, _fd, 0); // PROT_READ|PROT_WRITE, MAP_SHARED
+        _rx = (byte*)Mmap(null, Size, 0x1 | 0x4, 0x01, _fd, 0); // PROT_READ|PROT_EXEC, MAP_SHARED
+        if (_rw == (byte*)-1 || _rx == (byte*)-1) throw new InvalidOperationException("mmap failed");
+        Spin.CopyTo(new Span<byte>(_rw, Spin.Length));
+        Spin.CopyTo(new Span<byte>(_rw + BlockSize, Spin.Length));
+    }
+
+    public nint Named => (nint)_rx;
+    public nint Unnamed => (nint)(_rx + BlockSize);
+
+    [MethodImpl(MethodImplOptions.NoInlining)] // stays a frame of its own in the profile
+    public void Run(nint block, int milliseconds)
+    {
+        var spin = (delegate* unmanaged<long, void>)block;
+        var end = Environment.TickCount64 + milliseconds;
+        while (Environment.TickCount64 < end) spin(10_000_000);
+    }
+
+    public void Dispose()
+    {
+        Munmap(_rw, Size);
+        Munmap(_rx, Size);
+        Close(_fd);
+    }
+
+    [LibraryImport("libc", EntryPoint = "memfd_create", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int MemfdCreate(string name, uint flags);
+    [LibraryImport("libc", EntryPoint = "ftruncate")]
+    private static partial int Ftruncate(int fd, long length);
+    [LibraryImport("libc", EntryPoint = "mmap")]
+    private static partial void* Mmap(void* addr, nuint length, int prot, int flags, int fd, nint offset);
+    [LibraryImport("libc", EntryPoint = "munmap")]
+    private static partial int Munmap(void* addr, nuint length);
+    [LibraryImport("libc", EntryPoint = "close")]
+    private static partial int Close(int fd);
+}
