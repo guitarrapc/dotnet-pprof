@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="DotNetPprof.BenchmarkDotNet" />
+    <InternalsVisibleTo Include="DotNetPprof.Benchmarks" />
   </ItemGroup>
 
 </Project>

@@ -158,71 +158,97 @@ public sealed class ProfileBuilder
     private void Write(ProtoWriter w)
     {
         foreach (var (type, unit) in _sampleTypes)
-            w.Message(1, m => { m.Int64(1, type); m.Int64(2, unit); });
+        {
+            var m = w.BeginMessage(1);
+            w.Int64(1, type);
+            w.Int64(2, unit);
+            w.EndMessage(m);
+        }
 
         foreach (var s in _samples)
         {
-            w.Message(2, m =>
+            var m = w.BeginMessage(2);
+            w.PackedUInt64(1, s.Stack);
+            w.PackedInt64(2, s.Values);
+            foreach (var (k, str, num) in s.Labels)
             {
-                m.PackedUInt64(1, s.Stack);
-                m.PackedInt64(2, s.Values);
-                foreach (var (k, str, num) in s.Labels)
-                    m.Message(3, l => { l.Int64(1, k); if (str != 0) l.Int64(2, str); else l.Int64(3, num); });
-            });
+                var l = w.BeginMessage(3);
+                w.Int64(1, k);
+                if (str != 0) w.Int64(2, str); else w.Int64(3, num);
+                w.EndMessage(l);
+            }
+            w.EndMessage(m);
         }
 
         if (_mappings.Count == 0)
         {
             // A single mapping marked as already symbolized, so pprof does not try to resolve addresses.
-            w.Message(3, m =>
-            {
-                m.UInt64(1, 1);
-                m.Int64(5, Intern("[dotnet]"));
-                m.Bool(7, true); // has_functions
-                m.Bool(8, true); // has_filenames
-                m.Bool(9, true); // has_line_numbers
-            });
+            var m = w.BeginMessage(3);
+            w.UInt64(1, 1);
+            w.Int64(5, Intern("[dotnet]"));
+            w.Bool(7, true); // has_functions
+            w.Bool(8, true); // has_filenames
+            w.Bool(9, true); // has_line_numbers
+            w.EndMessage(m);
         }
         foreach (var (id, start, limit, offset, file, buildId) in _mappings)
-            w.Message(3, m =>
-            {
-                m.UInt64(1, id);
-                m.UInt64(2, start);
-                m.UInt64(3, limit);
-                m.UInt64(4, offset);
-                m.Int64(5, file);
-                m.Int64(6, buildId);
-                m.Bool(7, true); // has_functions: names are resolved, pprof must not symbolize again
-            });
+        {
+            var m = w.BeginMessage(3);
+            w.UInt64(1, id);
+            w.UInt64(2, start);
+            w.UInt64(3, limit);
+            w.UInt64(4, offset);
+            w.Int64(5, file);
+            w.Int64(6, buildId);
+            w.Bool(7, true); // has_functions: names are resolved, pprof must not symbolize again
+            w.EndMessage(m);
+        }
 
         foreach (var (id, fid, line, inlinedFid, mappingId, address) in _locations)
-            w.Message(4, m =>
+        {
+            var m = w.BeginMessage(4);
+            w.UInt64(1, id);
+            w.UInt64(2, mappingId);
+            w.UInt64(3, address);
+            // Inlined functions come first, the function they were inlined into last.
+            if (inlinedFid != 0)
             {
-                m.UInt64(1, id);
-                m.UInt64(2, mappingId);
-                m.UInt64(3, address);
-                // Inlined functions come first, the function they were inlined into last.
-                if (inlinedFid != 0) m.Message(4, l => l.UInt64(1, inlinedFid));
-                m.Message(4, l => { l.UInt64(1, fid); if (line != 0) l.Int64(2, line); });
-            });
+                var inl = w.BeginMessage(4);
+                w.UInt64(1, inlinedFid);
+                w.EndMessage(inl);
+            }
+            var l = w.BeginMessage(4);
+            w.UInt64(1, fid);
+            if (line != 0) w.Int64(2, line);
+            w.EndMessage(l);
+            w.EndMessage(m);
+        }
 
         foreach (var (id, name, systemName, file) in _functions)
-            w.Message(5, m =>
-            {
-                m.UInt64(1, id);
-                m.Int64(2, name);
-                m.Int64(3, systemName);
-                m.Int64(4, file);
-            });
+        {
+            var m = w.BeginMessage(5);
+            w.UInt64(1, id);
+            w.Int64(2, name);
+            w.Int64(3, systemName);
+            w.Int64(4, file);
+            w.EndMessage(m);
+        }
 
         // string_table must be written after every Intern call above.
         foreach (var s in _strings) w.String(6, s);
 
         if (_timeNanos != 0) w.Int64(9, _timeNanos);
         if (_durationNanos != 0) w.Int64(10, _durationNanos);
-        if (_periodType is { } pt) w.Message(11, m => { m.Int64(1, pt.Type); m.Int64(2, pt.Unit); });
+        if (_periodType is { } pt)
+        {
+            var m = w.BeginMessage(11);
+            w.Int64(1, pt.Type);
+            w.Int64(2, pt.Unit);
+            w.EndMessage(m);
+        }
         if (_period != 0) w.Int64(12, _period);
         foreach (var c in _comments) w.Int64(13, c);
+        w.Flush();
     }
 
     private long Intern(string s)

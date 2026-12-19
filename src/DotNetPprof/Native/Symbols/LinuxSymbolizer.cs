@@ -42,40 +42,105 @@ internal sealed class LinuxSymbolizer : ISymbolizer
     public IReadOnlyCollection<CodeMapping> Mappings => _used;
     public IEnumerable<string> Notes => _notes;
 
+    // The last /proc/self/maps read, to skip the parse when nothing was mapped or unmapped since (the usual case).
+    private byte[] _maps = new byte[64 * 1024];
+    private int _mapsLength = -1;
+    private byte[] _mapsRead = new byte[64 * 1024];
+
+    /// <summary>
+    /// Records the executable mappings of the process. Called every 100 ms while sampling, so it allocates
+    /// nothing unless a mapping is new: the file is read into a reused buffer and skipped when unchanged.
+    /// </summary>
     public void Snapshot()
     {
-        string[] lines;
-        try { lines = File.ReadAllLines("/proc/self/maps"); }
-        catch (IOException) { return; }
-        foreach (var line in lines)
+        var length = ReadMaps(ref _mapsRead);
+        if (length < 0) return;
+        if (length == _mapsLength && _mapsRead.AsSpan(0, length).SequenceEqual(_maps.AsSpan(0, length))) return;
+        (_maps, _mapsRead) = (_mapsRead, _maps);
+        _mapsLength = length;
+
+        var rest = _maps.AsSpan(0, length);
+        while (!rest.IsEmpty)
         {
-            if (ParseMapsLine(line) is not { } m) continue;
+            var end = rest.IndexOf((byte)'\n');
+            var line = end < 0 ? rest : rest[..end];
+            rest = end < 0 ? default : rest[(end + 1)..];
+            if (!TryParseMapsLine(line, out var start, out var limit, out var offset, out var path)) continue;
+            if (_seenByRange.TryGetValue((start, limit, offset), out var known) && SamePath(known, path)) continue;
+            var m = new CodeMapping
+            {
+                Start = start,
+                Limit = limit,
+                FileOffset = offset,
+                File = path.IsEmpty ? "[anon]" : System.Text.Encoding.UTF8.GetString(path),
+            };
             var key = (m.Start, m.Limit, m.FileOffset, m.File);
             if (_seen.ContainsKey(key)) continue;
             _seen[key] = m;
+            _seenByRange[(start, limit, offset)] = m;
             _ordered.Add(m);
         }
     }
 
-    /// <summary>Parses one line of /proc/pid/maps; returns only executable mappings.</summary>
-    internal static CodeMapping? ParseMapsLine(string line)
+    private readonly Dictionary<(ulong Start, ulong Limit, ulong Offset), CodeMapping> _seenByRange = new();
+
+    private static bool SamePath(CodeMapping m, ReadOnlySpan<byte> path)
+    {
+        if (path.IsEmpty) return m.File == "[anon]";
+        // Paths are ASCII nearly always: compare without decoding.
+        if (m.File.Length != path.Length) return System.Text.Encoding.UTF8.GetString(path) == m.File;
+        for (var i = 0; i < path.Length; i++)
+            if (m.File[i] != path[i]) return System.Text.Encoding.UTF8.GetString(path) == m.File;
+        return true;
+    }
+
+    /// <summary>Reads /proc/self/maps into <paramref name="buffer"/> (grown as needed). -1 when it cannot be read.</summary>
+    private static int ReadMaps(ref byte[] buffer)
+    {
+        try
+        {
+            using var handle = File.OpenHandle("/proc/self/maps");
+            var length = 0;
+            while (true)
+            {
+                if (length == buffer.Length) Array.Resize(ref buffer, buffer.Length * 2);
+                // procfs files have no size and no offsets: read on until the end.
+                var n = RandomAccess.Read(handle, buffer.AsSpan(length), length);
+                if (n <= 0) return length;
+                length += n;
+            }
+        }
+        catch (IOException) { return -1; }
+        catch (UnauthorizedAccessException) { return -1; }
+    }
+
+    /// <summary>One line of /proc/pid/maps, executable mappings only, without allocating.</summary>
+    internal static bool TryParseMapsLine(ReadOnlySpan<byte> line, out ulong start, out ulong limit, out ulong offset, out ReadOnlySpan<byte> path)
     {
         // 7f0c1a000000-7f0c1a021000 r-xp 00000000 00:01 1234   /memfd:bbjit (deleted)
-        var parts = line.Split(' ', 6, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length < 5 || parts[1].Length < 3 || parts[1][2] != 'x') return null;
-        var range = parts[0].Split('-');
-        if (range.Length != 2) return null;
-        if (!ulong.TryParse(range[0], NumberStyles.HexNumber, null, out var start) ||
-            !ulong.TryParse(range[1], NumberStyles.HexNumber, null, out var limit) ||
-            !ulong.TryParse(parts[2], NumberStyles.HexNumber, null, out var offset)) return null;
-        var path = parts.Length == 6 ? parts[5].Trim() : "";
-        return new CodeMapping
+        start = limit = offset = 0;
+        path = default;
+        var dash = line.IndexOf((byte)'-');
+        if (dash < 0 || !Hex(line[..dash], out start)) return false;
+        line = line[(dash + 1)..];
+        if (!Field(ref line, out var limitText) || !Hex(limitText, out limit)) return false;
+        if (!Field(ref line, out var perms) || perms.Length < 3 || perms[2] != (byte)'x') return false;
+        if (!Field(ref line, out var offsetText) || !Hex(offsetText, out offset)) return false;
+        if (!Field(ref line, out _) || !Field(ref line, out _)) return false; // device, inode
+        path = line.Trim((byte)' ').TrimEnd((byte)'\r');
+        return true;
+
+        static bool Field(ref ReadOnlySpan<byte> rest, out ReadOnlySpan<byte> field)
         {
-            Start = start,
-            Limit = limit,
-            FileOffset = offset,
-            File = path.Length == 0 ? "[anon]" : path,
-        };
+            rest = rest.TrimStart((byte)' ');
+            var space = rest.IndexOf((byte)' ');
+            field = space < 0 ? rest : rest[..space];
+            rest = space < 0 ? default : rest[space..];
+            return !field.IsEmpty;
+        }
+
+        static bool Hex(ReadOnlySpan<byte> text, out ulong value) =>
+            System.Buffers.Text.Utf8Parser.TryParse(text, out value, out var consumed, 'x') && consumed == text.Length;
     }
 
     public ResolvedFrame Resolve(ulong address, bool returnAddress)
@@ -180,12 +245,20 @@ internal sealed class LinuxSymbolizer : ISymbolizer
 
     private SymbolTable LoadGenerated()
     {
-        var entries = new List<(ulong, ulong, string)>();
-        if (_jitDumpPath is not null && File.Exists(_jitDumpPath))
+        // The jitdump's names stay in its bytes; the perf map and the registered blocks come as strings.
+        var dumped = _jitDumpPath is not null && File.Exists(_jitDumpPath) ? JitDump.Read(_jitDumpPath) : null;
+        if (dumped is not null) _notes.Add($"{dumped.Count} names from the .NET jitdump");
+        var starts = dumped?.Starts ?? [];
+        var sizes = dumped?.Sizes ?? [];
+        var offsets = dumped?.NameOffsets ?? [];
+        var names = new List<string?>(starts.Count);
+        names.AddRange(Enumerable.Repeat<string?>(null, starts.Count));
+        void Add(ulong start, ulong size, string name)
         {
-            var dumped = JitDump.Read(_jitDumpPath);
-            entries.AddRange(dumped);
-            _notes.Add($"{dumped.Count} names from the .NET jitdump");
+            starts.Add(start);
+            sizes.Add(size);
+            offsets.Add(0);
+            names.Add(name);
         }
         try
         {
@@ -200,7 +273,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
                         ulong.TryParse(parts[0].Replace("0x", ""), NumberStyles.HexNumber, null, out var start) &&
                         ulong.TryParse(parts[1].Replace("0x", ""), NumberStyles.HexNumber, null, out var size))
                     {
-                        entries.Add((start, size, parts[2]));
+                        Add(start, size, parts[2]);
                         count++;
                     }
                 }
@@ -212,8 +285,8 @@ internal sealed class LinuxSymbolizer : ISymbolizer
 
         var registered = NativeCode.Snapshot();
         if (registered.Count > 0) _notes.Add($"{registered.Count} names from NativeCode.Register");
-        entries.AddRange(registered); // registered last: they win over the perf map at the same start
-        return new SymbolTable(entries);
+        foreach (var (start, size, name) in registered) Add(start, size, name); // registered last: they win over the perf map at the same start
+        return new SymbolTable(starts, sizes, offsets, dumped?.Data ?? [], names);
     }
 
     private ElfFile? Elf(string path)

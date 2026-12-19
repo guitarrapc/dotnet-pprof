@@ -326,29 +326,30 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (_mode == PerfMode.OffCpu) ProcessSwitches(final ? ulong.MaxValue : safe);
     }
 
-    private void Drain(RingBuffer buffer)
+    private RingBuffer.RecordHandler? _onRecord;
+
+    private void Drain(RingBuffer buffer) => buffer.Read(_onRecord ??= OnRecord);
+
+    private void OnRecord(uint type, ushort misc, ReadOnlySpan<byte> record)
     {
-        buffer.Read((type, misc, record) =>
+        switch (type)
         {
-            switch (type)
-            {
-                case PERF_RECORD_SAMPLE when _mode == PerfMode.OffCpu:
-                    ParseSwitchSample(record);
-                    break;
-                case PERF_RECORD_SAMPLE:
-                    ParseSample(record);
-                    break;
-                case PERF_RECORD_SWITCH when _mode == PerfMode.OffCpu:
-                    ParseSwitch(misc, record);
-                    break;
-                case PERF_RECORD_LOST when record.Length >= 16:
-                    _set.Lost += (long)MemoryMarshal.Read<ulong>(record[8..]);
-                    break;
-                case PERF_RECORD_THROTTLE:
-                    _set.Throttled++;
-                    break;
-            }
-        });
+            case PERF_RECORD_SAMPLE when _mode == PerfMode.OffCpu:
+                ParseSwitchSample(record);
+                break;
+            case PERF_RECORD_SAMPLE:
+                ParseSample(record);
+                break;
+            case PERF_RECORD_SWITCH when _mode == PerfMode.OffCpu:
+                ParseSwitch(misc, record);
+                break;
+            case PERF_RECORD_LOST when record.Length >= 16:
+                _set.Lost += (long)MemoryMarshal.Read<ulong>(record[8..]);
+                break;
+            case PERF_RECORD_THROTTLE:
+                _set.Throttled++;
+                break;
+        }
     }
 
     private static ulong RegsUser => SampleLinkRegister ? PERF_SAMPLE_REGS_USER : 0;
@@ -391,6 +392,27 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     }
 
     private enum SwitchKind { OutSample, OutPreempted, Out, In }
+
+    // A thread blocks at the same few places again and again: each distinct stack is one array, kept until the end.
+    private readonly HashSet<ulong[]>.AlternateLookup<ReadOnlySpan<ulong>> _interned = new HashSet<ulong[]>(StackComparer.Instance).GetAlternateLookup<ReadOnlySpan<ulong>>();
+
+    private ulong[] Intern(ReadOnlySpan<ulong> stack)
+    {
+        if (_interned.TryGetValue(stack, out var known)) return known;
+        var copy = stack.ToArray();
+        _interned.Add(copy);
+        return copy;
+    }
+
+    private sealed class StackComparer : IEqualityComparer<ulong[]>, IAlternateEqualityComparer<ReadOnlySpan<ulong>, ulong[]>
+    {
+        public static readonly StackComparer Instance = new();
+        public bool Equals(ulong[]? x, ulong[]? y) => x.AsSpan().SequenceEqual(y);
+        public int GetHashCode(ulong[] stack) => SampleSet.Hash(0, stack);
+        public bool Equals(ReadOnlySpan<ulong> probe, ulong[] stack) => probe.SequenceEqual(stack);
+        public int GetHashCode(ReadOnlySpan<ulong> probe) => SampleSet.Hash(0, probe);
+        public ulong[] Create(ReadOnlySpan<ulong> probe) => probe.ToArray();
+    }
     private readonly List<(ulong Time, SwitchKind Kind, int Tid, ulong[]? Stack)> _switches = [];
 
     // OffCpu PERF_RECORD_SAMPLE with IP | TID | TIME | CALLCHAIN: u64 ip; u32 pid, tid; u64 time; u64 nr; u64 ips[nr].
@@ -411,7 +433,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         }
         n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
         // No user frames (the thread was in the kernel only): still a switch, but nothing to attribute it to.
-        _switches.Add((time, SwitchKind.OutSample, tid, n == 0 ? null : _stackScratch.AsSpan(0, n).ToArray()));
+        _switches.Add((time, SwitchKind.OutSample, tid, n == 0 ? null : Intern(_stackScratch.AsSpan(0, n))));
     }
 
     // PERF_RECORD_SWITCH: only the sample_id (u32 pid, tid; u64 time); misc says out or in, and preempted.
@@ -485,7 +507,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private sealed class RingBuffer(int fd, byte* map, nuint length, int pageSize) : IDisposable
     {
         public int Fd => fd;
-        private byte[] _record = new byte[4096];
+        private byte[] _record = new byte[4096]; // a record that wraps around the end of the buffer
 
         public delegate void RecordHandler(uint type, ushort misc, ReadOnlySpan<byte> record);
 
@@ -503,13 +525,23 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             var tail = tailRef;
             while (tail + 8 <= head)
             {
-                Copy(data, dataSize, tail, 8, _record);
-                var type = MemoryMarshal.Read<uint>(_record);
-                var size = MemoryMarshal.Read<ushort>(_record.AsSpan(6));
+                // Records are 8-byte aligned and the data size is a power of two: a header never wraps.
+                var at = (int)(tail & (dataSize - 1));
+                var type = *(uint*)(data + at);
+                var misc = *(ushort*)(data + at + 4);
+                var size = *(ushort*)(data + at + 6);
                 if (size < 8 || tail + size > head) break;
-                if (_record.Length < size) _record = new byte[size];
-                Copy(data, dataSize, tail, size, _record);
-                handle(type, MemoryMarshal.Read<ushort>(_record.AsSpan(4)), _record.AsSpan(8, size - 8));
+                if ((ulong)at + size <= dataSize)
+                {
+                    // Read in place: the kernel does not write there before the tail moves past it.
+                    handle(type, misc, new ReadOnlySpan<byte>(data + at + 8, size - 8));
+                }
+                else
+                {
+                    if (_record.Length < size) _record = new byte[size];
+                    Copy(data, dataSize, tail, size, _record);
+                    handle(type, misc, _record.AsSpan(8, size - 8));
+                }
                 tail += size;
             }
             Volatile.Write(ref tailRef, tail); // release: the kernel may reuse the space now

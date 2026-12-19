@@ -121,30 +121,45 @@ internal sealed class ElfFile
         if (table is { } t && t.Link < shnum)
         {
             var strings = ReadAt(handle, sections[t.Link].Offset, (int)sections[t.Link].Size);
-            var raw = ReadAt(handle, t.Offset, (int)t.Size);
-            Symbols = new SymbolTable(Functions(raw, strings));
+            // The symbol entries are needed only while the table is built; the string table stays (the names).
+            var raw = System.Buffers.ArrayPool<byte>.Shared.Rent((int)t.Size);
+            try
+            {
+                var read = ReadInto(handle, t.Offset, raw.AsSpan(0, (int)t.Size));
+                Symbols = Functions(raw.AsSpan(0, read), strings);
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(raw);
+            }
             HasFullSymbols = symtab is not null;
         }
         return true;
     }
 
-    private static IEnumerable<(ulong, ulong, string)> Functions(byte[] raw, byte[] strings)
+    private static SymbolTable Functions(ReadOnlySpan<byte> raw, byte[] strings)
     {
+        var capacity = raw.Length / 24;
+        var starts = new List<ulong>(capacity);
+        var sizes = new List<ulong>(capacity);
+        var names = new List<uint>(capacity);
         // Elf64_Sym: u32 name; u8 info; u8 other; u16 shndx; u64 value; u64 size
         for (var o = 0; o + 24 <= raw.Length; o += 24)
         {
             var info = raw[o + 4];
             var type = info & 0xF;
             if (type != 2 && type != 10) continue; // STT_FUNC, STT_GNU_IFUNC
-            var shndx = BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(o + 6));
+            var shndx = BinaryPrimitives.ReadUInt16LittleEndian(raw[(o + 6)..]);
             if (shndx == 0) continue; // undefined (imported)
-            var value = BinaryPrimitives.ReadUInt64LittleEndian(raw.AsSpan(o + 8));
+            var value = BinaryPrimitives.ReadUInt64LittleEndian(raw[(o + 8)..]);
             if (value == 0) continue;
-            var size = BinaryPrimitives.ReadUInt64LittleEndian(raw.AsSpan(o + 16));
-            var name = CString(strings, (int)BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(o)));
-            if (name.Length == 0) continue;
-            yield return (value, size, name);
+            var name = BinaryPrimitives.ReadUInt32LittleEndian(raw[o..]);
+            if (name >= strings.Length || strings[name] == 0) continue; // no name
+            starts.Add(value);
+            sizes.Add(BinaryPrimitives.ReadUInt64LittleEndian(raw[(o + 16)..]));
+            names.Add(name);
         }
+        return new SymbolTable(starts, sizes, names, strings);
     }
 
     private static string? ReadBuildId(byte[] note)
@@ -165,6 +180,18 @@ internal sealed class ElfFile
     }
 
     private static int Align4(int n) => (n + 3) & ~3;
+
+    private static int ReadInto(SafeFileHandle handle, ulong offset, Span<byte> buffer)
+    {
+        var read = 0;
+        while (read < buffer.Length)
+        {
+            var n = RandomAccess.Read(handle, buffer[read..], (long)offset + read);
+            if (n <= 0) break;
+            read += n;
+        }
+        return read;
+    }
 
     private static byte[] ReadAt(SafeFileHandle handle, ulong offset, int count)
     {

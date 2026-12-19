@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace DotNetPprof.Native.Sampling;
 
 /// <summary>
@@ -8,7 +10,10 @@ namespace DotNetPprof.Native.Sampling;
 /// </summary>
 internal sealed class SampleSet
 {
-    private readonly Dictionary<StackKey, (long Count, long Value)> _counts = new();
+    private readonly Dictionary<StackKey, (long Count, long Value)> _counts = new(StackKeyComparer.Instance);
+    private readonly Dictionary<StackKey, (long Count, long Value)>.AlternateLookup<StackProbe> _lookup;
+
+    public SampleSet() => _lookup = _counts.GetAlternateLookup<StackProbe>();
     private readonly Dictionary<int, string> _threadNames = new();
 
     /// <summary>Nanoseconds one sample stands for (CPU or wall time), or 1 when each sample carries its own value.</summary>
@@ -41,29 +46,46 @@ internal sealed class SampleSet
     /// <summary>Adds one sample with its own value, for example the time a thread was blocked.</summary>
     public void Add(int tid, ReadOnlySpan<ulong> stack, long value)
     {
+        // The sampler calls this for every sample (1000 per second and thread): a stack seen before costs
+        // one hash and one compare, and no allocation. Only a new stack is copied.
         Samples++;
-        var probe = new StackKey(tid, stack.ToArray());
-        var (count, sum) = _counts.GetValueOrDefault(probe);
-        _counts[probe] = (count + 1, sum + value);
+        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, stack), out _);
+        entry = (entry.Count + 1, entry.Value + value);
     }
 
     public void NameThread(int tid, string name) => _threadNames[tid] = name;
 
-    private readonly struct StackKey(int tid, ulong[] stack) : IEquatable<StackKey>
+    private readonly struct StackKey(int tid, ulong[] stack)
     {
         public int Tid { get; } = tid;
         public ulong[] Stack { get; } = stack;
+    }
 
-        public bool Equals(StackKey other) => Tid == other.Tid && Stack.AsSpan().SequenceEqual(other.Stack);
-        public override bool Equals(object? obj) => obj is StackKey k && Equals(k);
+    /// <summary>A stack being looked up, not copied yet.</summary>
+    private readonly ref struct StackProbe(int tid, ReadOnlySpan<ulong> stack)
+    {
+        public readonly int Tid = tid;
+        public readonly ReadOnlySpan<ulong> Stack = stack;
+    }
 
-        public override int GetHashCode()
-        {
-            var h = new HashCode();
-            h.Add(Tid);
-            foreach (var x in Stack) h.Add(x);
-            return h.ToHashCode();
-        }
+    private sealed class StackKeyComparer : IEqualityComparer<StackKey>, IAlternateEqualityComparer<StackProbe, StackKey>
+    {
+        public static readonly StackKeyComparer Instance = new();
+
+        public bool Equals(StackKey x, StackKey y) => x.Tid == y.Tid && x.Stack.AsSpan().SequenceEqual(y.Stack);
+        public int GetHashCode(StackKey key) => SampleSet.Hash(key.Tid, key.Stack);
+        public bool Equals(StackProbe probe, StackKey key) => probe.Tid == key.Tid && probe.Stack.SequenceEqual(key.Stack);
+        public int GetHashCode(StackProbe probe) => SampleSet.Hash(probe.Tid, probe.Stack);
+        public StackKey Create(StackProbe probe) => new(probe.Tid, probe.Stack.ToArray());
+
+    }
+
+    /// <summary>The hash of a stack. Addresses differ in their low bits: multiply and rotate per frame (an xxHash round).</summary>
+    internal static int Hash(int tid, ReadOnlySpan<ulong> stack)
+    {
+        var h = (ulong)(uint)tid * 0x9E3779B97F4A7C15UL;
+        foreach (var x in stack) h = ulong.RotateLeft(h ^ (x * 0xC2B2AE3D27D4EB4FUL), 31) * 0x9E3779B97F4A7C15UL;
+        return (int)(h ^ (h >> 32));
     }
 }
 
