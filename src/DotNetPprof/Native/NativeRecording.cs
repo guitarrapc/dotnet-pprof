@@ -20,8 +20,11 @@ internal sealed class NativeRecording
     private readonly ISymbolizer _symbolizer;
     private readonly PerfMode _mode;
 
-    private NativeRecording(ISampleSource source, ISymbolizer symbolizer, PerfMode mode)
+    private readonly bool _codeMap;
+
+    private NativeRecording(ISampleSource source, ISymbolizer symbolizer, PerfMode mode, bool codeMap)
     {
+        _codeMap = codeMap;
         _source = source;
         _symbolizer = symbolizer;
         _mode = mode;
@@ -34,47 +37,58 @@ internal sealed class NativeRecording
             throw new ProfilerUnavailableException(mode == PerfMode.Cpu
                 ? "the OS CPU sampler (used under NativeAOT) is available on Linux only for now (perf_event); Windows and macOS are planned."
                 : "the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
-        if (RuntimeFeature.IsDynamicCodeSupported) EnablePerfMap();
-        var symbolizer = new LinuxSymbolizer();
-        var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, symbolizer.Snapshot, mode);
-        source.Start();
-        return new NativeRecording(source, symbolizer, mode);
-    }
-
-    /// <summary>
-    /// Under JIT the OS sees JIT code as anonymous memory: ask the runtime to write /tmp/perf-&lt;pid&gt;.map
-    /// (the same as DOTNET_PerfMapEnabled=1, through the diagnostics port), with the methods compiled so far.
-    /// </summary>
-    private static void EnablePerfMap()
-    {
+        var jit = RuntimeFeature.IsDynamicCodeSupported;
+        if (jit) ClrCodeMap.Acquire();
         try
         {
-            new Microsoft.Diagnostics.NETCore.Client.DiagnosticsClient(Environment.ProcessId)
-                .EnablePerfMap(Microsoft.Diagnostics.NETCore.Client.PerfMapType.PerfMap);
+            var symbolizer = new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null);
+            var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, symbolizer.Snapshot, mode);
+            source.Start();
+            return new NativeRecording(source, symbolizer, mode, jit);
         }
-        catch (Exception)
+        catch
         {
-            // Without the map, JIT methods show as [memfd:doublemapper]; the profile is still written.
+            if (jit) ClrCodeMap.Release();
+            throw;
         }
     }
 
-    public ProfileBuilder Stop()
+    private SampleSet? _samples;
+
+    /// <summary>Stops sampling; <see cref="Convert"/> makes the profile.</summary>
+    public void StopSampling()
+    {
+        try { _samples = _source.Stop(); }
+        finally { _source.Dispose(); }
+    }
+
+    /// <summary>The profile of what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).</summary>
+    public ProfileBuilder Convert(SourceLines? lines)
     {
         try
         {
-            var samples = _source.Stop();
+            var samples = _samples ?? throw new InvalidOperationException("Sampling is not stopped.");
             return _mode == PerfMode.Cpu
-                ? NativeProfileConverter.Convert(samples, _symbolizer)
+                ? NativeProfileConverter.Convert(samples, _symbolizer, lines: lines)
                 : NativeProfileConverter.Convert(samples, _symbolizer, "delay",
                     "dotnet-pprof: off-CPU (block), Linux perf_event context switches: where a thread left the CPU without being preempted, and for how long",
-                    countType: "contentions");
+                    countType: "contentions", lines: lines);
         }
         finally
         {
-            _source.Dispose();
+            Dispose();
         }
     }
 
     /// <summary>Stops without a profile, when the start of another part failed.</summary>
-    public void Abort() => _source.Dispose();
+    public void Abort() => Dispose();
+
+    private int _disposed;
+
+    private void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _source.Dispose();
+        if (_codeMap) ClrCodeMap.Release();
+    }
 }

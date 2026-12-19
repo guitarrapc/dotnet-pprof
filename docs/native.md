@@ -1,18 +1,20 @@
-# NativeAOT and the OS CPU sampler (Linux)
+# The OS CPU sampler and NativeAOT (Linux)
 
 The API is the same under JIT and NativeAOT: `Pprof.Start`, `MapPprof` and `/debug/pprof/profile` do not change. What changes is where the samples come from:
 
 | | cpu | wall | block | allocs, mutex, heap |
 |---|---|---|---|---|
-| JIT (default) | the runtime (EventPipe SampleProfiler) | EventPipe | the OS (perf_event context switches) | EventPipe |
-| JIT with `CpuSampler = CpuSampler.Os` | the OS (Linux perf_event) | EventPipe | the OS | EventPipe |
+| JIT (Linux) | the OS (Linux perf_event), names from the runtime's jitdump, source lines from the JIT's events | EventPipe | the OS (perf_event context switches) | EventPipe |
+| JIT where perf_event cannot run (Windows, macOS, perf_event refused, another process) | the runtime (EventPipe SampleProfiler), marked `APPROXIMATE` in the profile's comments | EventPipe | not available | EventPipe |
 | NativeAOT (Linux) | the OS (Linux perf_event) | the SampleProfiler, read without TraceEvent, names from ELF symbols | the OS | **not available**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
 
 Why allocs, mutex and heap are not available under NativeAOT: in .NET 10 the AOT runtime records allocation and contention events without call stacks (its `EventPipeEnableStackwalk` setting is off, and turning it on crashed the process at the start of a session in our test), and the type name of an allocation is `NULL`. A profile without stacks would only be a total.
 
 The wall profile of an AOT app needs EventPipe in the binary: the DotNetPprof package sets `<EventSourceSupport>true</EventSourceSupport>` for projects with `PublishAot` unless the project sets it. That adds about 2.5 MB to the binary.
 
-The OS sampler covers what the runtime's sampler cannot:
+The CPU profile comes from the OS wherever it can (`CpuSampler.Auto`, the default) because that is the real CPU time. The runtime's SampleProfiler counts a thread as on CPU while it runs managed code, also while it waits for a core: with more busy threads than cores it shows more CPU than the threads used. Where the OS sampler cannot run, the profile falls back to it and says so (`go tool pprof -comments cpu.pb.gz` shows `APPROXIMATE cpu: ... because <reason>`). `CpuSampler.Runtime` picks the runtime's sampler on purpose, `CpuSampler.Os` fails instead of falling back.
+
+The OS sampler also covers what the runtime's sampler cannot:
 
 - **NativeAOT apps.** No EventPipe session and no TraceEvent on this path: the TraceEvent code is trimmed away, so an AOT app publishes without trim or AOT warnings, and the profile shows the AOT-compiled code, not a JIT run of it.
 - **Code generated at run time** (a dynamic recompiler, code in `memfd` or anonymous memory), and **native libraries** (OpenSSL, libc, your own `.so`). The SampleProfiler only sees threads while they run managed code.
@@ -23,8 +25,8 @@ using DotNetPprof;
 
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });   // the same line under JIT and NativeAOT
 
-// Under JIT, the OS sampler on request (for example to see generated code):
-using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", Allocs = "allocs.pb.gz", CpuSampler = CpuSampler.Os });
+// Fail instead of falling back to the runtime's sampler:
+using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", CpuSampler = CpuSampler.Os });
 ```
 
 A project with `PublishAot=true` also behaves like NativeAOT under `dotnet run` (the SDK turns dynamic code off there too), so what you see in development is what the AOT build does.
@@ -112,19 +114,20 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 - Threads that exist at start are opened one by one; threads started later inherit the events (one buffer per CPU), so a short-lived thread is sampled too.
 - No source lines in the profile yet (DWARF is not read); `-disasm` gets them from the binary. Methods inlined by ILC show as their caller.
 - The name guess turns every `_` in a type name into `.` (ILC writes both as `_`).
-- Under JIT, the OS sampler asks the runtime for `/tmp/perf-<pid>.map` at start (as `DOTNET_PerfMapEnabled=1` does), so JIT methods get perf-map names such as `void [App] Check::Run[QuickJitted]`. If that fails they show as `[memfd:doublemapper]`. The default `CpuSampler.Runtime` gives better names under JIT.
-- Under JIT, the OS sampler can lose frames: the frame-pointer chain through tier-0/OSR code and through the runtime's own native code (`libcoreclr.so`, stripped) is not always intact. A wait inside `Monitor.Enter` under JIT may show without its managed callers in the block profile; the mutex profile (EventPipe) covers locks under JIT.
-- Under JIT, the runtime-sampled cpu profile (the default) counts a thread as on CPU while it is runnable, also when it is preempted: with more busy threads than cores it shows more than the kernel's CPU time. `CpuSampler.Os` counts real CPU time.
+- Under JIT, managed code is anonymous memory (JIT code) or bytes of a `.dll` mapping (ReadyToRun code) to the OS. For the recording the runtime is asked, through the diagnostics port, for a jitdump (`/tmp/jit-<pid>.dump`, every JIT and ReadyToRun method in use): it is turned off and deleted at the end, unless the app set `DOTNET_PerfMapEnabled` itself. Source lines of JIT code come from a small EventPipe session (the JIT's IL-to-native maps) and the app's portable PDBs; ReadyToRun code (the framework) has names but no lines.
+- Under JIT, a frame-pointer walk skips a caller in two cases: a method the JIT compiled without a frame (optimized code may omit it), and an OSR method (a long loop moved to optimized code while it runs), which saves the frame pointer of its tier-0 version's caller. The call instruction before each return address tells which method was called there; when that is not the frame below it, the hidden method is put back (x64; the profile's comments count them). Calls through a register (virtual, interface, delegate) cannot be read this way.
+- The runtime's own native code (`libcoreclr.so`, `libclrjit.so`) is stripped: it shows as `[libcoreclr.so]`.
 - The wall profile under NativeAOT counts every thread the runtime knows, also the profiler's own threads (the perf reader, the diagnostics socket loop). The AOT SampleProfiler does not say whether a thread was running, so there is no runtime-sampled cpu profile under AOT; the OS sampler gives it.
 - The overhead is not measured yet. One ring buffer of 128 KB per CPU and one file descriptor per thread and CPU.
 
 ## Accuracy
 
-`samples/ProfileCheck` runs threads with a known workload (spin 1000 ms, spin 500 ms, sleep 1000 ms, hold a lock 600 ms, wait for it) and writes what the kernel says each thread used (`/proc/thread-self/stat`) next to the profiles; `scripts/smoke.sh` checks that each profile is within 15% of it. On a 4-vCPU Linux VM (.NET 10):
+`samples/ProfileCheck` runs threads with a known workload (spin 1000 ms, spin 500 ms, sleep 1000 ms, hold a lock 600 ms, wait for it) and writes what the kernel says each thread used (`/proc/thread-self/stat`) next to the profiles; `scripts/smoke.sh` checks that each profile is within 15% of it, and that without perf_event (a seccomp filter) the JIT cpu profile falls back and says it is approximate. On a 4-vCPU Linux VM (.NET 10):
 
 | | cpu (vs kernel user time) | wall (vs elapsed) | block (vs elapsed) |
 |---|---|---|---|
-| NativeAOT | spin 991 / 990 ms, lock holder 590 / 580 ms | sleep 999.8 / 1000, lock waiter 597 / 596 | sleep 1000.2 / 1000, lock waiter 596.6 / 596 |
-| JIT (default) | over-counts preempted time (see above) | sleep 1000.2 / 1001, lock waiter 599.8 / 600 | sleep 1000.1 / 1001 |
+| NativeAOT | spin 972 / 960 ms, lock holder 592 / 570 ms | sleep 996.9 / 1000, lock waiter 595.9 / 596 | sleep 1000.1 / 1000, lock waiter 595.9 / 596 |
+| JIT | spin 867 / 890 ms, lock holder 528 / 520 ms | sleep 999.3 / 1001, lock waiter 599.2 / 601 | sleep 1000.1 / 1001, lock waiter 598.8 / 601 |
+| JIT, `CpuSampler.Runtime` | spin 1000 / 890 ms (counts the time it waited for a core) | | |
 
 The runtime's SampleProfiler fires every ~1.2–1.4 ms, not every 1 ms; each sample is weighted by the time to the thread's next sample, so wall time adds up.

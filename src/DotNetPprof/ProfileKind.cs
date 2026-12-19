@@ -27,17 +27,22 @@ public enum ProfileKind
 /// <summary>Who takes the samples of the CPU profile.</summary>
 public enum CpuSampler
 {
-    /// <summary>The runtime under JIT (EventPipe SampleProfiler), the OS under NativeAOT.</summary>
+    /// <summary>
+    /// The OS wherever it can sample (Linux, the current process), under JIT and NativeAOT. Under JIT, where it
+    /// cannot (another OS, another process, perf_event refused), the runtime's sampler, and the profile says
+    /// it is approximate (a comment, <c>go tool pprof -comments</c>).
+    /// </summary>
     Auto,
     /// <summary>
     /// The .NET runtime's SampleProfiler (EventPipe): threads while they run managed code, with source lines.
-    /// JIT only.
+    /// Approximate: a thread that waits for a core (preempted) still counts, native code does not. JIT only.
     /// </summary>
     Runtime,
     /// <summary>
     /// The operating system (Linux perf_event): the real CPU time of every thread, also in native libraries
     /// and in code generated at run time, with an address per frame (-addresses, -disasm). Linux only for now;
-    /// call stacks follow frame pointers. Under JIT it needs DOTNET_PerfMapEnabled=1 for the names of JIT code.
+    /// call stacks follow frame pointers. Under JIT the names of managed code come from the runtime's jitdump,
+    /// turned on for the recording. No source lines yet.
     /// </summary>
     Os,
 }

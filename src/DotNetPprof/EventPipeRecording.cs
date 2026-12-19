@@ -54,9 +54,12 @@ internal sealed class EventPipeRecording
     /// Starts recording the process <paramref name="pid"/>: the current one, or for example the process
     /// BenchmarkDotNet starts for a benchmark. <see cref="ProfileRecording"/> keeps it to one at a time.
     /// </summary>
+    /// <remarks>
+    /// With no kinds it records only the JIT's method and IL-to-native map events (and the rundown), for
+    /// <see cref="Lines"/>: the source lines of OS-sampled profiles under JIT.
+    /// </remarks>
     public static EventPipeRecording Start(IReadOnlyCollection<ProfileKind> kinds, int pid)
     {
-        if (kinds.Count == 0) throw new ArgumentException("At least one profile kind is required.", nameof(kinds));
         var inProcess = pid == Environment.ProcessId;
         if (!inProcess && kinds.Contains(ProfileKind.Heap))
             throw new NotSupportedException("The heap profile needs a full GC at the end of the recording, so it works only in-process.");
@@ -89,6 +92,12 @@ internal sealed class EventPipeRecording
             throw;
         }
     }
+
+    /// <summary>The source lines of the JIT code seen in the trace, set by <see cref="StopAsync"/>.</summary>
+    public SourceLines? Lines { get; private set; }
+
+    /// <summary>Recording only for <see cref="Lines"/>, no profile of its own.</summary>
+    public bool LinesOnly => _kinds.Length == 0;
 
     /// <summary>Stops the session and converts the trace. Returns one profile per requested kind.</summary>
     public async Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
@@ -128,13 +137,18 @@ internal sealed class EventPipeRecording
 
             return await Task.Run(() =>
             {
+                if (_kinds.Length == 0)
+                {
+                    Lines = new SourceLines(_nettrace);
+                    return (IReadOnlyDictionary<ProfileKind, ProfileBuilder>)new Dictionary<ProfileKind, ProfileBuilder>();
+                }
                 var nettraceBytes = new FileInfo(_nettrace).Length;
                 etlx = TraceLog.CreateFromEventPipeDataFile(_nettrace);
                 var tEtlx = _sw.Elapsed;
                 using var log = new TraceLog(etlx);
 
                 var result = new Dictionary<ProfileKind, ProfileBuilder>();
-                var lines = new SourceLines(_nettrace);
+                var lines = Lines = new SourceLines(_nettrace);
                 foreach (var kind in _kinds)
                     result[kind] = ProfileConverter.Convert(kind, log, lines);
                 var tConverted = _sw.Elapsed;

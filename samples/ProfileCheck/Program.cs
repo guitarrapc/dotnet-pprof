@@ -6,10 +6,10 @@ using DotNetPprof;
 // Each thread records its own CPU time (/proc/thread-self/stat: utime + stime, the kernel's accounting)
 // and its elapsed time; the profiles are written next to it, and expected.txt has the reference numbers.
 //
-//   ProfileCheck <out-dir> [--os-cpu] [--cpu-only] [--no-block]   (block needs kernel.perf_event_paranoid 1 or lower)
+//   ProfileCheck <out-dir> [--runtime-cpu] [--cpu-only] [--no-block]   (block needs kernel.perf_event_paranoid 1 or lower)
 var dir = args.Length > 0 ? args[0] : "out";
 Directory.CreateDirectory(dir);
-var osCpu = args.Contains("--os-cpu");
+var runtimeCpu = args.Contains("--runtime-cpu");
 var cpuOnly = args.Contains("--cpu-only");
 
 var results = new List<string>();
@@ -18,7 +18,7 @@ using (Pprof.Start(new()
     Cpu = Path.Combine(dir, "cpu.pb.gz"),
     Wall = cpuOnly ? null : Path.Combine(dir, "wall.pb.gz"),
     Block = cpuOnly || args.Contains("--no-block") ? null : Path.Combine(dir, "block.pb.gz"),
-    CpuSampler = osCpu ? CpuSampler.Os : CpuSampler.Auto,
+    CpuSampler = runtimeCpu ? CpuSampler.Runtime : CpuSampler.Auto,
 }))
 {
     var gate = new Lock();

@@ -1,4 +1,5 @@
 using System.Globalization;
+using DotNetPprof.Native.Sampling.Linux;
 
 namespace DotNetPprof.Native.Symbols;
 
@@ -6,6 +7,7 @@ namespace DotNetPprof.Native.Symbols;
 /// Resolves addresses of this process on Linux, in this order:
 /// <list type="number">
 /// <item>blocks registered with <see cref="NativeCode.Register"/> (a JIT of the app, memfd code);</item>
+/// <item>the .NET runtime's jitdump under JIT (JIT and ReadyToRun methods, see <see cref="ClrCodeMap"/>);</item>
 /// <item><c>/tmp/perf-&lt;pid&gt;.map</c> (written by other code generators, or by .NET with DOTNET_PerfMapEnabled=1);</item>
 /// <item>the ELF symbols of the mapped file, or of its separate debug file (NativeAOT's <c>.dbg</c>).</item>
 /// </list>
@@ -20,6 +22,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
     private readonly HashSet<CodeMapping> _used = [];
     private readonly HashSet<string> _notes = [];
     private readonly string _perfMapPath;
+    private readonly string? _jitDumpPath;
     private readonly string? _exe = MainExecutable();
     private SymbolTable? _generated;
 
@@ -30,8 +33,9 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         catch (Exception) { return null; }
     }
 
-    public LinuxSymbolizer(string? perfMapPath = null)
+    public LinuxSymbolizer(string? perfMapPath = null, string? jitDumpPath = null)
     {
+        _jitDumpPath = jitDumpPath;
         _perfMapPath = perfMapPath ?? $"/tmp/perf-{Environment.ProcessId}.map";
     }
 
@@ -83,7 +87,9 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         if (mapping is not null) _used.Add(mapping);
 
         if (_generated.TryFind(lookup, out var generatedName, out _))
-            return new ResolvedFrame(mapping, generatedName, generatedName);
+            return ClrNames.TryFormat(generatedName, out var function, out var systemName)
+                ? new ResolvedFrame(mapping, function, systemName, generatedName.EndsWith("[OptimizedTier1OSR]", StringComparison.Ordinal))
+                : new ResolvedFrame(mapping, generatedName, generatedName);
 
         if (mapping is null)
             return new ResolvedFrame(null, $"0x{address:x}", $"0x{address:x}");
@@ -102,6 +108,54 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         return new ResolvedFrame(mapping, label, label);
     }
 
+    public ulong? CallTarget(ulong returnAddress)
+    {
+        if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64)
+            return null;
+        _generated ??= LoadGenerated();
+        // Only calls made by generated code: native code is not decoded.
+        if (returnAddress == 0 || !_generated.TryFind(returnAddress - 1, out _, out _)) return null;
+        Span<byte> code = stackalloc byte[6];
+        if (returnAddress < 6 || !LinuxInterop.TryRead(returnAddress - 6, code)) return null;
+        ulong target;
+        if (code[0] == 0xFF && code[1] == 0x15) // call [rip+disp32]: the indirection cell of a JIT call
+        {
+            if (!ReadPointer(Rel(returnAddress, code[2..]), out target)) return null;
+        }
+        else if (code[1] == 0xE8) // call rel32
+            target = Rel(returnAddress, code[2..]);
+        else
+            return null;
+
+        // Through the runtime's stubs to the method: FixupPrecode starts with jmp [rip+disp32]; StubPrecode
+        // (mov r10, [rip+x]) and the call counting stub (mov rax, [rip+x]) reach one a few instructions in.
+        Span<byte> stub = stackalloc byte[24];
+        for (var hop = 0; hop < 4; hop++)
+        {
+            if (_generated.TryFind(target, out _, out var start)) return start;
+            if (!LinuxInterop.TryRead(target, stub)) return null;
+            var jmp = -1;
+            if (stub[0] == 0xFF && stub[1] == 0x25) jmp = 0;
+            else if ((stub[0] == 0x4C && stub[1] == 0x8B && stub[2] == 0x15) || (stub[0] == 0x48 && stub[1] == 0x8B && stub[2] == 0x05))
+                for (var i = 7; i + 6 <= stub.Length; i++)
+                    if (stub[i] == 0xFF && stub[i + 1] == 0x25) { jmp = i; break; }
+            if (jmp < 0 || !ReadPointer(Rel(target + (ulong)jmp + 6, stub[(jmp + 2)..]), out target)) return null;
+        }
+        return null;
+    }
+
+    private static ulong Rel(ulong next, ReadOnlySpan<byte> disp32) =>
+        next + (ulong)(long)System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(disp32);
+
+    private static bool ReadPointer(ulong address, out ulong value)
+    {
+        Span<byte> b = stackalloc byte[8];
+        value = 0;
+        if (!LinuxInterop.TryRead(address, b)) return false;
+        value = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(b);
+        return true;
+    }
+
     private CodeMapping? FindMapping(ulong address)
     {
         for (var i = _ordered.Count - 1; i >= 0; i--)
@@ -115,6 +169,12 @@ internal sealed class LinuxSymbolizer : ISymbolizer
     private SymbolTable LoadGenerated()
     {
         var entries = new List<(ulong, ulong, string)>();
+        if (_jitDumpPath is not null && File.Exists(_jitDumpPath))
+        {
+            var dumped = JitDump.Read(_jitDumpPath);
+            entries.AddRange(dumped);
+            _notes.Add($"{dumped.Count} names from the .NET jitdump");
+        }
         try
         {
             if (File.Exists(_perfMapPath))
@@ -160,7 +220,8 @@ internal sealed class LinuxSymbolizer : ISymbolizer
             debug = DebugCandidates(elf).Select(ElfFile.TryRead)
                 .FirstOrDefault(d => d is { HasFullSymbols: true } && (d.BuildId is null || elf.BuildId is null || d.BuildId == elf.BuildId));
             _debug[elf.Path] = debug;
-            if (debug is null && LooksLikeApp(elf.Path))
+            // Under JIT the executable is the app host: its symbols do not matter.
+            if (debug is null && LooksLikeApp(elf.Path) && !System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
                 _notes.Add($"no symbols for {Path.GetFileName(elf.Path)}: keep the .dbg file next to it (NativeAOT StripSymbols) or publish with -p:StripSymbols=false");
         }
         return debug?.Symbols ?? elf.Symbols;

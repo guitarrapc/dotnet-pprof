@@ -63,7 +63,7 @@ public class StringBuild { [Benchmark] public string Concat() { ... } }
 
 Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go tool pprof -diff_base a.pb.gz b.pb.gz`.
 
-**NativeAOT**: the same code works. Under NativeAOT the CPU profile is sampled by the OS (Linux `perf_event`), so it also shows code generated at run time (memfd) and native libraries, with an address per instruction. Under JIT, `CpuSampler = CpuSampler.Os` picks the same sampler. Details: [docs/native.md](docs/native.md).
+**NativeAOT**: the same code works. On Linux the CPU profile is sampled by the OS (`perf_event`) under JIT and NativeAOT: the real CPU time, also of code generated at run time (memfd) and native libraries, with an address per instruction. Elsewhere, or where perf_event is refused, the JIT CPU profile comes from the runtime's sampler and its comments say it is approximate. Details: [docs/native.md](docs/native.md).
 
 ## Docs
 
@@ -75,7 +75,7 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 
 ## Limitations
 
-- CPU is an approximation (threads running managed code), and time in P/Invoke is counted differently on Windows and Linux. `CpuSampler.Os` (the default under NativeAOT) samples the real CPU time of all code, on Linux only.
+- On Windows and macOS (and where perf_event is refused) the CPU profile is the runtime's approximation: threads running managed code, also while preempted, and time in P/Invoke is counted differently on Windows and Linux. On Linux the OS sampler gives the real CPU time of all code.
 - `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
 - Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL.
 - The overhead of recording on throughput is not measured yet.

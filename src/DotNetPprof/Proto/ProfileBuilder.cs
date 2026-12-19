@@ -94,11 +94,13 @@ public sealed class ProfileBuilder
     /// A new location at a machine address, for profiles of native code: pprof keeps the address, so
     /// -addresses and -disasm work. The caller deduplicates addresses. A mapping id of 0 means "unknown".
     /// </summary>
-    internal ulong AddressLocation(ulong mappingId, ulong address, string functionName, string systemName, string fileName)
+    internal ulong AddressLocation(ulong mappingId, ulong address, string functionName, string systemName, string fileName,
+        long line = 0, (string Name, string File)? inlined = null)
     {
         var fid = Function(functionName, fileName, systemName);
+        var inlinedFid = inlined is { } i ? Function(i.Name, i.File, null) : 0;
         var lid = (ulong)_locations.Count + 1;
-        _locations.Add((lid, fid, 0, 0, mappingId, address));
+        _locations.Add((lid, fid, line, inlinedFid, mappingId, address));
         return lid;
     }
 

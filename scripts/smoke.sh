@@ -134,15 +134,29 @@ if [ "$(uname -s)" = Linux ]; then
       near "block Sleep1000" "$(cum_ms "$work/check-out/block.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
       near "block WaitLock" "$(cum_ms "$work/check-out/block.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
     fi
-    # The same workload under JIT: wall and block must agree too. (The JIT cpu profile is the SampleProfiler's
-    # "running managed code", which also counts time a thread was preempted, so it is not compared to the kernel.)
+    # The same workload under JIT: the cpu profile is the OS sampler there too (CpuSampler.Auto), with the
+    # jitdump for names and the callers that the frame-pointer walk skips (OSR, frameless methods) put back.
     dotnet build "$root/samples/ProfileCheck" -c "$config" -p:PublishAot=false -o "$work/check-jit" --nologo -v q
     dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-jit-out" $([ -n "$block_args" ] || echo --no-block) >/dev/null
     cp "$work/check-jit-out/expected.txt" "$work/check-out/expected.txt"
+    near "jit cpu Spin1000" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
+    near "jit cpu HoldLock" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
+    go tool pprof -comments "$work/check-jit-out/cpu.pb.gz" | grep -q "sampled by the OS" \
+      || fail "jit cpu: not from the OS sampler: $(go tool pprof -comments "$work/check-jit-out/cpu.pb.gz")"
     near "jit wall Sleep1000" "$(cum_ms "$work/check-jit-out/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
     near "jit wall WaitLock" "$(cum_ms "$work/check-jit-out/wall.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
     if [ -n "$block_args" ]; then
       near "jit block Sleep1000" "$(cum_ms "$work/check-jit-out/block.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+      near "jit block WaitLock" "$(cum_ms "$work/check-jit-out/block.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
+    fi
+    # Where perf_event_open is refused (a container's default seccomp profile), the JIT cpu profile falls back
+    # to the runtime's sampler and says it is approximate.
+    if command -v cc >/dev/null; then
+      cc -o "$work/noperf_exec" "$root/scripts/noperf_exec.c"
+      "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf" --cpu-only --no-block >/dev/null
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "APPROXIMATE cpu" \
+        || fail "jit cpu without perf_event: no fallback note: $(go tool pprof -comments "$work/check-noperf/cpu.pb.gz")"
+      echo "ok: without perf_event the jit cpu profile falls back and says it is approximate"
     fi
     # Threads started after the profile are sampled too.
     go tool pprof -tags "$native" | grep -q ': worker$' || { go tool pprof -tags "$native"; fail "no samples of the worker threads"; }
