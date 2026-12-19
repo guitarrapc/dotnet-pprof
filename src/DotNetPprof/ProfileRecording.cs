@@ -30,6 +30,7 @@ internal sealed class ProfileRecording
     private readonly EventPipeRecording? _eventPipe;
     private readonly AotWallRecording? _aotWall;
     private readonly string? _cpuFallback;
+    private string? _linesMissing;
     private readonly SemaphoreSlim? _gate;
     private readonly DateTimeOffset _start;
     private readonly Stopwatch _sw;
@@ -42,6 +43,7 @@ internal sealed class ProfileRecording
         _eventPipe = parts.EventPipe;
         _aotWall = parts.AotWall;
         _cpuFallback = parts.CpuFallback;
+        _linesMissing = parts.LinesMissing;
         _gate = gate;
         _start = start;
         _sw = sw;
@@ -57,6 +59,8 @@ internal sealed class ProfileRecording
         public AotWallRecording? AotWall { get; set; }
         /// <summary>Why the CPU profile comes from the runtime's sampler although the OS one was wanted (CpuSampler.Auto).</summary>
         public string? CpuFallback { get; set; }
+        /// <summary>Why the OS-sampled profiles have no source lines of JIT code, when they have none.</summary>
+        public string? LinesMissing { get; set; }
 
         public void Abort()
         {
@@ -119,11 +123,19 @@ internal sealed class ProfileRecording
             var eventPipeKinds = distinct.Where(k => !parts.NativeKinds.Contains(k) && k != ProfileKind.Block).ToArray();
             // OS-sampled profiles under JIT take their source lines from the JIT's events: a session runs for them
             // too (with no kinds of its own if need be). Without it the profiles are still right, without lines.
-            if (eventPipeKinds.Length > 0) parts.EventPipe = EventPipeRecording.Start(eventPipeKinds, pid);
+            if (eventPipeKinds.Length > 0)
+            {
+                try { parts.EventPipe = EventPipeRecording.Start(eventPipeKinds, pid); }
+                catch (ProfilerUnavailableException e) when (parts.CpuFallback is not null)
+                {
+                    // Neither source works: say why for both, the OS one has the fix that needs no diagnostics port.
+                    throw new ProfilerUnavailableException($"{e.Message.TrimEnd('.')}. The OS sampler cannot be used either: {parts.CpuFallback}", e);
+                }
+            }
             else if (parts.Native is not null)
             {
                 try { parts.EventPipe = EventPipeRecording.Start([], pid); }
-                catch (ProfilerUnavailableException) { }
+                catch (ProfilerUnavailableException e) { parts.LinesMissing = e.Message; }
             }
         }, cpuFallback: fallback, allowCpuFallback: cpuSampler == CpuSampler.Auto);
     }
@@ -234,7 +246,7 @@ internal sealed class ProfileRecording
             if (_eventPipe is not null)
             {
                 try { eventPipeProfiles = await _eventPipe.StopAsync().ConfigureAwait(false); }
-                catch (Exception) when (_eventPipe.LinesOnly) { } // only the source lines are missing then
+                catch (Exception e) when (_eventPipe.LinesOnly) { _linesMissing = e.Message; } // only the source lines are missing then
                 catch (Exception e) { error ??= e; }
             }
             if (nativeStopped)
@@ -247,6 +259,8 @@ internal sealed class ProfileRecording
                         {
                             var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines)).ConfigureAwait(false);
                             profile.SetTime(_start, nativeElapsed);
+                            if (_linesMissing is not null)
+                                profile.AddComment("dotnet-pprof: no source lines for JIT code: " + _linesMissing);
                             result[kind] = profile;
                         }
                         catch (Exception e) { error ??= e; }

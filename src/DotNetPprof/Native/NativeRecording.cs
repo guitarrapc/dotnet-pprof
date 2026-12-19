@@ -46,7 +46,7 @@ internal sealed class NativeRecording
                 ? "the OS CPU sampler (used under NativeAOT) is available on Linux only for now (perf_event); Windows and macOS are planned."
                 : "the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
         var jit = RuntimeFeature.IsDynamicCodeSupported;
-        if (jit) ClrCodeMap.Acquire();
+        if (jit) ClrCodeMap.Acquire(); // names of managed code; throws when they cannot be had
         NativeCode.Retain();
         return new NativeRecording(new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null), jit);
     }
