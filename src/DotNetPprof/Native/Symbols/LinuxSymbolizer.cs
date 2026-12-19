@@ -110,44 +110,56 @@ internal sealed class LinuxSymbolizer : ISymbolizer
 
     public ulong? CallTarget(ulong returnAddress)
     {
-        if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64)
+        var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
+        if (arch is not (System.Runtime.InteropServices.Architecture.X64 or System.Runtime.InteropServices.Architecture.Arm64))
             return null;
         _generated ??= LoadGenerated();
         // Only calls made by generated code: native code is not decoded.
         if (returnAddress == 0 || !_generated.TryFind(returnAddress - 1, out _, out _)) return null;
-        Span<byte> code = stackalloc byte[6];
-        if (returnAddress < 6 || !LinuxInterop.TryRead(returnAddress - 6, code)) return null;
-        ulong target;
-        if (code[0] == 0xFF && code[1] == 0x15) // call [rip+disp32]: the indirection cell of a JIT call
-        {
-            if (!ReadPointer(Rel(returnAddress, code[2..]), out target)) return null;
-        }
-        else if (code[1] == 0xE8) // call rel32
-            target = Rel(returnAddress, code[2..]);
-        else
-            return null;
+        var target = arch == System.Runtime.InteropServices.Architecture.X64 ? X64CallTarget(returnAddress) : Arm64.CallTarget(returnAddress);
+        if (target is not { } t) return null;
 
-        // Through the runtime's stubs to the method: FixupPrecode starts with jmp [rip+disp32]; StubPrecode
-        // (mov r10, [rip+x]) and the call counting stub (mov rax, [rip+x]) reach one a few instructions in.
-        Span<byte> stub = stackalloc byte[24];
+        // Through the runtime's stubs (precode, call counting) to the method.
         for (var hop = 0; hop < 4; hop++)
         {
-            if (_generated.TryFind(target, out _, out var start)) return start;
-            if (!LinuxInterop.TryRead(target, stub)) return null;
-            var jmp = -1;
-            if (stub[0] == 0xFF && stub[1] == 0x25) jmp = 0;
-            else if ((stub[0] == 0x4C && stub[1] == 0x8B && stub[2] == 0x15) || (stub[0] == 0x48 && stub[1] == 0x8B && stub[2] == 0x05))
-                for (var i = 7; i + 6 <= stub.Length; i++)
-                    if (stub[i] == 0xFF && stub[i + 1] == 0x25) { jmp = i; break; }
-            if (jmp < 0 || !ReadPointer(Rel(target + (ulong)jmp + 6, stub[(jmp + 2)..]), out target)) return null;
+            if (_generated.TryFind(t, out _, out var start)) return start;
+            var next = arch == System.Runtime.InteropServices.Architecture.X64 ? X64StubTarget(t) : Arm64.StubTarget(t);
+            if (next is not { } n) return null;
+            t = n;
         }
         return null;
+    }
+
+    private static ulong? X64CallTarget(ulong returnAddress)
+    {
+        Span<byte> code = stackalloc byte[6];
+        if (returnAddress < 6 || !LinuxInterop.TryRead(returnAddress - 6, code)) return null;
+        if (code[0] == 0xFF && code[1] == 0x15) // call [rip+disp32]: the indirection cell of a JIT call
+            return ReadPointer(Rel(returnAddress, code[2..]), out var target) ? target : null;
+        if (code[1] == 0xE8) // call rel32
+            return Rel(returnAddress, code[2..]);
+        return null;
+    }
+
+    // FixupPrecode starts with jmp [rip+disp32]; StubPrecode (mov r10, [rip+x]) and the call counting stub
+    // (mov rax, [rip+x]) reach one a few instructions in.
+    private static ulong? X64StubTarget(ulong stubAddress)
+    {
+        Span<byte> stub = stackalloc byte[24];
+        if (!LinuxInterop.TryRead(stubAddress, stub)) return null;
+        var jmp = -1;
+        if (stub[0] == 0xFF && stub[1] == 0x25) jmp = 0;
+        else if ((stub[0] == 0x4C && stub[1] == 0x8B && stub[2] == 0x15) || (stub[0] == 0x48 && stub[1] == 0x8B && stub[2] == 0x05))
+            for (var i = 7; i + 6 <= stub.Length; i++)
+                if (stub[i] == 0xFF && stub[i + 1] == 0x25) { jmp = i; break; }
+        if (jmp < 0) return null;
+        return ReadPointer(Rel(stubAddress + (ulong)jmp + 6, stub[(jmp + 2)..]), out var target) ? target : null;
     }
 
     private static ulong Rel(ulong next, ReadOnlySpan<byte> disp32) =>
         next + (ulong)(long)System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(disp32);
 
-    private static bool ReadPointer(ulong address, out ulong value)
+    internal static bool ReadPointer(ulong address, out ulong value)
     {
         Span<byte> b = stackalloc byte[8];
         value = 0;

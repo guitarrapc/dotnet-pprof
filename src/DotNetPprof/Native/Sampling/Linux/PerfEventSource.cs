@@ -41,6 +41,12 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong PERF_COUNT_SW_TASK_CLOCK = 1;
     private const ulong PERF_COUNT_SW_CONTEXT_SWITCHES = 3;
     private const ulong PERF_SAMPLE_TIME = 1UL << 2;
+    private const ulong PERF_SAMPLE_REGS_USER = 1UL << 12;
+    // arm64 perf registers: x0..x30 are bits 0..30; x30 is the link register.
+    private const ulong Arm64LinkRegister = 1UL << 30;
+    // On arm64 a leaf function that saves no frame record keeps its return address in x30 only, and the
+    // frame-record walk skips its caller: take x30 with each sample.
+    private static readonly bool SampleLinkRegister = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
     private const ulong FlagSampleIdAll = 1UL << 18;
     private const ulong FlagContextSwitch = 1UL << 26;
     private const ulong FlagUseClockId = 1UL << 25;
@@ -241,7 +247,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // in VMs and containers without a hardware PMU, and its period is in nanoseconds.
             *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
             *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
-            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN; // sample_type
+            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
             // User space only: kernel.perf_event_paranoid 2 (the usual default) allows that for our own threads.
             *(ulong*)(attr + 40) = FlagInherit | FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel;
         }
@@ -251,13 +257,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // with timestamps that tell when it runs again and whether it was preempted.
             *(ulong*)(attr + 8) = PERF_COUNT_SW_CONTEXT_SWITCHES;
             *(ulong*)(attr + 16) = 1;
-            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN;
+            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN | RegsUser;
             // The switch is in the kernel, so the kernel cannot be excluded; its frames are left out of the chain.
             *(ulong*)(attr + 40) = FlagInherit | FlagExcludeHv | FlagExcludeCallchainKernel | FlagContextSwitch | FlagSampleIdAll | FlagUseClockId;
             // CLOCK_MONOTONIC, the clock of Stopwatch on Linux: the reader can tell which records are surely all in.
             *(int*)(attr + 92) = CLOCK_MONOTONIC;
         }
         *(uint*)(attr + 48) = 0; // wakeup_events: we poll
+        if (SampleLinkRegister) *(ulong*)(attr + 80) = Arm64LinkRegister; // sample_regs_user
 
         var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
         if (fd >= 0) return fd;
@@ -344,6 +351,22 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         });
     }
 
+    private static ulong RegsUser => SampleLinkRegister ? PERF_SAMPLE_REGS_USER : 0;
+
+    /// <summary>
+    /// After the call chain, with REGS_USER (arm64): u64 abi; u64 x30 if abi is not 0. Appends x30, tagged, so the
+    /// converter can put the caller of a leaf without a frame record back.
+    /// </summary>
+    private int AppendLinkRegister(ReadOnlySpan<byte> rest, int n)
+    {
+        if (!SampleLinkRegister || n == 0 || n == _stackScratch.Length || rest.Length < 16) return n;
+        if (MemoryMarshal.Read<ulong>(rest) == 0) return n; // PERF_SAMPLE_REGS_ABI_NONE: no user registers
+        var lr = MemoryMarshal.Read<ulong>(rest[8..]);
+        if (lr == 0 || lr >= PERF_CONTEXT_MAX) return n;
+        _stackScratch[n++] = lr | SampleSet.LinkRegisterTag;
+        return n;
+    }
+
     // PERF_RECORD_SAMPLE with IP | TID | CALLCHAIN: u64 ip; u32 pid, tid; u64 nr; u64 ips[nr].
     private void ParseSample(ReadOnlySpan<byte> body)
     {
@@ -363,6 +386,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             _stackScratch[n++] = addr;
         }
         if (n == 0) _stackScratch[n++] = ip;
+        n = AppendLinkRegister(body[(24 + (int)nr * 8)..], n);
         _set.Add(tid, _stackScratch.AsSpan(0, n));
     }
 
@@ -385,6 +409,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             if (n == _stackScratch.Length) break;
             _stackScratch[n++] = addr;
         }
+        n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
         // No user frames (the thread was in the kernel only): still a switch, but nothing to attribute it to.
         _switches.Add((time, SwitchKind.OutSample, tid, n == 0 ? null : _stackScratch.AsSpan(0, n).ToArray()));
     }
