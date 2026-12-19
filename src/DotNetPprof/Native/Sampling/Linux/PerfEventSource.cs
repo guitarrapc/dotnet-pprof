@@ -73,6 +73,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private readonly PerfMode _mode;
     // OffCpu: the stack of the switch-out of each thread, until it runs again.
     private readonly Dictionary<int, (ulong Time, ulong[] Stack)> _offCpu = new();
+    // OffCpu: the same, preempted switches included, for the wall profile's off-CPU part (null when not asked).
+    private readonly Dictionary<int, (ulong Time, ulong[] Stack)>? _offAll;
+    private readonly SampleSet? _offAllSet;
     private readonly int _dataPages;
     private readonly Action? _onRescan;
     private readonly Dictionary<int, RingBuffer> _buffers = new(); // by CPU
@@ -90,8 +93,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <param name="dataPages">Ring buffer pages per thread, a power of two.</param>
     /// <param name="onRescan">Called on the reader thread at every scan for new threads (the symbolizer looks at the mappings then).</param>
     /// <param name="mode">CPU samples, or off-CPU (context switch) samples.</param>
-    public PerfEventSource(long periodNanos, int dataPages, Action? onRescan, PerfMode mode = PerfMode.Cpu)
+    /// <param name="withPreempted">OffCpu: also record every off-CPU interval, preempted ones included, in <see cref="AllOffCpu"/>.</param>
+    public PerfEventSource(long periodNanos, int dataPages, Action? onRescan, PerfMode mode = PerfMode.Cpu, bool withPreempted = false)
     {
+        if (withPreempted && mode == PerfMode.OffCpu)
+        {
+            _offAll = new();
+            _offAllSet = new SampleSet { PeriodNanos = 1 };
+        }
         _mode = mode;
         if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("perf_event_open is Linux only.");
         if (dataPages <= 0 || (dataPages & (dataPages - 1)) != 0)
@@ -118,8 +127,16 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     {
         _stopping = true;
         _reader?.Join();
+        if (_offAllSet is not null)
+            foreach (var (tid, name) in _set.ThreadNames) _offAllSet.NameThread(tid, name);
         return _set;
     }
+
+    /// <summary>
+    /// With <c>withPreempted</c>: every interval a thread spent off the CPU, blocked or preempted (waiting for a
+    /// core), with its stack. The off-CPU half of the wall profile. Valid after <see cref="Stop"/>.
+    /// </summary>
+    public SampleSet? AllOffCpu => _offAllSet;
 
     public void Dispose()
     {
@@ -461,15 +478,25 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             switch (kind)
             {
                 case SwitchKind.OutSample:
-                    if (stack is not null) _offCpu[tid] = (time, stack);
-                    else _offCpu.Remove(tid);
+                    if (stack is not null)
+                    {
+                        _offCpu[tid] = (time, stack);
+                        if (_offAll is not null) _offAll[tid] = (time, stack);
+                    }
+                    else
+                    {
+                        _offCpu.Remove(tid);
+                        _offAll?.Remove(tid);
+                    }
                     break;
                 case SwitchKind.OutPreempted:
-                    _offCpu.Remove(tid); // it wanted to run: that time is not blocking
+                    _offCpu.Remove(tid); // it wanted to run: that time is not blocking (but it is wall time)
                     break;
                 case SwitchKind.In:
                     if (_offCpu.Remove(tid, out var off) && time >= off.Time)
                         _set.Add(tid, off.Stack, (long)(time - off.Time));
+                    if (_offAll is not null && _offAll.Remove(tid, out var all) && time >= all.Time)
+                        _offAllSet!.Add(tid, all.Stack, (long)(time - all.Time));
                     break;
             }
         }
@@ -484,6 +511,10 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         foreach (var (tid, off) in _offCpu)
             if (_lastTime > off.Time) _set.Add(tid, off.Stack, (long)(_lastTime - off.Time));
         _offCpu.Clear();
+        if (_offAll is null) return;
+        foreach (var (tid, off) in _offAll)
+            if (_lastTime > off.Time) _offAllSet!.Add(tid, off.Stack, (long)(_lastTime - off.Time));
+        _offAll.Clear();
     }
 
     private void CloseAll()

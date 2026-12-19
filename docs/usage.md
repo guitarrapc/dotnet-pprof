@@ -138,7 +138,7 @@ Showing top 6 nodes out of 44
 | Endpoint | What | Default `seconds` |
 |---|---|---|
 | `/debug/pprof/profile` | CPU (threads running managed code) | 30 |
-| `/debug/pprof/wall` | Wall clock (all managed threads, also waiting ones) | 30 |
+| `/debug/pprof/wall` | Wall clock (also waiting threads; on Linux from the OS, see [native.md](native.md)) | 30 |
 | `/debug/pprof/allocs` | Allocations, with the type as the leaf frame `[alloc] TypeName` | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | 10 |
 | `/debug/pprof/heap` | Live heap: allocations of the recording still alive at its end, after a full GC | 30 |

@@ -30,12 +30,15 @@ What a recording costs the app it profiles. Two tools:
 | JIT block, before / after | 0% / 0% | 13.7 MB / 0.27 MB | 28.4 MB / 13.1 MB |
 | AOT cpu, before / after (8.7 s) | 2.9% / 2.2% | 11.2 MB / 0.20 MB | 16.2 MB / 7.3 MB |
 | AOT block, before / after (8.7 s) | 0% / 1.3% | 8.6 MB / 0.17 MB | 15.6 MB / 7.1 MB |
-| JIT wall (runtime SampleProfiler) | 22% | ~0 | 88 MB (TraceEvent) |
-| AOT wall (runtime SampleProfiler) | 42% | 2.7 MB | 37 MB |
+| JIT wall, before (runtime SampleProfiler) / after (OS) | 22% / 2.7% | ~0 / 0.34 MB | 88 MB / 12 MB |
+| AOT wall, before (runtime SampleProfiler) / after (OS) | 42% / 5.5% | 2.7 MB / 0.46 MB | 37 MB / 7.7 MB |
+| JIT cpu+wall+block, before / after | 26% / 1% | 44 MB / 0.33 MB | 140 MB / 15 MB |
+| AOT cpu+wall+block, before / after | 103% / 2.6% | 56 MB / 0.45 MB | 76 MB / 8.5 MB |
 
-The CPU profile's remaining cost is the kernel's sampling (an interrupt and a frame-pointer walk per
-millisecond of CPU time). The wall profile's cost is the runtime's SampleProfiler, which suspends every
-thread each millisecond; it is not in dotnet-pprof's code.
+The OS samplers' remaining cost is the kernel's sampling (an interrupt and a frame-pointer walk per
+millisecond of CPU time, a record per context switch). The runtime's SampleProfiler, the wall profile's
+source before (and still where perf_event refuses context switches), suspends every thread each
+millisecond; together with block it also made each suspension a context switch to record.
 
 Micro benchmarks (BenchmarkDotNet, ShortRun):
 

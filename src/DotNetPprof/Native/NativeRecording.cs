@@ -7,88 +7,115 @@ using DotNetPprof.Proto;
 namespace DotNetPprof.Native;
 
 /// <summary>
-/// A profile sampled by the operating system: the CPU profile under NativeAOT (and under JIT with
-/// <see cref="CpuSampler.Os"/>), and the block (off-CPU) profile everywhere. Only the sampler is OS specific
-/// (<see cref="ISampleSource"/>); Linux has perf_event today, Windows and macOS can add theirs beside it.
+/// The profiles sampled by the operating system: the CPU profile (on-CPU samples), the block profile (off-CPU
+/// intervals from context switches), and the wall profile (both, preempted intervals included). One recording
+/// shares its samplers between the kinds: the wall profile adds no sampler to the CPU and block ones.
+/// Only the sampler is OS specific (<see cref="ISampleSource"/>); Linux has perf_event today.
 /// </summary>
 internal sealed class NativeRecording
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(1); // the same period as SampleProfiler
     private const int BufferPages = 32; // 128 KB per CPU with 4 KB pages (one buffer per CPU, shared by all threads)
 
-    private readonly ISampleSource _source;
-    private readonly ISymbolizer _symbolizer;
-    private readonly PerfMode _mode;
+    public const string OsWallComment =
+        "dotnet-pprof: wall clock from the OS (Linux perf_event): on-CPU samples of the task clock, and every interval a thread was " +
+        "off the CPU (blocked or preempted) from context switches. A thread that stays blocked for the whole recording is not seen.";
 
+    private readonly LinuxSymbolizer _symbolizer;
     private readonly bool _codeMap;
+    private PerfEventSource? _cpu;
+    private PerfEventSource? _switches;
+    private bool _wall;
+    private SampleSet? _cpuSamples;
+    private SampleSet? _offCpuSamples;
 
-    private NativeRecording(ISampleSource source, ISymbolizer symbolizer, PerfMode mode, bool codeMap)
+    private NativeRecording(LinuxSymbolizer symbolizer, bool codeMap)
     {
-        _codeMap = codeMap;
-        _source = source;
         _symbolizer = symbolizer;
-        _mode = mode;
+        _codeMap = codeMap;
     }
 
-    /// <summary>Starts sampling every thread of this process. Throws <see cref="ProfilerUnavailableException"/> with the fix when the OS refuses.</summary>
-    public static NativeRecording Start(PerfMode mode)
+    /// <summary>A recording with no sampler yet: <see cref="StartCpu"/> and <see cref="StartSwitches"/> add them.</summary>
+    public static NativeRecording Create(bool cpu)
     {
         if (!OperatingSystem.IsLinux())
-            throw new ProfilerUnavailableException(mode == PerfMode.Cpu
+            throw new ProfilerUnavailableException(cpu
                 ? "the OS CPU sampler (used under NativeAOT) is available on Linux only for now (perf_event); Windows and macOS are planned."
                 : "the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
         var jit = RuntimeFeature.IsDynamicCodeSupported;
         if (jit) ClrCodeMap.Acquire();
-        try
-        {
-            var symbolizer = new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null);
-            var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, symbolizer.Snapshot, mode);
-            source.Start();
-            return new NativeRecording(source, symbolizer, mode, jit);
-        }
-        catch
-        {
-            if (jit) ClrCodeMap.Release();
-            throw;
-        }
+        return new NativeRecording(new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null), jit);
     }
 
-    private SampleSet? _samples;
+    public bool HasCpu => _cpu is not null;
+    public bool HasSwitches => _switches is not null;
 
-    /// <summary>Stops sampling; <see cref="Convert"/> makes the profile.</summary>
+    // Both samplers' reader threads look at the mappings: one at a time.
+    private void Snapshot()
+    {
+        lock (_symbolizer) _symbolizer.Snapshot();
+    }
+
+    /// <summary>Starts the on-CPU sampler. Throws <see cref="ProfilerUnavailableException"/> with the fix when the OS refuses.</summary>
+    public void StartCpu()
+    {
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu);
+        source.Start();
+        _cpu = source;
+    }
+
+    /// <summary>Starts the context-switch sampler; <paramref name="wall"/> also keeps the preempted intervals, for the wall profile.</summary>
+    public void StartSwitches(bool wall)
+    {
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall);
+        source.Start();
+        _switches = source;
+        _wall = wall;
+    }
+
+    /// <summary>Whether this recording makes the wall profile (both samplers run, with the preempted intervals).</summary>
+    public bool HasWall => _wall && _cpu is not null;
+
+    /// <summary>Stops sampling; <see cref="Convert"/> makes the profiles.</summary>
     public void StopSampling()
     {
-        try { _samples = _source.Stop(); }
-        finally { _source.Dispose(); }
-    }
-
-    /// <summary>The profile of what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).</summary>
-    public ProfileBuilder Convert(SourceLines? lines)
-    {
         try
         {
-            var samples = _samples ?? throw new InvalidOperationException("Sampling is not stopped.");
-            return _mode == PerfMode.Cpu
-                ? NativeProfileConverter.Convert(samples, _symbolizer, lines: lines)
-                : NativeProfileConverter.Convert(samples, _symbolizer, "delay",
-                    "dotnet-pprof: off-CPU (block), Linux perf_event context switches: where a thread left the CPU without being preempted, and for how long",
-                    countType: "contentions", lines: lines);
+            _cpuSamples = _cpu?.Stop();
+            _offCpuSamples = _switches?.Stop();
         }
         finally
         {
-            Dispose();
+            _cpu?.Dispose();
+            _switches?.Dispose();
         }
     }
 
-    /// <summary>Stops without a profile, when the start of another part failed.</summary>
-    public void Abort() => Dispose();
+    /// <summary>The profile of one kind from what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).</summary>
+    public ProfileBuilder Convert(ProfileKind kind, SourceLines? lines)
+    {
+        if (_cpu is not null && _cpuSamples is null && _switches is not null && _offCpuSamples is null)
+            throw new InvalidOperationException("Sampling is not stopped.");
+        return kind switch
+        {
+            ProfileKind.Cpu => NativeProfileConverter.Convert(_cpuSamples!, _symbolizer, lines: lines),
+            ProfileKind.Block => NativeProfileConverter.Convert(_offCpuSamples!, _symbolizer, "delay",
+                "dotnet-pprof: off-CPU (block), Linux perf_event context switches: where a thread left the CPU without being preempted, and for how long",
+                countType: "contentions", lines: lines),
+            ProfileKind.Wall => NativeProfileConverter.Convert(
+                [(_cpuSamples!, "running"), (_switches!.AllOffCpu!, "off-cpu")], _symbolizer, "wall", OsWallComment, lines: lines),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+        };
+    }
 
     private int _disposed;
 
-    private void Dispose()
+    /// <summary>Stops and releases everything, profiles converted or not.</summary>
+    public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _source.Dispose();
+        _cpu?.Dispose();
+        _switches?.Dispose();
         if (_codeMap) ClrCodeMap.Release();
     }
 }
