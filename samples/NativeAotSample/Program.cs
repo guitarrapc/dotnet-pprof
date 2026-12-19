@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using DotNetPprof.Native;
+using DotNetPprof;
 
 // Native CPU profile: the OS samples every thread, so NativeAOT code, code generated at run time
 // (here: two blocks of x86-64 code in memfd, like a JIT of the app) and native libraries all show up.

@@ -1,8 +1,8 @@
 name: Release
 
 # A v* tag (v0.1.0, v0.2.0-preview.1) runs the smoke test, packs the NuGet packages DotNetPprof,
-# DotNetPprof.AspNetCore, DotNetPprof.BenchmarkDotNet and DotNetPprof.Native with the tag's version,
-# publishes them as the tag's GitHub Release, and stages them on nuget.org, where a person promotes them.
+# DotNetPprof.AspNetCore and DotNetPprof.BenchmarkDotNet with the tag's version, publishes them as
+# the tag's GitHub Release, and stages them on nuget.org, where a person promotes them.
 # A pull request that changes this workflow or the package settings builds and packs without
 # releasing anything.
 on:
@@ -66,7 +66,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          for project in src/DotNetPprof src/DotNetPprof.AspNetCore src/DotNetPprof.BenchmarkDotNet src/DotNetPprof.Native; do
+          for project in src/DotNetPprof src/DotNetPprof.AspNetCore src/DotNetPprof.BenchmarkDotNet; do
             dotnet pack "$project" -c Release -p:Version="$VERSION" -o nupkg
           done
           ls -l nupkg
@@ -104,7 +104,7 @@ jobs:
   # trades the job's OIDC token for a short-lived key under the trusted publishing policy for
   # this workflow (release.yaml), for the nuget.org account in the SYNCED_NUGET_USER secret.
   # DotNetPprof.AspNetCore and DotNetPprof.BenchmarkDotNet depend on DotNetPprof: promote the
-  # whole group (or DotNetPprof first). DotNetPprof.Native depends on nothing.
+  # whole group (or DotNetPprof first).
   nuget:
     if: ${{ github.ref_type == 'tag' }}
     needs: build
@@ -144,5 +144,4 @@ jobs:
           stage DotNetPprof
           stage DotNetPprof.AspNetCore
           stage DotNetPprof.BenchmarkDotNet
-          stage DotNetPprof.Native
           echo "::notice::Staged on nuget.org in the group $group: promote it there to publish"

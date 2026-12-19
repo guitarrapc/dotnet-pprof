@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\DotNetPprof.Native\DotNetPprof.Native.csproj" />
+    <ProjectReference Include="..\..\src\DotNetPprof\DotNetPprof.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

@@ -69,7 +69,7 @@ Sample: [samples/Benchmarks](../samples/Benchmarks/Program.cs)
 ## Native CPU profiles (NativeAOT, Linux)
 
 ```csharp
-using var _ = NativePprof.StartCpuProfile("cpu.pb.gz"); // package DotNetPprof.Native
+using var _ = NativePprof.StartCpuProfile("cpu.pb.gz"); // same DotNetPprof package
 ```
 
 The OS samples every thread with `perf_event_open`: AOT-compiled methods, code generated at run time (memfd) and native libraries all show up, and every frame keeps its address (`go tool pprof -addresses`). Linux only, call stacks by frame pointers. See [native.md](native.md).

@@ -3,7 +3,7 @@ using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
 using DotNetPprof.Native.Symbols;
 
-namespace DotNetPprof.Native;
+namespace DotNetPprof;
 
 /// <summary>Options of a native CPU profile.</summary>
 public sealed class NativePprofOptions

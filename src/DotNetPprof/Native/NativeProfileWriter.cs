@@ -3,7 +3,7 @@ using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Symbols;
 using DotNetPprof.Proto;
 
-namespace DotNetPprof.Native;
+namespace DotNetPprof;
 
 /// <summary>
 /// Writes a pprof CPU profile from raw samples and a symbolizer. Shared by every OS.

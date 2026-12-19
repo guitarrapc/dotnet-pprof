@@ -10,7 +10,6 @@
   <Folder Name="/src/">
     <Project Path="src/DotNetPprof.AspNetCore/DotNetPprof.AspNetCore.csproj" />
     <Project Path="src/DotNetPprof.BenchmarkDotNet/DotNetPprof.BenchmarkDotNet.csproj" />
-    <Project Path="src/DotNetPprof.Native/DotNetPprof.Native.csproj" />
     <Project Path="src/DotNetPprof/DotNetPprof.csproj" />
   </Folder>
 </Solution>

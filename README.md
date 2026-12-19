@@ -23,7 +23,6 @@ The flame graph and the call graph above are `go tool pprof -http=:` on a 5 seco
 dotnet add package DotNetPprof
 dotnet add package DotNetPprof.AspNetCore
 dotnet add package DotNetPprof.BenchmarkDotNet
-dotnet add package DotNetPprof.Native   # NativeAOT / native code, Linux
 ```
 
 **Console app** (like `runtime/pprof`): the files are written when the `using` ends.
@@ -66,7 +65,7 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 **NativeAOT and native code** (Linux, `perf_event`): the OS samples every thread, so the profile also shows AOT-compiled methods, code generated at run time (memfd) and native libraries, with an address per instruction.
 
 ```csharp
-using var _ = NativePprof.StartCpuProfile("cpu.pb.gz"); // package DotNetPprof.Native
+using var _ = NativePprof.StartCpuProfile("cpu.pb.gz"); // same DotNetPprof package
 ```
 
 Details: [docs/native.md](docs/native.md).
@@ -81,9 +80,10 @@ Details: [docs/native.md](docs/native.md).
 
 ## Limitations
 
-- CPU is an approximation (threads running managed code), and time in P/Invoke is counted differently on Windows and Linux. `DotNetPprof.Native` samples real CPU time of all code, on Linux only.
+- CPU is an approximation (threads running managed code), and time in P/Invoke is counted differently on Windows and Linux. `NativePprof` samples real CPU time of all code, on Linux only.
 - `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
 - Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL.
 - The overhead of recording on throughput is not measured yet.
+- In a NativeAOT app only `NativePprof` (Linux) works for now; `Pprof.Start` and the endpoints refuse to start there.
 
 Details: [docs/reference.md](docs/reference.md#known-limitations).

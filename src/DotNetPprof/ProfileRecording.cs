@@ -62,6 +62,14 @@ internal sealed class ProfileRecording
     public static ProfileRecording Start(IReadOnlyCollection<ProfileKind> kinds, int? processId = null)
     {
         if (kinds.Count == 0) throw new ArgumentException("At least one profile kind is required.", nameof(kinds));
+        if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+        {
+            // NativeAOT: the trace is converted with TraceEvent's TraceLog, which needs reflection that AOT removes,
+            // and the AOT runtime gives no method names (no rundown). Fail at the start, not after the recording.
+            const string message = "the EventPipe profiles (cpu, wall, allocs, mutex, heap) do not work in a NativeAOT app yet. " +
+                "For CPU, use NativePprof.StartCpuProfile (Linux, perf_event).";
+            throw new ProfilerUnavailableException(message, new PlatformNotSupportedException(message));
+        }
         var pid = processId ?? Environment.ProcessId;
         var gate = pid == Environment.ProcessId ? Gate : null;
         if (gate is null && kinds.Contains(ProfileKind.Heap))

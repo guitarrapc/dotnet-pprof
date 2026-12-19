@@ -1,18 +1,18 @@
 # Native CPU profiles (NativeAOT, Linux)
 
-`DotNetPprof.Native` records CPU profiles with the operating system's sampler instead of the .NET runtime's.
+`NativePprof` (in the `DotNetPprof` package) records CPU profiles with the operating system's sampler instead of the .NET runtime's.
 It is for the cases the EventPipe profiles cannot cover:
 
-- **NativeAOT apps.** No EventPipe session and no TraceEvent: the package is trimming and AOT safe, and the profile shows the AOT-compiled code, not a JIT run of it.
+- **NativeAOT apps.** No EventPipe session and no TraceEvent on this path, so an AOT app that uses only `NativePprof` publishes without trim or AOT warnings (TraceEvent is trimmed away), and the profile shows the AOT-compiled code, not a JIT run of it. The EventPipe profiles (`Pprof.Start`, `MapPprof`, the BenchmarkDotNet diagnoser) do not work under NativeAOT yet: they throw `ProfilerUnavailableException` at the start.
 - **Code generated at run time** (a dynamic recompiler, code in `memfd` or anonymous memory), and **native libraries** (OpenSSL, libc, your own `.so`). EventPipe's SampleProfiler only sees threads while they run managed code.
 - **Instruction level.** Every frame keeps its address, so `-addresses` and `-disasm` show where in a method the time goes.
 
 ```bash
-dotnet add package DotNetPprof.Native
+dotnet add package DotNetPprof
 ```
 
 ```csharp
-using DotNetPprof.Native;
+using DotNetPprof;
 
 using var _ = NativePprof.StartCpuProfile("cpu.pb.gz");
 ```

@@ -1,4 +1,4 @@
-namespace DotNetPprof.Native;
+namespace DotNetPprof;
 
 /// <summary>
 /// Names for machine code that the app generates at run time (a JIT of its own, code in memfd or in
