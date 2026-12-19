@@ -29,6 +29,9 @@ internal sealed class ProfileRecording
     private readonly HashSet<ProfileKind> _nativeKinds;
     private readonly EventPipeRecording? _eventPipe;
     private readonly AotWallRecording? _aotWall;
+
+    /// <summary>Where OS-sampled profiles save the machine code of functions without a file (<see cref="PprofOptions.CodeDirectory"/>).</summary>
+    internal string? CodeDirectory { get; set; }
     private readonly string? _cpuFallback;
     private string? _linesMissing;
     private readonly SemaphoreSlim? _gate;
@@ -257,7 +260,7 @@ internal sealed class ProfileRecording
                     {
                         try
                         {
-                            var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines)).ConfigureAwait(false);
+                            var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines, CodeDirectory)).ConfigureAwait(false);
                             profile.SetTime(_start, nativeElapsed);
                             if (_linesMissing is not null)
                                 profile.AddComment("dotnet-pprof: no source lines for JIT code: " + _linesMissing);
@@ -277,7 +280,7 @@ internal sealed class ProfileRecording
             }
             if (_aotWall is not null)
             {
-                var wall = await _aotWall.StopAsync().ConfigureAwait(false);
+                var wall = await _aotWall.StopAsync(CodeDirectory).ConfigureAwait(false);
                 wall.SetTime(_start, _sw.Elapsed);
                 result[ProfileKind.Wall] = wall;
             }

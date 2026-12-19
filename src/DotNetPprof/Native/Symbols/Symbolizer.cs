@@ -19,8 +19,13 @@ internal sealed class CodeMapping
 /// <param name="Osr">A .NET OSR method (JIT): it runs on the frame of its tier-0 version, which the walk shows above it.</param>
 /// <param name="SourceFile">The source file from the file's DWARF line table (NativeAOT code, native libraries with debug info).</param>
 /// <param name="SourceLine">The line in <paramref name="SourceFile"/>.</param>
+/// <param name="CodeStart">
+/// The start of the function, for generated code (JIT, ReadyToRun, <see cref="NativeCode.Register"/>) that is still
+/// in memory as it was: its code can be saved for <c>-disasm</c>. 0 otherwise.
+/// </param>
+/// <param name="CodeEnd">The end of that function (exclusive).</param>
 internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName, bool Osr = false,
-    string? SourceFile = null, int SourceLine = 0);
+    string? SourceFile = null, int SourceLine = 0, ulong CodeStart = 0, ulong CodeEnd = 0);
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses
@@ -44,6 +49,12 @@ internal interface ISymbolizer
     /// the frames a frame-pointer walk skips in .NET JIT code.
     /// </summary>
     ulong? CallTarget(ulong returnAddress);
+
+    /// <summary>Where to save the code of generated functions (<see cref="ResolvedFrame.CodeStart"/>) for <c>-disasm</c>; null: not saved.</summary>
+    string? CodeDirectory { get; }
+
+    /// <summary>True when the range of the mapping is still mapped as it was: its code can be read now.</summary>
+    bool StillMapped(CodeMapping mapping, ulong start, ulong end, bool refresh = false);
 
     /// <summary>The mappings that resolved frames point to.</summary>
     IReadOnlyCollection<CodeMapping> Mappings { get; }

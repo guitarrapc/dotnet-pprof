@@ -53,8 +53,9 @@ internal sealed class AotWallRecording
         return new AotWallRecording(session, symbolizer);
     }
 
-    public async Task<ProfileBuilder> StopAsync()
+    public async Task<ProfileBuilder> StopAsync(string? codeDirectory = null)
     {
+        _symbolizer.CodeDirectory = codeDirectory;
         _symbolizer.Snapshot();
         await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
         await _copy.ConfigureAwait(false);

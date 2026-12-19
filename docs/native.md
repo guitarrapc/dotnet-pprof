@@ -88,6 +88,29 @@ $ go tool pprof -top -addresses cpu.pb.gz
 
 `-disasm` needs the binary with its symbols: publish with `-p:StripSymbols=false` (the default puts them into a separate `.dbg` file, which has no code). The `pprof` binary of github.com/google/pprof (`go install github.com/google/pprof@latest`) showed the annotated instructions with source lines; `go tool pprof` of Go 1.24 printed the routine but no instructions.
 
+### Code without a file: JIT code, memfd
+
+JIT code, ReadyToRun code and code generated into memfd or anonymous memory have no ELF file for `-disasm` to read. With `CodeDirectory` set, the OS-sampled profiles (cpu, wall, block) save the code of their sampled functions, as it is in memory when the profile is written, into small ELF files there (the code at its runtime address and a symbol per function), and the profile's mappings point at them:
+
+```csharp
+using var profile = Pprof.Start(new() { Cpu = "out/cpu.pb.gz", CodeDirectory = "out/code" });
+```
+
+```console
+$ go tool pprof -disasm 'jit_block_hot' out/cpu.pb.gz
+ROUTINE ======================== jit_block_hot
+     400ms      400ms (flat, cum) 20.84% of Total
+         .          . 7fe85ba7a000: PUSHQ BP
+         .          . 7fe85ba7a001: MOVQ SP, BP
+     400ms      400ms 7fe85ba7a004: DECQ DI                                 ;jit_block_hot memfd:sample-jit (deleted)
+         .          . 7fe85ba7a007: JNE 0x7fe85ba7a004
+```
+
+- Only code that is still mapped as it was sampled is saved: a block registered with `NativeCode.Register` and replaced by a later registration, or memory unmapped before the end, is left out (its bytes could be something else by then). Keep generated code mapped until the profile is written, as the NativeAOT sample does.
+- Code the app rewrites in place after it ran is saved as it is at the end.
+- The files are named by mapping and address; functions far apart go to separate files. The console sample (JIT) saves about 2 MB for 330 functions.
+- `go tool pprof` reads these files (its regexp may not take `$`: use `'Work\.Hash'`, not `'Work\.Hash$'`), and so does github.com/google/pprof (with objdump).
+
 ```console
 $ pprof -disasm 'IsPrime' cpu.pb.gz
          .          .      9f633: idivl	%ecx

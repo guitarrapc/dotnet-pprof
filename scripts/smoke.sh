@@ -45,6 +45,13 @@ go tool pprof -top "$console/out/cpu.pb.gz" | grep -E ' Work\.Hash$' >/dev/null 
   || { go tool pprof -top "$console/out/cpu.pb.gz" | head -20; fail "Work.Hash has a parameter list in its name"; }
 echo "ok: function names have no parameter list"
 
+# Instructions of JIT code: its code is saved (CodeDirectory) where the OS sampler runs (Linux).
+if [ "$(uname -s)" = Linux ]; then
+  go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | grep -Eq '^ +[^ ]+ +[^ ]+ +[0-9a-f]{8,}: ' \
+    || { go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | head -20; fail "-disasm shows no instructions of the JIT code of Work.Hash"; }
+  echo "ok: -disasm shows the JIT code of Work.Hash"
+fi
+
 echo "== Console sample with Environment.Exit (files written on ProcessExit, exit code kept)"
 rm -rf "$console/out"
 set +e
@@ -105,9 +112,14 @@ if [ "$(uname -s)" = Linux ]; then
       go tool pprof -peek 'jit_block_hot' "$native" | grep -q 'GeneratedCode.Run' \
         || { go tool pprof -peek 'jit_block_hot' "$native"; fail "jit_block_hot has no C# caller"; }
       echo "ok: jit_block_hot is called from GeneratedCode.Run"
+      # Its instructions, from the code saved for -disasm (x64: dec rdi; arm64: subs x0, x0, #1).
+      go tool pprof -disasm 'jit_block_hot' "$native" 2>&1 | grep -Eiq '[0-9.]+m?s +[0-9a-f]+: +(DECQ|SUBS)' \
+        || { go tool pprof -disasm 'jit_block_hot' "$native" 2>&1 | head -20; fail "-disasm shows no instructions of jit_block_hot"; }
+      echo "ok: -disasm shows the samples on the loop of jit_block_hot"
     fi
-    # Source lines of AOT code, from the DWARF line table in the .dbg file (IsPrime's loop is lines 63-65).
-    go tool pprof -list 'Work\.IsPrime' "$native" | grep -E '^ +[^ ]+ +[0-9.]+m?s +6[345]:' >/dev/null \
+    # Source lines of AOT code, from the DWARF line table in the .dbg file: time on IsPrime's loop.
+    loop="$(grep -n 'd \* d <= n' "$root/samples/NativeAotSample/Program.cs" | cut -d: -f1)"
+    go tool pprof -list 'Work\.IsPrime' "$native" | grep -E "^ +[^ ]+ +[0-9.]+m?s +($loop|$((loop + 1))):" >/dev/null \
       || { go tool pprof -list 'Work\.IsPrime' "$native" | head -20; fail "NativeAOT: no source lines for Work.IsPrime"; }
     echo "ok: NativeAOT code has source lines"
     # TraceEvent's Windows-only native files (ETW, PDB reading) stay out of the output.
