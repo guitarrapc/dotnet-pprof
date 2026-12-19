@@ -68,6 +68,7 @@ internal sealed class SourceLines
     /// <summary>Source position of a frame, and the method the JIT inlined at it, if one can be told.</summary>
     public readonly record struct Frame(string? File, long Line, string? InlinedName = null, string? InlinedFile = null);
 
+    /// <param name="address">The code address of the frame.</param>
     /// <param name="caller">
     /// The address is a return address (a caller frame): it points after the call, so it is looked up
     /// in the statement before it, the one that made the call.
