@@ -33,14 +33,15 @@ internal static class NativeProfileConverter
             .AddComment(comment);
 
         // Resolve first, so the symbolizer knows every mapping before the locations point to them.
-        var frames = new Dictionary<(ulong Address, bool Return), ResolvedFrame>();
-        ResolvedFrame Frame(ulong address, bool returnAddress)
+        // Per epoch: reused code memory has another name in each (NativeCode).
+        var frames = new Dictionary<(ulong Address, bool Return, int Epoch), ResolvedFrame>();
+        ResolvedFrame FrameAt(ulong address, bool returnAddress, int epoch)
         {
-            var key = (address, returnAddress);
-            if (!frames.TryGetValue(key, out var frame)) frames[key] = frame = symbols.Resolve(address, returnAddress);
+            var key = (address, returnAddress, epoch);
+            if (!frames.TryGetValue(key, out var frame)) frames[key] = frame = symbols.Resolve(address, returnAddress, epoch);
             return frame;
         }
-        var stacks = new List<(int Tid, ulong[] Stack, long Count, long Value, string? State)>();
+        var stacks = new List<(int Tid, int Epoch, ulong[] Stack, long Count, long Value, string? State)>();
         var repaired = 0;
         var targets = new Dictionary<ulong, ulong?>();
         ulong? CallTarget(ulong returnAddress)
@@ -50,13 +51,14 @@ internal static class NativeProfileConverter
         }
         foreach (var (set, state) in parts)
         {
-            foreach (var (tid, raw, count) in set.Stacks)
+            foreach (var (tid, epoch, raw, count, value) in set.Stacks)
             {
+                ResolvedFrame Frame(ulong address, bool returnAddress) => FrameAt(address, returnAddress, epoch);
                 var stack = WithLeafCaller(raw, Frame);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
                 stack = RepairHiddenCallers(stack, Frame, CallTarget, ref repaired);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
-                stacks.Add((tid, stack, count, set.ValueOf(tid, raw), state));
+                stacks.Add((tid, epoch, stack, count, value, state));
             }
         }
 
@@ -68,28 +70,28 @@ internal static class NativeProfileConverter
 
         // Under JIT, JIT code gets its source line (and a method the JIT inlined there) from the JIT's events.
         // The inlined method depends on the frame below, so such locations are per (address, callee).
-        var locations = new Dictionary<(ulong Address, bool Return, string? Callee), ulong>();
-        ulong LocationOf(ulong address, bool returnAddress, string? callee)
+        var locations = new Dictionary<(ulong Address, bool Return, string? Callee, string Function), ulong>();
+        ulong LocationOf(ulong address, bool returnAddress, string? callee, int epoch)
         {
-            var frame = frames[(address, returnAddress)];
+            var frame = frames[(address, returnAddress, epoch)];
             SourceLines.Frame source = default;
             if (lines is not null && frame.Mapping is { } jm)
                 source = lines.Get(address, returnAddress, callee,
                     IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
             if (source.InlinedName is null) callee = null;
-            if (locations.TryGetValue((address, returnAddress, callee), out var id)) return id;
+            if (locations.TryGetValue((address, returnAddress, callee, frame.Function), out var id)) return id;
             var mappingId = frame.Mapping is { } m ? mappingIds[m] : 0;
             id = b.AddressLocation(mappingId, address, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line,
                 source.InlinedName is { } inlined ? (inlined, source.InlinedFile ?? "") : null);
-            locations[(address, returnAddress, callee)] = id;
+            locations[(address, returnAddress, callee, frame.Function)] = id;
             return id;
         }
 
-        foreach (var (tid, stack, count, value, state) in stacks)
+        foreach (var (tid, epoch, stack, count, value, state) in stacks)
         {
             var ids = new ulong[stack.Length];
             for (var i = 0; i < stack.Length; i++)
-                ids[i] = LocationOf(stack[i], i > 0, i > 0 ? frames[(stack[i - 1], i > 1)].Function : null);
+                ids[i] = LocationOf(stack[i], i > 0, i > 0 ? frames[(stack[i - 1], i > 1, epoch)].Function : null, epoch);
             var labels = new List<(string Key, string? Str, long Num)> { ("thread", null, tid) };
             if (ThreadName(tid) is { } name) labels.Add(("thread_name", name, 0));
             if (state is not null) labels.Add(("thread_state", state, 0));

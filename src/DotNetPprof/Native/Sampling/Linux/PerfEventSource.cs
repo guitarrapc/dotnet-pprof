@@ -72,9 +72,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private readonly long _periodNanos;
     private readonly PerfMode _mode;
     // OffCpu: the stack of the switch-out of each thread, until it runs again.
-    private readonly Dictionary<int, (ulong Time, ulong[] Stack)> _offCpu = new();
+    private readonly Dictionary<int, (ulong Time, ulong[] Stack, int Epoch)> _offCpu = new();
     // OffCpu: the same, preempted switches included, for the wall profile's off-CPU part (null when not asked).
-    private readonly Dictionary<int, (ulong Time, ulong[] Stack)>? _offAll;
+    private readonly Dictionary<int, (ulong Time, ulong[] Stack, int Epoch)>? _offAll;
     private readonly SampleSet? _offAllSet;
     private readonly int _dataPages;
     private readonly Action? _onRescan;
@@ -290,9 +290,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // in VMs and containers without a hardware PMU, and its period is in nanoseconds.
             *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
             *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
-            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
+            // The time tells which registration named reused code memory when the sample was taken (NativeCode).
+            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
             // User space only: kernel.perf_event_paranoid 2 (the usual default) allows that for our own threads.
-            *(ulong*)(attr + 40) = FlagInherit | FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel;
+            *(ulong*)(attr + 40) = FlagInherit | FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel | FlagUseClockId;
+            *(int*)(attr + 92) = CLOCK_MONOTONIC;
         }
         else
         {
@@ -371,7 +373,16 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private RingBuffer.RecordHandler? _onRecord;
 
-    private void Drain(RingBuffer buffer) => buffer.Read(_onRecord ??= OnRecord);
+    private Action? _onHead;
+
+    // The epoch starts are read after the kernel's write position: every reuse of code memory older than a sample
+    // in the buffer is known then.
+    private void Drain(RingBuffer buffer) => buffer.Read(_onRecord ??= OnRecord, _onHead ??= () => NativeCode.EpochStarts(_epochStarts));
+
+    private readonly List<long> _epochStarts = [];
+
+    /// <summary>The <see cref="NativeCode"/> epoch of a sample time (CLOCK_MONOTONIC, the clock of Stopwatch on Linux).</summary>
+    private int Epoch(ulong time) => NativeCode.EpochAt(_epochStarts, (long)time);
 
     private void OnRecord(uint type, ushort misc, ReadOnlySpan<byte> record)
     {
@@ -411,14 +422,15 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         return n;
     }
 
-    // PERF_RECORD_SAMPLE with IP | TID | CALLCHAIN: u64 ip; u32 pid, tid; u64 nr; u64 ips[nr].
+    // PERF_RECORD_SAMPLE with IP | TID | TIME | CALLCHAIN: u64 ip; u32 pid, tid; u64 time; u64 nr; u64 ips[nr].
     private void ParseSample(ReadOnlySpan<byte> body)
     {
-        if (body.Length < 24) return;
+        if (body.Length < 32) return;
         var ip = MemoryMarshal.Read<ulong>(body);
         var tid = MemoryMarshal.Read<int>(body[12..]);
-        var nr = MemoryMarshal.Read<ulong>(body[16..]);
-        var chain = MemoryMarshal.Cast<byte, ulong>(body[24..]);
+        var time = MemoryMarshal.Read<ulong>(body[16..]);
+        var nr = MemoryMarshal.Read<ulong>(body[24..]);
+        var chain = MemoryMarshal.Cast<byte, ulong>(body[32..]);
         if ((ulong)chain.Length < nr) return;
         chain = chain[..(int)nr];
 
@@ -430,8 +442,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             _stackScratch[n++] = addr;
         }
         if (n == 0) _stackScratch[n++] = ip;
-        n = AppendLinkRegister(body[(24 + (int)nr * 8)..], n);
-        _set.Add(tid, _stackScratch.AsSpan(0, n));
+        n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
+        _set.Add(tid, _stackScratch.AsSpan(0, n), Epoch(time));
     }
 
     private enum SwitchKind { OutSample, OutPreempted, Out, In }
@@ -506,8 +518,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 case SwitchKind.OutSample:
                     if (stack is not null)
                     {
-                        _offCpu[tid] = (time, stack);
-                        if (_offAll is not null) _offAll[tid] = (time, stack);
+                        var epoch = Epoch(time);
+                        _offCpu[tid] = (time, stack, epoch);
+                        if (_offAll is not null) _offAll[tid] = (time, stack, epoch);
                     }
                     else
                     {
@@ -520,9 +533,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                     break;
                 case SwitchKind.In:
                     if (_offCpu.Remove(tid, out var off) && time >= off.Time)
-                        _set.Add(tid, off.Stack, (long)(time - off.Time));
+                        _set.Add(tid, off.Stack, (long)(time - off.Time), off.Epoch);
                     if (_offAll is not null && _offAll.Remove(tid, out var all) && time >= all.Time)
-                        _offAllSet!.Add(tid, all.Stack, (long)(time - all.Time));
+                        _offAllSet!.Add(tid, all.Stack, (long)(time - all.Time), all.Epoch);
                     break;
             }
         }
@@ -535,11 +548,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private void FlushOffCpu()
     {
         foreach (var (tid, off) in _offCpu)
-            if (_lastTime > off.Time) _set.Add(tid, off.Stack, (long)(_lastTime - off.Time));
+            if (_lastTime > off.Time) _set.Add(tid, off.Stack, (long)(_lastTime - off.Time), off.Epoch);
         _offCpu.Clear();
         if (_offAll is null) return;
         foreach (var (tid, off) in _offAll)
-            if (_lastTime > off.Time) _offAllSet!.Add(tid, off.Stack, (long)(_lastTime - off.Time));
+            if (_lastTime > off.Time) _offAllSet!.Add(tid, off.Stack, (long)(_lastTime - off.Time), off.Epoch);
         _offAll.Clear();
     }
 
@@ -568,7 +581,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
         public delegate void RecordHandler(uint type, ushort misc, ReadOnlySpan<byte> record);
 
-        public void Read(RecordHandler handle)
+        public void Read(RecordHandler handle, Action? afterHead = null)
         {
             // struct perf_event_mmap_page: data_head at 1024, data_tail at 1032, data_offset 1040, data_size 1048.
             ref var headRef = ref *(ulong*)(map + 1024);
@@ -579,6 +592,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             var data = map + dataOffset;
 
             var head = Volatile.Read(ref headRef); // the kernel's write position (acquire)
+            afterHead?.Invoke();
             var tail = tailRef;
             while (tail + 8 <= head)
             {

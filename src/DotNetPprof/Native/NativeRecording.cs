@@ -44,6 +44,7 @@ internal sealed class NativeRecording
                 : "the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
         var jit = RuntimeFeature.IsDynamicCodeSupported;
         if (jit) ClrCodeMap.Acquire();
+        NativeCode.Retain();
         return new NativeRecording(new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null), jit);
     }
 
@@ -117,5 +118,6 @@ internal sealed class NativeRecording
         _cpu?.Dispose();
         _switches?.Dispose();
         if (_codeMap) ClrCodeMap.Release();
+        NativeCode.Release();
     }
 }
