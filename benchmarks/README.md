@@ -21,7 +21,7 @@ What a recording costs the app it profiles. Two tools:
   dotnet run -c Release -- dogfood-stop out                    # cpu + allocs of the stop-time work, in-process
   ```
 
-## Results (Linux x64, 4 vCPUs, .NET 10.0.1, 4 busy threads, ~3 s recordings, median of 5)
+## Results (Linux x64, 4 vCPUs, .NET 10.0.16, 4 busy threads, ~3 s recordings, median of 5)
 
 | scenario | slowdown | allocated while recording | stop: allocated |
 |---|---:|---:|---:|
