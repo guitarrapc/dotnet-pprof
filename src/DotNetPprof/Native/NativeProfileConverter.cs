@@ -12,7 +12,7 @@ namespace DotNetPprof.Native;
 /// </summary>
 internal static class NativeProfileConverter
 {
-    public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space, stacks by frame pointers)";
+    public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space and, where allowed, the kernel; stacks by frame pointers)";
 
     public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment,
         string countType = "samples", SourceLines? lines = null) =>
@@ -123,6 +123,8 @@ internal static class NativeProfileConverter
     private static ulong[] WithLeafCaller(ulong[] raw, Func<ulong, bool, ResolvedFrame> frame)
     {
         if (raw.Length == 0 || (raw[^1] & SampleSet.LinkRegisterTag) == 0) return raw;
+        // In the kernel the leaf is the kernel frame: the user leaf (where it entered) is the one below.
+        if (raw[0] == SampleSet.KernelFrame) return [SampleSet.KernelFrame, .. WithLeafCaller(raw[1..], frame)];
         var lr = raw[^1] & ~SampleSet.LinkRegisterTag;
         var stack = raw[..^1];
         if (stack.Length == 0) return stack;

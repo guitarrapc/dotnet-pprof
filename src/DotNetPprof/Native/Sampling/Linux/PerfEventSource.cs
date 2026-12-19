@@ -51,6 +51,15 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong FlagContextSwitch = 1UL << 26;
     private const ulong FlagUseClockId = 1UL << 25;
     private const ulong FlagWatermark = 1UL << 14;
+    private const ushort PERF_RECORD_MISC_CPUMODE_MASK = 0x7;
+    private const ushort PERF_RECORD_MISC_KERNEL = 0x1;
+
+    /// <summary>Cpu: whether the samples include the time in the kernel (else user space only). Known after <see cref="Start"/>.</summary>
+    public bool KernelSampled { get; private set; } = true;
+
+    /// <summary>The kernel time of the whole process while sampling, and of the reader thread (its own cost), in nanoseconds.</summary>
+    public (long Process, long Reader) SystemTime { get; private set; }
+    private long _processSystemStart, _readerSystemStart;
     private const int CLOCK_MONOTONIC = 1;
     private const uint PERF_RECORD_SWITCH = 14;
     private const ushort PERF_RECORD_MISC_SWITCH_OUT = 0x2000;
@@ -166,6 +175,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             _started.Set();
             return;
         }
+        _processSystemStart = SystemTimeNanos(thread: false);
+        _readerSystemStart = SystemTimeNanos(thread: true);
         _started.Set();
 
         var lastScan = Environment.TickCount64;
@@ -184,6 +195,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 }
             }
             DrainAll(final: true);
+            SystemTime = (SystemTimeNanos(thread: false) - _processSystemStart, SystemTimeNanos(thread: true) - _readerSystemStart);
             FlushOffCpu();
             _onRescan?.Invoke();
         }
@@ -299,8 +311,10 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
             // The time tells which registration named reused code memory when the sample was taken (NativeCode).
             *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
-            // User space only: kernel.perf_event_paranoid 2 (the usual default) allows that for our own threads.
-            *(ulong*)(attr + 40) = FlagInherit | FlagExcludeKernel | FlagExcludeHv | FlagExcludeCallchainKernel | FlagUseClockId;
+            // With the kernel where allowed (perf_event_paranoid 1, CAP_PERFMON): time in system calls and page faults
+            // counts, at the user stack that entered the kernel. Otherwise user space only, which perf_event_paranoid 2
+            // (the usual default) allows for our own threads; the kernel time is then measured, not sampled.
+            *(ulong*)(attr + 40) = FlagInherit | FlagExcludeHv | FlagExcludeCallchainKernel | FlagUseClockId | (KernelSampled ? 0 : FlagExcludeKernel);
             *(int*)(attr + 92) = CLOCK_MONOTONIC;
         }
         else
@@ -324,6 +338,12 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
         if (fd >= 0) return fd;
         if (errno == ESRCH) return -1; // the thread ended meanwhile
+        if (_mode == PerfMode.Cpu && KernelSampled && _buffers.Count == 0 && errno is EACCES or EPERM)
+        {
+            // The first event: the kernel is not allowed here, user space may be.
+            KernelSampled = false;
+            return OpenEvent(tid, cpu, throwOnRefusal);
+        }
         var error = Refusal(errno, _mode);
         if (throwOnRefusal) throw error;
         _set.Notes.Add($"thread {tid} not sampled: {error.Message}");
@@ -404,7 +424,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 break;
             case PERF_RECORD_SAMPLE:
                 _set.Records++;
-                ParseSample(record);
+                ParseSample(record, (misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_KERNEL);
                 break;
             case PERF_RECORD_SWITCH when _mode == PerfMode.OffCpu:
                 _set.Records++;
@@ -439,7 +459,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     }
 
     // PERF_RECORD_SAMPLE with IP | TID | TIME | CALLCHAIN: u64 ip; u32 pid, tid; u64 time; u64 nr; u64 ips[nr].
-    private void ParseSample(ReadOnlySpan<byte> body)
+    private void ParseSample(ReadOnlySpan<byte> body, bool inKernel)
     {
         if (body.Length < 32) return;
         var ip = MemoryMarshal.Read<ulong>(body);
@@ -451,6 +471,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         chain = chain[..(int)nr];
 
         var n = 0;
+        // In the kernel the chain holds the user part only: the kernel is one frame on top of it.
+        if (inKernel) _stackScratch[n++] = SampleSet.KernelFrame;
         foreach (var addr in chain)
         {
             if (addr >= PERF_CONTEXT_MAX) continue; // PERF_CONTEXT_USER and friends mark where a part starts

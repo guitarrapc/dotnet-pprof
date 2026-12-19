@@ -103,6 +103,24 @@ internal static unsafe partial class LinuxInterop
     [LibraryImport(Libc, EntryPoint = "poll", SetLastError = true)]
     public static partial int Poll(PollFd* fds, nuint count, int timeoutMilliseconds);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RUsage
+    {
+        public long UserSeconds, UserMicroseconds, SystemSeconds, SystemMicroseconds;
+        public fixed long Rest[14];
+    }
+
+    [LibraryImport(Libc, EntryPoint = "getrusage", SetLastError = true)]
+    private static partial int GetRUsage(int who, RUsage* usage);
+
+    /// <summary>The CPU time spent in the kernel, in nanoseconds: of the whole process, or of the calling thread.</summary>
+    public static long SystemTimeNanos(bool thread)
+    {
+        RUsage usage;
+        if (GetRUsage(thread ? 1 : 0, &usage) != 0) return 0; // RUSAGE_THREAD 1, RUSAGE_SELF 0
+        return usage.SystemSeconds * 1_000_000_000 + usage.SystemMicroseconds * 1_000;
+    }
+
     private const int RLIMIT_NOFILE = 7; // the same on x86-64 and arm64 (asm-generic)
 
     [StructLayout(LayoutKind.Sequential)]

@@ -146,6 +146,8 @@ internal sealed class LinuxSymbolizer : ISymbolizer
 
     public ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = NativeCode.LatestEpoch)
     {
+        if (address == Sampling.SampleSet.KernelFrame) return new ResolvedFrame(null, "[kernel]", "[kernel]");
+        if (address == Sampling.SampleSet.UnsampledKernelFrame) return new ResolvedFrame(null, "[kernel, not sampled]", "[kernel, not sampled]");
         var lookup = returnAddress && address > 0 ? address - 1 : address;
         _generated ??= LoadGenerated();
 

@@ -25,6 +25,12 @@ internal sealed class SampleSet
     /// </summary>
     public const ulong LinkRegisterTag = 1UL << 63;
 
+    /// <summary>The leaf of a sample taken while the thread ran in the kernel (a system call, a page fault). No user address is this high.</summary>
+    public const ulong KernelFrame = 0x7FFF_FFFF_FFFF_F000UL;
+
+    /// <summary>The one frame of the kernel time that could not be sampled (perf_event_paranoid 2): measured, not attributed.</summary>
+    public const ulong UnsampledKernelFrame = 0x7FFF_FFFF_FFFF_F010UL;
+
     public long Samples { get; private set; }
     /// <summary>The records the sampler read (samples, and context switches for the off-CPU sampler).</summary>
     public long Records { get; set; }
@@ -61,6 +67,14 @@ internal sealed class SampleSet
         Samples++;
         ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, epoch, stack), out _);
         entry = (entry.Count + 1, entry.Value + value);
+    }
+
+    /// <summary>Adds a measured value as <paramref name="count"/> samples at once.</summary>
+    public void AddMeasured(int tid, ReadOnlySpan<ulong> stack, long count, long value)
+    {
+        Samples += count;
+        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, NativeCode.LatestEpoch, stack), out _);
+        entry = (entry.Count + count, entry.Value + value);
     }
 
     public void NameThread(int tid, string name) => _threadNames[tid] = name;

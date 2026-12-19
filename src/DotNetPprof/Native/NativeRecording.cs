@@ -87,12 +87,27 @@ internal sealed class NativeRecording
         {
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
+            if (_cpu is not null && _cpuSamples is not null && !_cpu.KernelSampled) AddUnsampledKernelTime(_cpuSamples);
         }
         finally
         {
             _cpu?.Dispose();
             _switches?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Where the kernel may not be sampled (perf_event_paranoid 2), the time the process spent in it is still part of
+    /// its CPU time: one frame with the measured total (getrusage), less what the samplers' own threads spent there.
+    /// </summary>
+    private void AddUnsampledKernelTime(SampleSet samples)
+    {
+        var (process, reader) = _cpu!.SystemTime;
+        var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0);
+        if (nanos <= 0) return;
+        samples.AddMeasured(0, [SampleSet.UnsampledKernelFrame], Math.Max(1, nanos / samples.PeriodNanos), nanos);
+        samples.Notes.Add($"{nanos / 1_000_000} ms in the kernel measured, not sampled (kernel.perf_event_paranoid is above 1): " +
+            "the frame \"[kernel, not sampled]\" has it. With 1 or lower (or CAP_PERFMON) it is sampled at the stack that entered the kernel.");
     }
 
     /// <summary>The profile of one kind from what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).</summary>
