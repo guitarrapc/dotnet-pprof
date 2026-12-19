@@ -115,14 +115,22 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
         try
         {
-            var profiles = await _recording.StopAsync().ConfigureAwait(false);
+            // The profiles that could be made are written even when another one failed; a failed one leaves no file
+            // (an older file at its path would be taken for this recording).
+            var (profiles, error) = await _recording.StopPartialAsync().ConfigureAwait(false);
             foreach (var (kind, path) in _targets)
             {
+                if (!profiles.TryGetValue(kind, out var profile))
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                    continue;
+                }
                 var dir = Path.GetDirectoryName(Path.GetFullPath(path));
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 await using var file = File.Create(path);
-                profiles[kind].WriteGzip(file);
+                profile.WriteGzip(file);
             }
+            if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
         }
         finally
         {

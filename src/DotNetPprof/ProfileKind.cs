@@ -52,3 +52,9 @@ public sealed class ProfilerBusyException(string message) : Exception(message);
 
 /// <summary>The runtime's diagnostics port cannot be reached, so no EventPipe session can start.</summary>
 public sealed class ProfilerUnavailableException(string message, Exception? inner = null) : Exception(message, inner);
+
+/// <summary>
+/// The OS dropped so many of the recorded events (its buffers were full) that the profile's values would be wrong,
+/// so it is not written. The other profiles of the same recording are.
+/// </summary>
+public sealed class ProfileDataLostException(string message) : Exception(message);

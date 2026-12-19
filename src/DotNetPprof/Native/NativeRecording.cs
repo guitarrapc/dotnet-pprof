@@ -16,6 +16,9 @@ internal sealed class NativeRecording
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(1); // the same period as SampleProfiler
     private const int BufferPages = 32; // 128 KB per CPU with 4 KB pages (one buffer per CPU, shared by all threads)
+    // Context switches come in bursts of far more records than CPU samples: twice the buffer. Both fit, with their
+    // metadata pages, into what an unprivileged user may lock (kernel.perf_event_mlock_kb, 516 KB per CPU by default).
+    private const int SwitchBufferPages = 64;
 
     public const string OsWallComment =
         "dotnet-pprof: wall clock from the OS (Linux perf_event): on-CPU samples of the task clock, and every interval a thread was " +
@@ -68,7 +71,7 @@ internal sealed class NativeRecording
     /// <summary>Starts the context-switch sampler; <paramref name="wall"/> also keeps the preempted intervals, for the wall profile.</summary>
     public void StartSwitches(bool wall)
     {
-        var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall);
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall);
         source.Start();
         _switches = source;
         _wall = wall;
@@ -97,6 +100,8 @@ internal sealed class NativeRecording
     {
         if (_cpu is not null && _cpuSamples is null && _switches is not null && _offCpuSamples is null)
             throw new InvalidOperationException("Sampling is not stopped.");
+        if (kind is ProfileKind.Cpu or ProfileKind.Wall) CheckLoss(kind, _cpuSamples!, "CPU samples");
+        if (kind is ProfileKind.Block or ProfileKind.Wall) CheckLoss(kind, _offCpuSamples!, "context switch records");
         return kind switch
         {
             ProfileKind.Cpu => NativeProfileConverter.Convert(_cpuSamples!, _symbolizer, lines: lines),
@@ -107,6 +112,21 @@ internal sealed class NativeRecording
                 [(_cpuSamples!, "running"), (_switches!.AllOffCpu!, "off-cpu")], _symbolizer, "wall", OsWallComment, lines: lines),
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
         };
+    }
+
+    /// <summary>The most a profile may lose of its records and still be written: its values would be off by about as much.</summary>
+    public const double MaxLoss = 0.01;
+
+    private static void CheckLoss(ProfileKind kind, SampleSet set, string what)
+    {
+        // Off-CPU intervals whose end may be lost are left out: their share is the error of the values.
+        var discarded = set.Discarded + set.Samples == 0 ? 0 : (double)set.Discarded / (set.Discarded + set.Samples);
+        if (set.LossRatio <= MaxLoss && discarded <= MaxLoss) return;
+        throw new ProfileDataLostException(
+            $"the {kind.ToString().ToLowerInvariant()} profile is not written: the kernel dropped {set.LossRatio:P1} of the {what} " +
+            $"({set.Lost} of {set.Lost + set.Records}; {discarded:P1} of the off-CPU intervals unknown) because the reader could not keep up, " +
+            "so its values would be wrong. " +
+            "This happens with very many context switches per second; profile a shorter, less switch-heavy stretch, or use the cpu profile.");
     }
 
     private int _disposed;

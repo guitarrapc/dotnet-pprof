@@ -50,6 +50,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong FlagSampleIdAll = 1UL << 18;
     private const ulong FlagContextSwitch = 1UL << 26;
     private const ulong FlagUseClockId = 1UL << 25;
+    private const ulong FlagWatermark = 1UL << 14;
     private const int CLOCK_MONOTONIC = 1;
     private const uint PERF_RECORD_SWITCH = 14;
     private const ushort PERF_RECORD_MISC_SWITCH_OUT = 0x2000;
@@ -128,7 +129,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _stopping = true;
         _reader?.Join();
         if (_offAllSet is not null)
+        {
             foreach (var (tid, name) in _set.ThreadNames) _offAllSet.NameThread(tid, name);
+            // One stream of records makes both: the same losses.
+            (_offAllSet.Records, _offAllSet.Lost, _offAllSet.Discarded) = (_set.Records, _set.Lost, _set.Discarded);
+        }
         return _set;
     }
 
@@ -166,9 +171,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         var lastScan = Environment.TickCount64;
         try
         {
+            var poll = _buffers.Values.Select(b => new PollFd { Fd = b.Fd, Events = POLLIN }).ToArray();
             while (!_stopping)
             {
-                Thread.Sleep(DrainInterval);
+                // Sleeps up to the drain interval, less when a buffer fills up.
+                fixed (PollFd* fds = poll) Poll(fds, (nuint)poll.Length, (int)DrainInterval.TotalMilliseconds);
                 DrainAll();
                 if (Environment.TickCount64 - lastScan >= RescanInterval.TotalMilliseconds)
                 {
@@ -308,7 +315,10 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // CLOCK_MONOTONIC, the clock of Stopwatch on Linux: the reader can tell which records are surely all in.
             *(int*)(attr + 92) = CLOCK_MONOTONIC;
         }
-        *(uint*)(attr + 48) = 0; // wakeup_events: we poll
+        // wakeup_watermark: the reader is woken when a buffer is half full, so a burst does not overflow it
+        // before the next drain (otherwise every 10 ms).
+        *(ulong*)(attr + 40) |= FlagWatermark;
+        *(uint*)(attr + 48) = (uint)(_dataPages * Environment.SystemPageSize / 2);
         if (SampleLinkRegister) *(ulong*)(attr + 80) = Arm64LinkRegister; // sample_regs_user
 
         var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
@@ -389,16 +399,22 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         switch (type)
         {
             case PERF_RECORD_SAMPLE when _mode == PerfMode.OffCpu:
+                _set.Records++;
                 ParseSwitchSample(record);
                 break;
             case PERF_RECORD_SAMPLE:
+                _set.Records++;
                 ParseSample(record);
                 break;
             case PERF_RECORD_SWITCH when _mode == PerfMode.OffCpu:
+                _set.Records++;
                 ParseSwitch(misc, record);
                 break;
             case PERF_RECORD_LOST when record.Length >= 16:
                 _set.Lost += (long)MemoryMarshal.Read<ulong>(record[8..]);
+                // u64 id, lost; then the sample_id (u32 pid, tid; u64 time): the records lost in this buffer are older.
+                if (_mode == PerfMode.OffCpu && record.Length >= 32)
+                    _switches.Add((MemoryMarshal.Read<ulong>(record[24..]), SwitchKind.Lost, 0, null));
                 break;
             case PERF_RECORD_THROTTLE:
                 _set.Throttled++;
@@ -446,7 +462,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _set.Add(tid, _stackScratch.AsSpan(0, n), Epoch(time));
     }
 
-    private enum SwitchKind { OutSample, OutPreempted, Out, In }
+    private enum SwitchKind { OutSample, OutPreempted, Out, In, Lost }
 
     // A thread blocks at the same few places again and again: each distinct stack is one array, kept until the end.
     private readonly HashSet<ulong[]>.AlternateLookup<ReadOnlySpan<ulong>> _interned = new HashSet<ulong[]>(StackComparer.Instance).GetAlternateLookup<ReadOnlySpan<ulong>>();
@@ -530,6 +546,13 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                     break;
                 case SwitchKind.OutPreempted:
                     _offCpu.Remove(tid); // it wanted to run: that time is not blocking (but it is wall time)
+                    break;
+                case SwitchKind.Lost:
+                    // Records were lost before this point: the switch-in of any thread still off the CPU may be among
+                    // them, and pairing its switch-out with a later switch-in would count time it ran. Drop those.
+                    _set.Discarded += _offCpu.Count;
+                    _offCpu.Clear();
+                    _offAll?.Clear();
                     break;
                 case SwitchKind.In:
                     if (_offCpu.Remove(tid, out var off) && time >= off.Time)

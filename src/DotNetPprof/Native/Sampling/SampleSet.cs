@@ -26,7 +26,15 @@ internal sealed class SampleSet
     public const ulong LinkRegisterTag = 1UL << 63;
 
     public long Samples { get; private set; }
+    /// <summary>The records the sampler read (samples, and context switches for the off-CPU sampler).</summary>
+    public long Records { get; set; }
+    /// <summary>The records the kernel dropped because the buffer was full.</summary>
     public long Lost { get; set; }
+    /// <summary>Off-CPU intervals left out because their end may be among the lost records.</summary>
+    public long Discarded { get; set; }
+
+    /// <summary>The share of the records that the kernel dropped.</summary>
+    public double LossRatio => Lost + Records == 0 ? 0 : (double)Lost / (Lost + Records);
     public long Throttled { get; set; }
 
     /// <summary>Notes for the profile header, for example threads that could not be followed.</summary>

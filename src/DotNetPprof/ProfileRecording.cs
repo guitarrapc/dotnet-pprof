@@ -200,6 +200,17 @@ internal sealed class ProfileRecording
     /// <summary>Stops every part and converts what was recorded. Returns one profile per requested kind.</summary>
     public async Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
     {
+        var (profiles, error) = await StopPartialAsync().ConfigureAwait(false);
+        if (error is not null) ExceptionDispatchInfo.Throw(error);
+        return profiles;
+    }
+
+    /// <summary>
+    /// Stops every part and converts what was recorded: the profiles that could be made, and the first error
+    /// (a kind that failed is missing from the profiles).
+    /// </summary>
+    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, Exception? Error)> StopPartialAsync()
+    {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
         try
@@ -256,8 +267,7 @@ internal sealed class ProfileRecording
                 wall.SetTime(_start, _sw.Elapsed);
                 result[ProfileKind.Wall] = wall;
             }
-            if (error is not null) ExceptionDispatchInfo.Throw(error);
-            return result;
+            return (result, error);
         }
         finally
         {

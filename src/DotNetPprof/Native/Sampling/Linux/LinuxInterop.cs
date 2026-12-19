@@ -90,6 +90,19 @@ internal static unsafe partial class LinuxInterop
 
     public static int GetTid() => (int)Syscall0(GettidNumber);
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PollFd
+    {
+        public int Fd;
+        public short Events;
+        public short ReturnedEvents;
+    }
+
+    public const short POLLIN = 0x1;
+
+    [LibraryImport(Libc, EntryPoint = "poll", SetLastError = true)]
+    public static partial int Poll(PollFd* fds, nuint count, int timeoutMilliseconds);
+
     private const int RLIMIT_NOFILE = 7; // the same on x86-64 and arm64 (asm-generic)
 
     [StructLayout(LayoutKind.Sequential)]

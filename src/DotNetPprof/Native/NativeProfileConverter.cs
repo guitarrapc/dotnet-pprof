@@ -100,7 +100,8 @@ internal static class NativeProfileConverter
         if (repaired > 0)
             b.AddComment($"dotnet-pprof native: {repaired} stacks fixed where the frame-pointer walk skips or doubles a .NET frame (OSR or frameless methods)");
 
-        b.AddComment($"dotnet-pprof native: samples={parts.Sum(p => p.Samples.Samples)} lost={parts.Sum(p => p.Samples.Lost)} throttled={parts.Sum(p => p.Samples.Throttled)}");
+        b.AddComment($"dotnet-pprof native: samples={parts.Sum(p => p.Samples.Samples)} lost={parts.Sum(p => p.Samples.Lost)} " +
+            $"({parts.Max(p => p.Samples.LossRatio):P2} of the records) discarded={parts.Sum(p => p.Samples.Discarded)} throttled={parts.Sum(p => p.Samples.Throttled)}");
         foreach (var note in symbols.Notes) b.AddComment("dotnet-pprof native: " + note);
         foreach (var note in parts.SelectMany(p => p.Samples.Notes).Distinct().Take(10)) b.AddComment("dotnet-pprof native: " + note);
         return b;
