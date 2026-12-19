@@ -62,6 +62,8 @@ public sealed class ProfileBuilder
 
     /// <summary>Returns the location id for a frame. Call it leaf first when you build a stack.</summary>
     /// <param name="functionName">The name pprof shows and matches (top, list, -focus).</param>
+    /// <param name="fileName">Source file of the frame, empty if unknown.</param>
+    /// <param name="line">Source line of the frame, 0 if unknown.</param>
     /// <param name="systemName">The full name, e.g. with the parameter types. The first one seen is kept.</param>
     /// <param name="inlined">A method inlined at this frame: pprof shows it as a frame of its own, without a line.</param>
     public ulong Location(string functionName, string fileName = "", long line = 0, string? systemName = null,

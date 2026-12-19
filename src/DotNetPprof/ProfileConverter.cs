@@ -146,6 +146,10 @@ internal static class ProfileConverter
     }
 
     /// <summary>Turns a TraceEvent call stack into pprof location ids, leaf first.</summary>
+    /// <param name="b">The profile the locations are added to.</param>
+    /// <param name="lines">Source line lookup for the frames.</param>
+    /// <param name="callStack">The stack of the event, leaf first; null gives only <paramref name="leaf"/>.</param>
+    /// <param name="leaf">An extra frame added as the leaf (e.g. the allocated type), or null.</param>
     /// <param name="sampledIP">
     /// The first frame is the interrupted instruction (CPU samples). Otherwise every frame is a return address:
     /// the event was fired from inside a call (allocation, contention).

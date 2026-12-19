@@ -19,6 +19,10 @@ internal sealed class CallSites
     private readonly Dictionary<string, (PEReader Pe, MetadataReader Md)?> _modules = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The method inlined in the IL range [start, end) of method <paramref name="token"/>, or null.</summary>
+    /// <param name="module">Path of the module that holds the method.</param>
+    /// <param name="token">Metadata token of the method.</param>
+    /// <param name="start">First IL offset of the statement.</param>
+    /// <param name="end">IL offset after the statement.</param>
     /// <param name="callee">Name of the frame called from this statement (closer to the leaf), null at the leaf.</param>
     public (string Name, int Token)? Inlined(string module, int token, int start, int end, string? callee)
     {
