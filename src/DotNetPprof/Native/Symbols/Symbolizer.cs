@@ -16,7 +16,8 @@ internal sealed class CodeMapping
 /// <param name="Mapping">The mapping the address is in, or null when no mapping is known for it.</param>
 /// <param name="Function">The name pprof shows (C#-like for NativeAOT methods).</param>
 /// <param name="SystemName">The raw symbol.</param>
-internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName);
+/// <param name="Osr">A .NET OSR method (JIT): it runs on the frame of its tier-0 version, which the walk shows above it.</param>
+internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName, bool Osr = false);
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses
@@ -30,6 +31,13 @@ internal interface ISymbolizer
 
     /// <summary>Resolves an address. A return address (not the leaf) is looked up one byte earlier, inside the call.</summary>
     ResolvedFrame Resolve(ulong address, bool returnAddress);
+
+    /// <summary>
+    /// The start of the method that the call just before <paramref name="returnAddress"/> calls, if the call
+    /// can be read and its target is a known generated method (the jitdump, the perf map). Used to bring back
+    /// the frames a frame-pointer walk skips in .NET JIT code.
+    /// </summary>
+    ulong? CallTarget(ulong returnAddress);
 
     /// <summary>The mappings that resolved frames point to.</summary>
     IReadOnlyCollection<CodeMapping> Mappings { get; }

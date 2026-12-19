@@ -8,10 +8,10 @@ namespace DotNetPprof.Native.Sampling;
 /// </summary>
 internal sealed class SampleSet
 {
-    private readonly Dictionary<StackKey, long> _counts = new();
+    private readonly Dictionary<StackKey, (long Count, long Value)> _counts = new();
     private readonly Dictionary<int, string> _threadNames = new();
 
-    /// <summary>Nanoseconds of CPU time one sample stands for.</summary>
+    /// <summary>Nanoseconds one sample stands for (CPU or wall time), or 1 when each sample carries its own value.</summary>
     public required long PeriodNanos { get; init; }
 
     public long Samples { get; private set; }
@@ -22,16 +22,23 @@ internal sealed class SampleSet
     public List<string> Notes { get; } = [];
 
     public IEnumerable<(int Tid, ulong[] Stack, long Count)> Stacks =>
-        _counts.Select(kv => (kv.Key.Tid, kv.Key.Stack, kv.Value));
+        _counts.Select(kv => (kv.Key.Tid, kv.Key.Stack, kv.Value.Count));
+
+    /// <summary>The summed values per stack: the period times the count, or what <see cref="Add(int, ReadOnlySpan{ulong}, long)"/> gave.</summary>
+    public long ValueOf(int tid, ulong[] stack) => _counts[new StackKey(tid, stack)].Value;
 
     public IReadOnlyDictionary<int, string> ThreadNames => _threadNames;
 
     /// <summary>Adds one sample. <paramref name="stack"/> is leaf first and is copied.</summary>
-    public void Add(int tid, ReadOnlySpan<ulong> stack)
+    public void Add(int tid, ReadOnlySpan<ulong> stack) => Add(tid, stack, PeriodNanos);
+
+    /// <summary>Adds one sample with its own value, for example the time a thread was blocked.</summary>
+    public void Add(int tid, ReadOnlySpan<ulong> stack, long value)
     {
         Samples++;
         var probe = new StackKey(tid, stack.ToArray());
-        _counts[probe] = _counts.GetValueOrDefault(probe) + 1;
+        var (count, sum) = _counts.GetValueOrDefault(probe);
+        _counts[probe] = (count + 1, sum + value);
     }
 
     public void NameThread(int tid, string name) => _threadNames[tid] = name;

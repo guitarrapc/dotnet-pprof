@@ -11,6 +11,8 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PublishAot>true</PublishAot>
+    <!-- Done by the DotNetPprof package (buildTransitive); a project reference needs it here. -->
+    <EventSourceSupport>true</EventSourceSupport>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 

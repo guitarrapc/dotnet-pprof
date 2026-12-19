@@ -35,6 +35,30 @@ internal static unsafe partial class LinuxInterop
     [LibraryImport(Libc, EntryPoint = "munmap", SetLastError = true)]
     public static partial int Munmap(void* addr, nuint length);
 
+    [LibraryImport(Libc, EntryPoint = "ioctl", SetLastError = true)]
+    public static partial int Ioctl(int fd, nuint request, int argument);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoVec
+    {
+        public void* Base;
+        public nuint Length;
+    }
+
+    [LibraryImport(Libc, EntryPoint = "process_vm_readv", SetLastError = true)]
+    private static partial nint ProcessVmReadv(int pid, IoVec* local, nuint localCount, IoVec* remote, nuint remoteCount, nuint flags);
+
+    /// <summary>Reads memory of this process without faulting: false when the range is not mapped (or not readable).</summary>
+    public static bool TryRead(ulong address, Span<byte> destination)
+    {
+        fixed (byte* p = destination)
+        {
+            var local = new IoVec { Base = p, Length = (nuint)destination.Length };
+            var remote = new IoVec { Base = (void*)address, Length = (nuint)destination.Length };
+            return ProcessVmReadv(Environment.ProcessId, &local, 1, &remote, 1, 0) == destination.Length;
+        }
+    }
+
     [LibraryImport(Libc, EntryPoint = "close", SetLastError = true)]
     public static partial int Close(int fd);
 

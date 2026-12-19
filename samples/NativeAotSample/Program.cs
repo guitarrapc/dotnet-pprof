@@ -8,15 +8,27 @@ using DotNetPprof;
 // the app) and native libraries all show up.
 //
 //   dotnet publish -c Release -r linux-x64 && ./bin/Release/net10.0/linux-x64/publish/NativeAotSample
-//   go tool pprof -top out/cpu.pb.gz
-using var profile = Pprof.Start(new() { Cpu = "out/cpu.pb.gz" });
+//   go tool pprof -top out/cpu.pb.gz     (the OS sampler: CPU time of every kind of code)
+//   go tool pprof -top out/wall.pb.gz    (the runtime's SampleProfiler: also time spent waiting)
+//   go tool pprof -top out/block.pb.gz   (with --block: where threads block, and for how long)
+using var profile = Pprof.Start(new()
+{
+    Cpu = "out/cpu.pb.gz",
+    Wall = "out/wall.pb.gz",
+    // Off-CPU time (where threads block): needs kernel.perf_event_paranoid 1 or lower.
+    Block = args.Contains("--block") ? "out/block.pb.gz" : null,
+});
 
 Console.WriteLine($"primes: {Work.Primes(400)}");
 Console.WriteLine($"hash rounds: {Work.Hash(300)}");
 // Threads that start after the profile: the sampler finds them within 100 ms.
 var workers = Enumerable.Range(0, 2).Select(_ => new Thread(() => Work.Primes(300)) { Name = "worker" }).ToList();
+var sleeper = new Thread(() => Work.Wait(300)) { Name = "sleeper" };
+sleeper.Start();
 workers.ForEach(t => t.Start());
 workers.ForEach(t => t.Join());
+sleeper.Join();
+Console.WriteLine($"lock count: {Work.Contend(4, 300)}");
 Console.WriteLine("workers: done");
 if (GeneratedCode.IsAvailable)
 {
@@ -52,6 +64,27 @@ static class Work
             if (n % d == 0) return false;
         return true;
     }
+
+    private static readonly Lock Gate = new();
+
+    // Threads that wait for one lock: in the block profile, at the lock.
+    public static long Contend(int threads, int milliseconds)
+    {
+        long n = 0;
+        var end = Environment.TickCount64 + milliseconds;
+        var all = Enumerable.Range(0, threads).Select(_ => new Thread(() =>
+        {
+            while (Environment.TickCount64 < end)
+                lock (Gate) { n++; Thread.Sleep(1); } // holds the lock while it sleeps: the others block
+        }) { Name = "contender" }).ToList();
+        all.ForEach(t => t.Start());
+        all.ForEach(t => t.Join());
+        return n;
+    }
+
+    // Waits without using the CPU: in the wall profile, not in the CPU profile.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void Wait(int milliseconds) => Thread.Sleep(milliseconds);
 
     public static int Hash(int milliseconds)
     {

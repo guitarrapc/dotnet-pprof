@@ -39,6 +39,7 @@ go tool pprof -http=: http://127.0.0.1:5199/debug/pprof/profile?seconds=30
 | `/debug/pprof/allocs` | Allocations (the type is added as the leaf frame `[alloc] TypeName`) | GC AllocationTick (about every 100 KB) | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | Contention Start/Stop | 10 |
 | `/debug/pprof/heap` | Live heap: allocations of the recording still alive after a full GC at its end (`inuse_space`, like Go's heap profile) | AllocationTick + GC survival and movement events | 30 |
+| `/debug/pprof/block` | Off-CPU (like Go's block profile): where threads leave the CPU without being preempted, and for how long. Linux only, the same under JIT and NativeAOT | perf_event context switches (`kernel.perf_event_paranoid` 1 or lower) | 10 |
 
 Only one profile runs at a time. A second request gets 409. When the diagnostics port is not available, the endpoints return 503 with the reason. Errors are plain text with the `X-Go-Pprof` header, like Go's, so `go tool pprof` prints the reason (`server response: 409 Conflict - profiling is already in use`).
 
@@ -68,11 +69,11 @@ Sample: [samples/Benchmarks](../samples/Benchmarks/Program.cs)
 
 ## NativeAOT and the OS CPU sampler (Linux)
 
-The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profile is sampled by the OS with `perf_event_open`, and `wall`, `allocs`, `mutex` and `heap` are refused at the start (`ProfilerUnavailableException`, 503 on the endpoints) until dotnet-pprof can read EventPipe traces without TraceEvent. Under JIT, `CpuSampler = CpuSampler.Os` picks the OS sampler for the CPU profile.
+The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profile is sampled by the OS with `perf_event_open`, the wall profile comes from the SampleProfiler, read with dotnet-pprof's own nettrace reader. `allocs`, `mutex` and `heap` are refused at the start (`ProfilerUnavailableException`, 503 on the endpoints): the .NET 10 AOT runtime records those events without call stacks. Under JIT on Linux the CPU profile comes from the OS sampler too (the default `CpuSampler.Auto`); where it cannot run, from the runtime's SampleProfiler, marked `APPROXIMATE` in the comments.
 
 ```csharp
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });                              // JIT: EventPipe, NativeAOT: perf_event
-using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", CpuSampler = CpuSampler.Os });  // perf_event under JIT too
+using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", CpuSampler = CpuSampler.Os });  // fail instead of falling back
 ```
 
 With the OS sampler, AOT-compiled methods, code generated at run time (memfd) and native libraries all show up, and every frame keeps its address (`go tool pprof -addresses`). Linux only, call stacks by frame pointers. See [native.md](native.md).
@@ -119,7 +120,7 @@ From Windows, use `127.0.0.1` and not `localhost` to reach a Docker Desktop cont
 ## Known limitations
 
 - `allocs`, `mutex` and `heap` record for a given duration. Unlike Go, they are not snapshots, because the runtime does not record them all the time. `heap` therefore shows what was allocated during the recording and is still alive at its end (the growth of a leak), not the whole heap; it ends with a full blocking GC. See [About the heap profile](examples.md#about-the-heap-profile).
-- CPU is an approximation: "the thread runs managed code". **Time in P/Invoke differs by OS**: Windows counts it as External and drops it (for example CNG hashing), Linux counts it as Managed (same load: 2.4 s on Windows, 4.7 s on Linux). Native work of the GC or the JIT shows only in `wall`.
+- On Linux the CPU profile is the real CPU time (the OS sampler, see [native.md](native.md)). On Windows and macOS, and where perf_event is refused, it is the runtime's approximation, "the thread runs managed code", marked `APPROXIMATE` in the profile's comments: it also counts a thread waiting for a core, and **time in P/Invoke differs by OS**: Windows counts it as External and drops it (for example CNG hashing), Linux counts it as Managed. Native work of the GC or the JIT shows only in `wall` there.
 - **Inlined methods are guessed, without lines**: the runtime does not report inlining in stacks. When a caller's statement does not call the next frame itself and calls nothing but one method of its own module, dotnet-pprof shows that method as an inlined frame (`(inline)` in pprof), with its time but no line numbers. Inlined framework methods (for example `List.Add`) stay in their caller, and so does code inlined into a generated method without IL to read: a minimal API handler and what it calls can end up in `dynamicClass.lambda_method7`. See [the note in examples.md](examples.md#why-methodimplmethodimploptionsnoinlining-in-the-sample).
 - Source lines (`list`, source view) need the app's portable PDB next to its DLL (the SDK default). Without it, profiles are function level.
 - `heap` shows where live objects were allocated, not who holds them (the retention graph); use `dotnet-gcdump` for that. `goroutine` (async stacks) is not implemented.

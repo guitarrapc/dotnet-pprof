@@ -5,28 +5,47 @@ using DotNetPprof.Proto;
 namespace DotNetPprof.Native;
 
 /// <summary>
-/// Turns the raw samples of an OS sampler into a pprof CPU profile. Shared by every OS.
+/// Turns raw address samples (the OS sampler, or the SampleProfiler of a NativeAOT app) into a pprof profile.
+/// Shared by every OS.
 /// Unlike the EventPipe profiles, every location keeps its address and mapping, so
 /// <c>go tool pprof -addresses</c> and <c>-disasm</c> work at the instruction level.
 /// </summary>
 internal static class NativeProfileConverter
 {
-    public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols)
+    public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space, stacks by frame pointers)";
+
+    public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment,
+        string countType = "samples", SourceLines? lines = null)
     {
         var b = new ProfileBuilder()
-            .AddSampleType("samples", "count")
-            .AddSampleType("cpu", "nanoseconds")
-            .SetPeriod("cpu", "nanoseconds", samples.PeriodNanos)
-            .AddComment("dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space, stacks by frame pointers)");
+            .AddSampleType(countType, "count")
+            .AddSampleType(valueType, "nanoseconds")
+            .SetPeriod(valueType, "nanoseconds", samples.PeriodNanos)
+            .AddComment(comment);
 
         // Resolve first, so the symbolizer knows every mapping before the locations point to them.
         var frames = new Dictionary<(ulong Address, bool Return), ResolvedFrame>();
-        foreach (var (_, stack, _) in samples.Stacks)
-            for (var i = 0; i < stack.Length; i++)
-            {
-                var key = (stack[i], i > 0);
-                if (!frames.ContainsKey(key)) frames[key] = symbols.Resolve(stack[i], returnAddress: i > 0);
-            }
+        ResolvedFrame Frame(ulong address, bool returnAddress)
+        {
+            var key = (address, returnAddress);
+            if (!frames.TryGetValue(key, out var frame)) frames[key] = frame = symbols.Resolve(address, returnAddress);
+            return frame;
+        }
+        var stacks = new List<(int Tid, ulong[] Stack, long Count, long Value)>();
+        var repaired = 0;
+        var targets = new Dictionary<ulong, ulong?>();
+        ulong? CallTarget(ulong returnAddress)
+        {
+            if (!targets.TryGetValue(returnAddress, out var target)) targets[returnAddress] = target = symbols.CallTarget(returnAddress);
+            return target;
+        }
+        foreach (var (tid, raw, count) in samples.Stacks)
+        {
+            for (var i = 0; i < raw.Length; i++) Frame(raw[i], i > 0);
+            var stack = RepairHiddenCallers(raw, Frame, CallTarget, ref repaired);
+            for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
+            stacks.Add((tid, stack, count, samples.ValueOf(tid, raw)));
+        }
 
         // pprof takes the first mapping as the main binary: the executable, then by address.
         var exe = LinuxSymbolizer.MainExecutable();
@@ -34,25 +53,81 @@ internal static class NativeProfileConverter
         foreach (var m in symbols.Mappings.OrderBy(m => m.File == exe ? 0 : 1).ThenBy(m => m.Start))
             mappingIds[m] = b.AddMapping(m.Start, m.Limit, m.FileOffset, m.File, m.BuildId);
 
-        var locations = new Dictionary<(ulong Address, bool Return), ulong>();
-        foreach (var (key, frame) in frames)
+        // Under JIT, JIT code gets its source line (and a method the JIT inlined there) from the JIT's events.
+        // The inlined method depends on the frame below, so such locations are per (address, callee).
+        var locations = new Dictionary<(ulong Address, bool Return, string? Callee), ulong>();
+        ulong LocationOf(ulong address, bool returnAddress, string? callee)
         {
+            var frame = frames[(address, returnAddress)];
+            SourceLines.Frame source = default;
+            if (lines is not null && frame.Mapping is { } jm && !IsFileBacked(jm.File))
+                source = lines.Get(address, returnAddress, callee);
+            if (source.InlinedName is null) callee = null;
+            if (locations.TryGetValue((address, returnAddress, callee), out var id)) return id;
             var mappingId = frame.Mapping is { } m ? mappingIds[m] : 0;
-            locations[key] = b.AddressLocation(mappingId, key.Address, frame.Function, frame.SystemName, frame.Mapping?.File ?? "");
+            id = b.AddressLocation(mappingId, address, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line,
+                source.InlinedName is { } inlined ? (inlined, source.InlinedFile ?? "") : null);
+            locations[(address, returnAddress, callee)] = id;
+            return id;
         }
 
-        foreach (var (tid, stack, count) in samples.Stacks)
+        foreach (var (tid, stack, count, value) in stacks)
         {
             var ids = new ulong[stack.Length];
-            for (var i = 0; i < stack.Length; i++) ids[i] = locations[(stack[i], i > 0)];
+            for (var i = 0; i < stack.Length; i++)
+                ids[i] = LocationOf(stack[i], i > 0, i > 0 ? frames[(stack[i - 1], i > 1)].Function : null);
             var labels = new List<(string Key, string? Str, long Num)> { ("thread", null, tid) };
             if (samples.ThreadNames.TryGetValue(tid, out var name)) labels.Add(("thread_name", name, 0));
-            b.AddSample(ids, [count, count * samples.PeriodNanos], labels);
+            b.AddSample(ids, [count, value], labels);
         }
+        if (repaired > 0)
+            b.AddComment($"dotnet-pprof native: {repaired} stacks fixed where the frame-pointer walk skips or doubles a .NET frame (OSR or frameless methods)");
 
         b.AddComment($"dotnet-pprof native: samples={samples.Samples} lost={samples.Lost} throttled={samples.Throttled}");
         foreach (var note in symbols.Notes) b.AddComment("dotnet-pprof native: " + note);
         foreach (var note in samples.Notes.Distinct().Take(10)) b.AddComment("dotnet-pprof native: " + note);
         return b;
+    }
+
+    // JIT code is in anonymous or memfd memory; ReadyToRun code in a .dll mapping has no IL maps in the trace.
+    private static bool IsFileBacked(string file) =>
+        file.StartsWith('/') && !file.StartsWith("/memfd:", StringComparison.Ordinal) && !file.EndsWith(" (deleted)", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Brings back callers that a frame-pointer walk skips in .NET JIT code: a method compiled without a frame
+    /// (optimized code may omit it) leaves its caller's frame pointer in place, and an OSR method (a long loop
+    /// moved to optimized code while it runs) saves the frame pointer of its tier-0 version's caller. Either
+    /// way the walk goes from the method to its caller's caller. The call instruction just before each return
+    /// address says which method was called there; when that is not the frame below it, that method is the
+    /// hidden frame and is put back, at its first byte. The tier-0 frame right above an OSR frame of the same
+    /// method (the walk sees both) is dropped: it is one call, as the runtime's own stacks show it.
+    /// </summary>
+    private static ulong[] RepairHiddenCallers(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, Func<ulong, ulong?> callTarget,
+        ref int repaired)
+    {
+        List<ulong>? result = null;
+        for (var i = 0; i + 2 < stack.Length; i++)
+        {
+            var f = frame(stack[i], i > 0);
+            if (f.Osr && frame(stack[i + 1], true).SystemName == f.SystemName)
+            {
+                stack = [.. stack[..(i + 1)], .. stack[(i + 2)..]];
+                repaired++;
+            }
+        }
+        for (var i = 0; i + 1 < stack.Length; i++)
+        {
+            result?.Add(stack[i]);
+            if (callTarget(stack[i + 1]) is not { } start) continue;
+            // A return address points after a call: one byte in is looked up as the method's first byte.
+            var hidden = frame(start + 1, true);
+            if (hidden.SystemName == frame(stack[i], i > 0).SystemName) continue;
+            result ??= [.. stack[..(i + 1)]];
+            result.Add(start + 1);
+            repaired++;
+        }
+        if (result is null) return stack;
+        result.Add(stack[^1]);
+        return [.. result];
     }
 }

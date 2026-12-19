@@ -15,6 +15,9 @@ internal sealed class SourceLines
 {
     // Code blocks of jitted methods, sorted by start address, with their IL-to-native map (native offset ascending).
     private readonly List<(ulong Start, ulong End, int[] Native, int[] IL)> _code = [];
+    // The method of each code block, for addresses that come without a TraceEvent method (the OS sampler).
+    private readonly List<(ulong Start, ulong End, int Token, string Module)> _methods = [];
+    private readonly Dictionary<(ulong, bool, string?), Frame> _addressCache = new();
 
     private readonly Dictionary<(CodeAddressIndex, bool, string?), Frame> _cache = new();
     private readonly CallSites _callSites = new();
@@ -29,9 +32,16 @@ internal sealed class SourceLines
     {
         var loaded = new Dictionary<long, (ulong Start, ulong Size)>();
         var mapped = new Dictionary<long, (int[] Native, int[] IL)>();
+        var modules = new Dictionary<long, string>();
+        var methods = new List<(ulong Start, ulong Size, int Token, long Module)>();
 
         using var source = new EventPipeEventSource(nettrace);
-        source.Clr.MethodLoadVerbose += load => loaded[load.MethodID] = (load.MethodStartAddress, (ulong)load.MethodSize);
+        source.Clr.LoaderModuleLoad += m => modules[m.ModuleID] = m.ModuleILPath;
+        source.Clr.MethodLoadVerbose += load =>
+        {
+            loaded[load.MethodID] = (load.MethodStartAddress, (ulong)load.MethodSize);
+            methods.Add((load.MethodStartAddress, (ulong)load.MethodSize, load.MethodToken, load.ModuleID));
+        };
         source.Clr.MethodILToNativeMap += map =>
         {
             if (map.MethodExtent == 0 && loaded.Remove(map.MethodID, out var block)) Add(block, Read(map));
@@ -44,9 +54,15 @@ internal sealed class SourceLines
         rundown.MethodDCStopVerbose += load =>
         {
             if (mapped.Remove(load.MethodID, out var map)) Add((load.MethodStartAddress, (ulong)load.MethodSize), map);
+            methods.Add((load.MethodStartAddress, (ulong)load.MethodSize, load.MethodToken, load.ModuleID));
         };
+        rundown.LoaderModuleDCStop += m => modules[m.ModuleID] = m.ModuleILPath;
         source.Process();
         _code.Sort((a, b) => a.Start.CompareTo(b.Start));
+        foreach (var m in methods)
+            if (modules.TryGetValue(m.Module, out var path) && !string.IsNullOrEmpty(path))
+                _methods.Add((m.Start, m.Start + m.Size, m.Token, path));
+        _methods.Sort((a, b) => a.Start.CompareTo(b.Start));
 
         static (int[] Native, int[] IL) Read(MethodILToNativeMapTraceData map)
         {
@@ -68,6 +84,7 @@ internal sealed class SourceLines
     /// <summary>Source position of a frame, and the method the JIT inlined at it, if one can be told.</summary>
     public readonly record struct Frame(string? File, long Line, string? InlinedName = null, string? InlinedFile = null);
 
+    /// <param name="address">The code address of the frame.</param>
     /// <param name="caller">
     /// The address is a return address (a caller frame): it points after the call, so it is looked up
     /// in the statement before it, the one that made the call.
@@ -91,10 +108,35 @@ internal sealed class SourceLines
         return result;
     }
 
-    private Frame Lookup(TraceCodeAddress address, bool caller, string? callee)
+    /// <summary>The same for a bare address (the OS sampler under JIT): the method comes from the trace's load events.</summary>
+    public Frame Get(ulong address, bool caller, string? callee = null)
     {
-        var token = address.Method?.MethodToken ?? 0;
-        var module = address.ModuleFile?.FilePath;
+        var key = (address, caller, callee);
+        if (_addressCache.TryGetValue(key, out var hit)) return hit;
+        var result = new Frame(null, 0);
+        try
+        {
+            var lookup = caller && address > 0 ? address - 1 : address;
+            int lo = 0, hi = _methods.Count - 1, found = -1;
+            while (lo <= hi)
+            {
+                var mid = (lo + hi) >>> 1;
+                if (lookup < _methods[mid].Start) hi = mid - 1;
+                else { found = mid; lo = mid + 1; }
+            }
+            if (found >= 0 && lookup < _methods[found].End)
+                result = Lookup(_methods[found].Token, _methods[found].Module, address, caller, callee);
+        }
+        catch (Exception) { }
+        _addressCache[key] = result;
+        return result;
+    }
+
+    private Frame Lookup(TraceCodeAddress address, bool caller, string? callee) =>
+        Lookup(address.Method?.MethodToken ?? 0, address.ModuleFile?.FilePath, address.Address, caller, callee);
+
+    private Frame Lookup(int token, string? module, ulong address, bool caller, string? callee)
+    {
         if ((token >> 24) != 0x06 || string.IsNullOrEmpty(module)) return new(null, 0);
 
         var reader = Pdb(module)?.GetMetadataReader();
@@ -102,7 +144,7 @@ internal sealed class SourceLines
 
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xFFFFFF);
         var info = reader.GetMethodDebugInformation(handle);
-        var ilOffset = ILOffset(address.Address, caller);
+        var ilOffset = ILOffset(address, caller);
         var points = info.GetSequencePoints().ToList();
         SequencePoint? first = null, best = null;
         foreach (var sp in points)

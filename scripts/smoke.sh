@@ -73,11 +73,15 @@ echo "ok: leak ${leak} MB in use, fixed ${fixed} MB"
 echo "== NativeAOT sample (Pprof.Start: the CPU profile comes from perf_event, Linux only)"
 if [ "$(uname -s)" = Linux ]; then
   paranoid="$(cat /proc/sys/kernel/perf_event_paranoid)"
-  if [ "$paranoid" -gt 2 ] && [ -n "${CI:-}" ]; then
-    # Hosted runners restrict perf events; allow user-space sampling of our own processes.
-    sudo sysctl -q kernel.perf_event_paranoid=2
-    paranoid=2
+  if [ "$paranoid" -gt 1 ] && [ -n "${CI:-}" ]; then
+    # Hosted runners restrict perf events. 2 allows the cpu profile; the block profile samples context
+    # switches in the kernel and needs 1.
+    sudo sysctl -q kernel.perf_event_paranoid=1
+    paranoid=1
   fi
+  # The block profile needs paranoid 1 or lower, or root (CAP_PERFMON).
+  block_args=""
+  if [ "$paranoid" -le 1 ] || [ "$(id -u)" = 0 ]; then block_args="--block"; fi
   if [ "$paranoid" -gt 2 ]; then
     echo "skip: kernel.perf_event_paranoid is $paranoid (needs 2 or lower)"
   else
@@ -85,7 +89,7 @@ if [ "$(uname -s)" = Linux ]; then
     aot="$work/aot"
     dotnet publish "$root/samples/NativeAotSample" -c "$config" -r "$rid" -o "$aot" --nologo -v q
     set +e
-    (cd "$work" && "$aot/NativeAotSample" --exit)
+    (cd "$work" && "$aot/NativeAotSample" --exit $block_args)
     code=$?
     set -e
     [ "$code" = 3 ] || fail "NativeAOT sample exit code was $code, expected 3"
@@ -100,6 +104,59 @@ if [ "$(uname -s)" = Linux ]; then
       go tool pprof -peek 'jit_block_hot' "$native" | grep -q 'GeneratedCode.Run' \
         || { go tool pprof -peek 'jit_block_hot' "$native"; fail "jit_block_hot has no C# caller"; }
       echo "ok: jit_block_hot is called from GeneratedCode.Run"
+    fi
+    # Wall clock under NativeAOT: the SampleProfiler read without TraceEvent, names from ELF symbols.
+    expect "$work/out/wall.pb.gz" 'NativeAotSample\.Work\.Wait$'
+    go tool pprof -top "$work/out/wall.pb.gz" | grep -q 'Type: wall' || fail "wall.pb.gz is not a wall profile"
+    if [ -n "$block_args" ]; then
+      # Off-CPU time: the contending threads wait in the lock.
+      expect "$work/out/block.pb.gz" 'System\.Threading\.Lock\.Enter'
+      expect "$work/out/block.pb.gz" 'NativeAotSample\.Work\.Contend'
+    else
+      echo "skip block: kernel.perf_event_paranoid is $paranoid (needs 1 or lower)"
+    fi
+    # The values, against a workload with a known split (samples/ProfileCheck): each thread reports its user
+    # CPU time from the kernel and its elapsed time; the profiles must agree within 15 %.
+    dotnet publish "$root/samples/ProfileCheck" -c "$config" -r "$rid" -o "$work/check" --nologo -v q
+    "$work/check/ProfileCheck" "$work/check-out" $([ -n "$block_args" ] || echo --no-block) >/dev/null
+    cum_ms() { go tool pprof -top -cum -nodecount=400 -unit=ms "$1" 2>/dev/null | grep -E "Check(\.|::)$2(\[[^]]*\])?$" | awk '{sub(/ms$/, "", $4); print $4}' | head -1; }
+    ref_ms() { sed -nE "s/^$1 .*$2=([0-9]+).*/\1/p" "$work/check-out/expected.txt"; }
+    near() { # near <what> <measured> <reference>
+      awk -v m="${2:-0}" -v r="$3" 'BEGIN { exit !(r > 0 && m >= r * 0.85 && m <= r * 1.15) }' \
+        || { cat "$work/check-out/expected.txt"; fail "$1: profile says ${2:-nothing} ms, the kernel/clock says $3 ms"; }
+      echo "ok: $1 $2 ms (reference $3 ms)"
+    }
+    near "cpu Spin1000" "$(cum_ms "$work/check-out/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
+    near "cpu HoldLock" "$(cum_ms "$work/check-out/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
+    near "wall Sleep1000" "$(cum_ms "$work/check-out/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+    near "wall WaitLock" "$(cum_ms "$work/check-out/wall.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
+    if [ -n "$block_args" ]; then
+      near "block Sleep1000" "$(cum_ms "$work/check-out/block.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+      near "block WaitLock" "$(cum_ms "$work/check-out/block.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
+    fi
+    # The same workload under JIT: the cpu profile is the OS sampler there too (CpuSampler.Auto), with the
+    # jitdump for names and the callers that the frame-pointer walk skips (OSR, frameless methods) put back.
+    dotnet build "$root/samples/ProfileCheck" -c "$config" -p:PublishAot=false -o "$work/check-jit" --nologo -v q
+    dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-jit-out" $([ -n "$block_args" ] || echo --no-block) >/dev/null
+    cp "$work/check-jit-out/expected.txt" "$work/check-out/expected.txt"
+    near "jit cpu Spin1000" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
+    near "jit cpu HoldLock" "$(cum_ms "$work/check-jit-out/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
+    go tool pprof -comments "$work/check-jit-out/cpu.pb.gz" | grep -q "sampled by the OS" \
+      || fail "jit cpu: not from the OS sampler: $(go tool pprof -comments "$work/check-jit-out/cpu.pb.gz")"
+    near "jit wall Sleep1000" "$(cum_ms "$work/check-jit-out/wall.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+    near "jit wall WaitLock" "$(cum_ms "$work/check-jit-out/wall.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
+    if [ -n "$block_args" ]; then
+      near "jit block Sleep1000" "$(cum_ms "$work/check-jit-out/block.pb.gz" Sleep1000)" "$(ref_ms sleep1000 elapsed_ms)"
+      near "jit block WaitLock" "$(cum_ms "$work/check-jit-out/block.pb.gz" WaitLock)" "$(ref_ms waiter elapsed_ms)"
+    fi
+    # Where perf_event_open is refused (a container's default seccomp profile), the JIT cpu profile falls back
+    # to the runtime's sampler and says it is approximate.
+    if command -v cc >/dev/null; then
+      cc -o "$work/noperf_exec" "$root/scripts/noperf_exec.c"
+      "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf" --cpu-only --no-block >/dev/null
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "APPROXIMATE cpu" \
+        || fail "jit cpu without perf_event: no fallback note: $(go tool pprof -comments "$work/check-noperf/cpu.pb.gz")"
+      echo "ok: without perf_event the jit cpu profile falls back and says it is approximate"
     fi
     # Threads started after the profile are sampled too.
     go tool pprof -tags "$native" | grep -q ': worker$' || { go tool pprof -tags "$native"; fail "no samples of the worker threads"; }

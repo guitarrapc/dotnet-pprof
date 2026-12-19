@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DotNetPprof\DotNetPprof.csproj" />
+  </ItemGroup>
+
+  <!-- Run it under JIT (dotnet run -p:PublishAot=false) and NativeAOT (dotnet publish), and compare. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PublishAot>true</PublishAot>
+    <EventSourceSupport>true</EventSourceSupport>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+</Project>
