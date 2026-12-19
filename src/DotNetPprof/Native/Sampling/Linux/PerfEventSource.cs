@@ -481,7 +481,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         }
         if (n == 0) _stackScratch[n++] = ip;
         n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
-        _set.Add(tid, _stackScratch.AsSpan(0, n), Epoch(time));
+        _set.Add(tid, _stackScratch.AsSpan(0, n), _set.PeriodNanos, Epoch(time));
     }
 
     private enum SwitchKind { OutSample, OutPreempted, Out, In, Lost }

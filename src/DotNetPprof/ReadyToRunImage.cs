@@ -72,6 +72,9 @@ internal sealed class ReadyToRunImage
         }
     }
 
+    /// <summary>The start RVAs of the precompiled methods (the runtime functions).</summary>
+    internal IEnumerable<uint> MethodStarts => _functionByStart.Keys;
+
     /// <summary>The RVA of a file offset, or -1 when it is in no section.</summary>
     public long FileOffsetToRva(long offset)
     {

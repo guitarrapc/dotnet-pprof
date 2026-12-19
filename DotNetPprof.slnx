@@ -17,4 +17,7 @@
     <Project Path="src/DotNetPprof.BenchmarkDotNet/DotNetPprof.BenchmarkDotNet.csproj" />
     <Project Path="src/DotNetPprof/DotNetPprof.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DotNetPprof.Tests/DotNetPprof.Tests.csproj" />
+  </Folder>
 </Solution>

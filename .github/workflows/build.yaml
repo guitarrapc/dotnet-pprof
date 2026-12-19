@@ -33,6 +33,9 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Unit tests
+        shell: bash
+        run: dotnet test tests/DotNetPprof.Tests -c Release
       - name: Smoke test
         shell: bash
         run: ./scripts/smoke.sh

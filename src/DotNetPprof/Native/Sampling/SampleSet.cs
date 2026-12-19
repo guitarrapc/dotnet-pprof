@@ -57,7 +57,7 @@ internal sealed class SampleSet
     public IReadOnlyDictionary<int, string> ThreadNames => _threadNames;
 
     /// <summary>Adds one sample. <paramref name="stack"/> is leaf first and is copied.</summary>
-    public void Add(int tid, ReadOnlySpan<ulong> stack, int epoch = NativeCode.LatestEpoch) => Add(tid, stack, PeriodNanos, epoch);
+    public void Add(int tid, ReadOnlySpan<ulong> stack) => Add(tid, stack, PeriodNanos);
 
     /// <summary>Adds one sample with its own value, for example the time a thread was blocked.</summary>
     public void Add(int tid, ReadOnlySpan<ulong> stack, long value, int epoch = NativeCode.LatestEpoch)
