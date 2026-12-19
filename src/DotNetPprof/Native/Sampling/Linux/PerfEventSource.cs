@@ -157,7 +157,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _refused.IntersectWith(alive);
 
         if (first && _threads.Count == 0)
-            throw new NativeProfilerUnavailableException("perf_event_open: no thread of this process could be sampled.");
+            throw new ProfilerUnavailableException("perf_event_open: no thread of this process could be sampled.");
         _onRescan?.Invoke();
     }
 
@@ -196,34 +196,34 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             var message = $"mmap of the perf ring buffer failed (errno {mmapErrno}). " +
                 "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK); " +
                 "fewer buffer pages need less.";
-            if (throwOnRefusal) throw new NativeProfilerUnavailableException(message);
+            if (throwOnRefusal) throw new ProfilerUnavailableException(message);
             _set.Notes.Add($"thread {tid} not sampled: {message}");
             return null;
         }
         return new RingBuffer(fd, (byte*)map, length, pageSize);
     }
 
-    internal static NativeProfilerUnavailableException Refusal(int errno)
+    internal static ProfilerUnavailableException Refusal(int errno)
     {
         var paranoidText = ReadSmall("/proc/sys/kernel/perf_event_paranoid");
         var paranoid = int.TryParse(paranoidText, out var level) ? level : (int?)null;
         return errno switch
         {
-            EACCES or EPERM when paranoid > 2 => new NativeProfilerUnavailableException(
+            EACCES or EPERM when paranoid > 2 => new ProfilerUnavailableException(
                 $"perf_event_open was refused (errno {errno}): kernel.perf_event_paranoid is {paranoid}, " +
                 "and sampling the user space of your own process needs 2 or lower. " +
                 "Allow it with: sudo sysctl kernel.perf_event_paranoid=2 (or give the process CAP_PERFMON)."),
-            EACCES or EPERM => new NativeProfilerUnavailableException(
+            EACCES or EPERM => new ProfilerUnavailableException(
                 $"perf_event_open was refused (errno {errno}) although kernel.perf_event_paranoid is {paranoidText ?? "unknown"}. " +
                 "In a container the default seccomp profile blocks it: run with --cap-add PERFMON " +
                 "(Docker 20.10+, Kubernetes securityContext.capabilities.add: [PERFMON]) or a seccomp profile that allows perf_event_open. " +
                 "Otherwise a security module (SELinux, AppArmor) refuses it."),
-            ENOENT or ENODEV or EOPNOTSUPP or ENOSYS => new NativeProfilerUnavailableException(
+            ENOENT or ENODEV or EOPNOTSUPP or ENOSYS => new ProfilerUnavailableException(
                 $"perf_event_open is not available here (errno {errno}): the kernel has no perf events, " +
                 "or the sandbox (gVisor, some VMs) does not provide them."),
-            EMFILE => new NativeProfilerUnavailableException(
+            EMFILE => new ProfilerUnavailableException(
                 "perf_event_open: too many open files; one file descriptor is needed per thread (ulimit -n)."),
-            _ => new NativeProfilerUnavailableException($"perf_event_open failed (errno {errno})."),
+            _ => new ProfilerUnavailableException($"perf_event_open failed (errno {errno})."),
         };
     }
 

@@ -61,7 +61,7 @@ internal sealed class SampleSet
 /// </summary>
 internal interface ISampleSource : IDisposable
 {
-    /// <summary>Starts sampling. Throws <see cref="NativeProfilerUnavailableException"/> when the OS refuses.</summary>
+    /// <summary>Starts sampling. Throws <see cref="ProfilerUnavailableException"/> when the OS refuses.</summary>
     void Start();
 
     /// <summary>Stops sampling and returns everything recorded.</summary>

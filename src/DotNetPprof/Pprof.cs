@@ -9,6 +9,12 @@ public sealed class PprofOptions
     public string? Mutex { get; init; }
     public string? Heap { get; init; }
 
+    /// <summary>
+    /// Who samples the CPU profile. <see cref="CpuSampler.Auto"/>: the runtime (EventPipe) under JIT,
+    /// the OS (Linux perf_event) under NativeAOT.
+    /// </summary>
+    public CpuSampler CpuSampler { get; init; } = CpuSampler.Auto;
+
     internal IEnumerable<(ProfileKind Kind, string Path)> Targets()
     {
         if (Cpu is not null) yield return (ProfileKind.Cpu, Cpu);
@@ -42,7 +48,7 @@ public static class Pprof
         var targets = options.Targets().ToArray();
         if (targets.Length == 0) throw new ArgumentException("Set at least one output path.", nameof(options));
 
-        var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray());
+        var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray(), cpuSampler: options.CpuSampler);
         var session = new PprofSession(recording, targets);
         _current = session;
         return session;

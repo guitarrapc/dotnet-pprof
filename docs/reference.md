@@ -66,13 +66,16 @@ go tool pprof -diff_base Concat.allocs.pb.gz Builder.allocs.pb.gz   # compare tw
 
 Sample: [samples/Benchmarks](../samples/Benchmarks/Program.cs)
 
-## Native CPU profiles (NativeAOT, Linux)
+## NativeAOT and the OS CPU sampler (Linux)
+
+The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profile is sampled by the OS with `perf_event_open`, and `wall`, `allocs`, `mutex` and `heap` are refused at the start (`ProfilerUnavailableException`, 503 on the endpoints) until dotnet-pprof can read EventPipe traces without TraceEvent. Under JIT, `CpuSampler = CpuSampler.Os` picks the OS sampler for the CPU profile.
 
 ```csharp
-using var _ = NativePprof.StartCpuProfile("cpu.pb.gz"); // same DotNetPprof package
+using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });                              // JIT: EventPipe, NativeAOT: perf_event
+using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", CpuSampler = CpuSampler.Os });  // perf_event under JIT too
 ```
 
-The OS samples every thread with `perf_event_open`: AOT-compiled methods, code generated at run time (memfd) and native libraries all show up, and every frame keeps its address (`go tool pprof -addresses`). Linux only, call stacks by frame pointers. See [native.md](native.md).
+With the OS sampler, AOT-compiled methods, code generated at run time (memfd) and native libraries all show up, and every frame keeps its address (`go tool pprof -addresses`). Linux only, call stacks by frame pointers. See [native.md](native.md).
 
 Sample: [samples/NativeAotSample](../samples/NativeAotSample/Program.cs)
 

@@ -23,7 +23,10 @@ public sealed class ProfileBuilder
     // one location per function and line (no addresses: the runtime gives us resolved names)
     private readonly Dictionary<(ulong FunctionId, long Line, ulong InlinedFunctionId), ulong> _locationByFunction = new();
     private int _inlinedLocations;
-    private readonly List<(ulong Id, ulong FunctionId, long Line, ulong InlinedFunctionId)> _locations = [];
+    private readonly List<(ulong Id, ulong FunctionId, long Line, ulong InlinedFunctionId, ulong MappingId, ulong Address)> _locations = [];
+
+    // Mappings of native code (the OS sampler). Without any, one "[dotnet]" mapping holds every location.
+    private readonly List<(ulong Id, ulong Start, ulong Limit, ulong Offset, long File, long BuildId)> _mappings = [];
 
     private (long Type, long Unit)? _periodType;
     private long _period;
@@ -70,10 +73,30 @@ public sealed class ProfileBuilder
         {
             lid = (ulong)_locations.Count + 1;
             _locationByFunction[(fid, line, inlinedFid)] = lid;
-            _locations.Add((lid, fid, line, inlinedFid));
+            _locations.Add((lid, fid, line, inlinedFid, 1, 0));
             if (inlinedFid != 0 && _inlinedLocations++ == 0)
                 AddComment("dotnet-pprof: some frames are methods the JIT inlined, told from the IL of the call site; they have no line numbers");
         }
+        return lid;
+    }
+
+    /// <summary>Adds a mapping of native code (an executable, a library, a memfd) and returns its id.</summary>
+    internal ulong AddMapping(ulong start, ulong limit, ulong fileOffset, string file, string? buildId)
+    {
+        var id = (ulong)_mappings.Count + 1;
+        _mappings.Add((id, start, limit, fileOffset, Intern(file), buildId is null ? 0 : Intern(buildId)));
+        return id;
+    }
+
+    /// <summary>
+    /// A new location at a machine address, for profiles of native code: pprof keeps the address, so
+    /// -addresses and -disasm work. The caller deduplicates addresses. A mapping id of 0 means "unknown".
+    /// </summary>
+    internal ulong AddressLocation(ulong mappingId, ulong address, string functionName, string systemName, string fileName)
+    {
+        var fid = Function(functionName, fileName, systemName);
+        var lid = (ulong)_locations.Count + 1;
+        _locations.Add((lid, fid, 0, 0, mappingId, address));
         return lid;
     }
 
@@ -144,21 +167,36 @@ public sealed class ProfileBuilder
             });
         }
 
-        // A single mapping marked as already symbolized, so pprof does not try to resolve addresses.
-        w.Message(3, m =>
+        if (_mappings.Count == 0)
         {
-            m.UInt64(1, 1);
-            m.Int64(5, Intern("[dotnet]"));
-            m.Bool(7, true); // has_functions
-            m.Bool(8, true); // has_filenames
-            m.Bool(9, true); // has_line_numbers
-        });
+            // A single mapping marked as already symbolized, so pprof does not try to resolve addresses.
+            w.Message(3, m =>
+            {
+                m.UInt64(1, 1);
+                m.Int64(5, Intern("[dotnet]"));
+                m.Bool(7, true); // has_functions
+                m.Bool(8, true); // has_filenames
+                m.Bool(9, true); // has_line_numbers
+            });
+        }
+        foreach (var (id, start, limit, offset, file, buildId) in _mappings)
+            w.Message(3, m =>
+            {
+                m.UInt64(1, id);
+                m.UInt64(2, start);
+                m.UInt64(3, limit);
+                m.UInt64(4, offset);
+                m.Int64(5, file);
+                m.Int64(6, buildId);
+                m.Bool(7, true); // has_functions: names are resolved, pprof must not symbolize again
+            });
 
-        foreach (var (id, fid, line, inlinedFid) in _locations)
+        foreach (var (id, fid, line, inlinedFid, mappingId, address) in _locations)
             w.Message(4, m =>
             {
                 m.UInt64(1, id);
-                m.UInt64(2, 1);
+                m.UInt64(2, mappingId);
+                m.UInt64(3, address);
                 // Inlined functions come first, the function they were inlined into last.
                 if (inlinedFid != 0) m.Message(4, l => l.UInt64(1, inlinedFid));
                 m.Message(4, l => { l.UInt64(1, fid); if (line != 0) l.Int64(2, line); });

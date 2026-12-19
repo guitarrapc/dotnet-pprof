@@ -3,12 +3,13 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using DotNetPprof;
 
-// Native CPU profile: the OS samples every thread, so NativeAOT code, code generated at run time
-// (here: two blocks of x86-64 code in memfd, like a JIT of the app) and native libraries all show up.
+// The same Pprof.Start as under JIT. Under NativeAOT the CPU profile is sampled by the OS (Linux perf_event),
+// so AOT-compiled code, code generated at run time (here: two blocks of x86-64 code in memfd, like a JIT of
+// the app) and native libraries all show up.
 //
 //   dotnet publish -c Release -r linux-x64 && ./bin/Release/net10.0/linux-x64/publish/NativeAotSample
-//   go tool pprof -top out/native-cpu.pb.gz
-using var profile = NativePprof.StartCpuProfile("out/native-cpu.pb.gz");
+//   go tool pprof -top out/cpu.pb.gz
+using var profile = Pprof.Start(new() { Cpu = "out/cpu.pb.gz" });
 
 Console.WriteLine($"primes: {Work.Primes(400)}");
 Console.WriteLine($"hash rounds: {Work.Hash(300)}");

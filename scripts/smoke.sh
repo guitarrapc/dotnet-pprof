@@ -70,7 +70,7 @@ fixed="$(inuse_mb "$tuning/out/leak-v1.heap.pb.gz")"
 [ "${fixed:-999}" -le 20 ] || fail "fixed: ${fixed:-?} MB in use, expected almost nothing"
 echo "ok: leak ${leak} MB in use, fixed ${fixed} MB"
 
-echo "== NativeAOT sample (NativePprof: perf_event sampling, Linux only)"
+echo "== NativeAOT sample (Pprof.Start: the CPU profile comes from perf_event, Linux only)"
 if [ "$(uname -s)" = Linux ]; then
   paranoid="$(cat /proc/sys/kernel/perf_event_paranoid)"
   if [ "$paranoid" -gt 2 ] && [ -n "${CI:-}" ]; then
@@ -89,7 +89,7 @@ if [ "$(uname -s)" = Linux ]; then
     code=$?
     set -e
     [ "$code" = 3 ] || fail "NativeAOT sample exit code was $code, expected 3"
-    native="$work/out/native-cpu.pb.gz"
+    native="$work/out/cpu.pb.gz"
     # C#-like names from the .dbg file, the C# caller of a native library, and the code in memfd.
     expect "$native" 'NativeAotSample\.Work\.IsPrime$'
     expect "$native" 'System\.Security\.Cryptography\.SHA256\.HashData$'
