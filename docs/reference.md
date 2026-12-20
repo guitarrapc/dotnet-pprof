@@ -72,8 +72,10 @@ Sample: [samples/Benchmarks](../samples/Benchmarks/Program.cs)
 The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profile is sampled by the OS with `perf_event_open`, the wall profile from the OS too (on-CPU samples and context switches), or where context switches are refused from the SampleProfiler, read with dotnet-pprof's own nettrace reader. `allocs`, `mutex` and `heap` are refused at the start (`ProfilerUnavailableException`, 503 on the endpoints): the .NET 10 AOT runtime records those events without call stacks. Under JIT on Linux the CPU profile comes from the OS sampler too (the default `CpuSampler.Auto`); where it cannot run, from the runtime's SampleProfiler, marked `APPROXIMATE` in the comments.
 
 ```csharp
-using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });                              // JIT: EventPipe, NativeAOT: perf_event
+using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });                              // Linux: perf_event (JIT and NativeAOT)
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", CpuSampler = CpuSampler.Os });  // fail instead of falling back
+using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", CodeDirectory = "code" });       // save JIT and memfd code for -disasm (Linux)
+using var _ = Pprof.Start(new() { Event = new() { Name = "dTLB-load-misses", Path = "tlb.pb.gz" } }); // where an event happens (Linux)
 ```
 
 With the OS sampler, AOT-compiled methods, code generated at run time (memfd) and native libraries all show up, and every frame keeps its address (`go tool pprof -addresses`). Linux only, call stacks by frame pointers. See [native.md](native.md).

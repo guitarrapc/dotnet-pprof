@@ -28,6 +28,12 @@ public enum ProfileKind
     /// works the same under JIT and NativeAOT. Needs kernel.perf_event_paranoid 1 or lower (or CAP_PERFMON).
     /// </summary>
     Block,
+    /// <summary>
+    /// A CPU or kernel event (<see cref="PprofOptions.Event"/>): cycles, instructions, cache or TLB misses, page faults.
+    /// Sampled by the OS (Linux perf_event) every so many occurrences in a thread, at the stack where they happen.
+    /// Hardware events need a PMU, which many VMs do not expose.
+    /// </summary>
+    Event,
 }
 
 /// <summary>Who takes the samples of the CPU profile.</summary>
@@ -48,7 +54,7 @@ public enum CpuSampler
     /// The operating system (Linux perf_event): the real CPU time of every thread, also in native libraries
     /// and in code generated at run time, with an address per frame (-addresses, -disasm). Linux only for now;
     /// call stacks follow frame pointers. Under JIT the names of managed code come from the runtime's jitdump,
-    /// turned on for the recording. No source lines yet.
+    /// turned on for the recording, and their source lines from the JIT's events and the app's PDBs.
     /// </summary>
     Os,
 }

@@ -15,21 +15,21 @@ internal static class NativeProfileConverter
     public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space and, where allowed, the kernel; stacks by frame pointers)";
 
     public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment,
-        string countType = "samples", SourceLines? lines = null) =>
-        Convert([(samples, null)], symbols, valueType, comment, countType, lines);
+        string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds") =>
+        Convert([(samples, null)], symbols, valueType, comment, countType, lines, valueUnit);
 
     /// <summary>
     /// One profile of several sample sets, for example the on-CPU and off-CPU halves of the wall profile.
     /// A set with a state gets the label <c>thread_state</c> on its samples. The period is the first set's.
     /// </summary>
     public static ProfileBuilder Convert(IReadOnlyList<(SampleSet Samples, string? State)> parts, ISymbolizer symbols, string valueType,
-        string comment, string countType = "samples", SourceLines? lines = null)
+        string comment, string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds")
     {
         var samples = parts[0].Samples;
         var b = new ProfileBuilder()
             .AddSampleType(countType, "count")
-            .AddSampleType(valueType, "nanoseconds")
-            .SetPeriod(valueType, "nanoseconds", samples.PeriodNanos)
+            .AddSampleType(valueType, valueUnit)
+            .SetPeriod(valueType, valueUnit, samples.PeriodNanos)
             .AddComment(comment);
 
         // Resolve first, so the symbolizer knows every mapping before the locations point to them.
@@ -68,6 +68,45 @@ internal static class NativeProfileConverter
         foreach (var m in symbols.Mappings.OrderBy(m => m.File == exe ? 0 : 1).ThenBy(m => m.Start))
             mappingIds[m] = b.AddMapping(m.Start, m.Limit, m.FileOffset, m.File, m.BuildId);
 
+        // Generated code has no file for -disasm to read: save the code of its sampled functions, one ELF file per
+        // mapping, and point a mapping of that range at the file.
+        var saved = new Dictionary<CodeMapping, List<(ulong Start, ulong Limit, ulong Id)>>();
+        if (symbols.CodeDirectory is { } codeDirectory)
+        {
+            var functions = 0;
+            var candidates = frames.Values.Where(f => f.Mapping is not null && f.CodeStart != 0 && f.CodeEnd > f.CodeStart &&
+                f.CodeEnd - f.CodeStart <= 16 << 20 && f.CodeStart >= f.Mapping.Start && f.CodeEnd <= f.Mapping.Limit).ToList();
+            // Unmapped meanwhile (freed code, maybe other data at the address now): not saved.
+            var refresh = true;
+            candidates = candidates.Where(f =>
+            {
+                var still = symbols.StillMapped(f.Mapping!, f.CodeStart, f.CodeEnd, refresh);
+                refresh = false;
+                return still;
+            }).ToList();
+            foreach (var group in candidates.GroupBy(f => f.Mapping!))
+            {
+                // Named as pprof shows the function, so the -disasm regexp is the one that -list takes.
+                var list = group.Select(f => new CodeDump.Function(f.CodeStart, f.CodeEnd, f.Function)).DistinctBy(f => f.Start).OrderBy(f => f.Start).ToList();
+                // Functions far apart go to separate files: the bytes between them would be saved too.
+                var clusters = new List<List<CodeDump.Function>>();
+                foreach (var f in list)
+                {
+                    if (clusters.Count == 0 || f.Start > clusters[^1].Max(c => c.End) + CodeDump.MaxGap) clusters.Add([]);
+                    clusters[^1].Add(f);
+                }
+                foreach (var cluster in clusters)
+                {
+                    if (CodeDump.Write(codeDirectory, LinuxSymbolizer.MappingLabel(group.Key.File).Trim('[', ']'), cluster, (group.Key.Start, group.Key.Limit)) is not { } file) continue;
+                    if (!saved.TryGetValue(group.Key, out var ranges)) saved[group.Key] = ranges = [];
+                    ranges.Add((file.Start, file.Limit, b.AddMapping(file.Start, file.Limit, file.Offset, file.Path, null)));
+                    functions += cluster.Count(f => f.End <= file.Limit);
+                }
+            }
+            if (saved.Count > 0)
+                b.AddComment($"dotnet-pprof native: the code of {functions} generated functions is saved in {Path.GetFullPath(codeDirectory)} for -disasm");
+        }
+
         // Under JIT, JIT code gets its source line (and a method the JIT inlined there) from the JIT's events.
         // The inlined method depends on the frame below, so such locations are per (address, callee).
         var locations = new Dictionary<(ulong Address, bool Return, string? Callee, string Function), ulong>();
@@ -81,6 +120,9 @@ internal static class NativeProfileConverter
             if (source.InlinedName is null) callee = null;
             if (locations.TryGetValue((address, returnAddress, callee, frame.Function), out var id)) return id;
             var mappingId = frame.Mapping is { } m ? mappingIds[m] : 0;
+            if (frame.Mapping is { } sm && saved.TryGetValue(sm, out var ranges))
+                foreach (var file in ranges)
+                    if (address >= file.Start && address < file.Limit) mappingId = file.Id;
             if (source.File is null && frame.SourceFile is not null) source = new SourceLines.Frame(frame.SourceFile, frame.SourceLine);
             id = b.AddressLocation(mappingId, address, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line,
                 source.InlinedName is { } inlined ? (inlined, source.InlinedFile ?? "") : null);

@@ -23,7 +23,9 @@ internal sealed class RegisteredCode
 
     public int Count => _regions.Length;
 
-    public bool TryFind(ulong address, int epoch, out string name, out ulong start)
+    public bool TryFind(ulong address, int epoch, out string name, out ulong start) => TryFind(address, epoch, out name, out start, out _);
+
+    public bool TryFind(ulong address, int epoch, out string name, out ulong start, out ulong end)
     {
         var i = Array.BinarySearch(_starts, address);
         if (i < 0) i = ~i - 1;
@@ -36,11 +38,12 @@ internal sealed class RegisteredCode
             {
                 name = r.Name;
                 start = r.Start;
+                end = r.End;
                 return true;
             }
         }
         name = "";
-        start = 0;
+        start = end = 0;
         return false;
     }
 }

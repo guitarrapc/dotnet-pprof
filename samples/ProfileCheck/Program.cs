@@ -7,8 +7,14 @@ using DotNetPprof;
 // and its elapsed time; the profiles are written next to it, and expected.txt has the reference numbers.
 //
 //   ProfileCheck <out-dir> [--runtime-cpu] [--cpu-only] [--no-block]   (block needs kernel.perf_event_paranoid 1 or lower)
+//   ProfileCheck <out-dir> --event <perf event> [--period N]          (the event profile against a counting perf event: EventCheck.cs)
 var dir = args.Length > 0 ? args[0] : "out";
 Directory.CreateDirectory(dir);
+if (args.Contains("--event"))
+{
+    EventCheck.Run(dir, args);
+    return;
+}
 var runtimeCpu = args.Contains("--runtime-cpu");
 var cpuOnly = args.Contains("--cpu-only");
 

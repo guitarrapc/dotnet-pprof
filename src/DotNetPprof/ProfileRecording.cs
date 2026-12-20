@@ -29,6 +29,9 @@ internal sealed class ProfileRecording
     private readonly HashSet<ProfileKind> _nativeKinds;
     private readonly EventPipeRecording? _eventPipe;
     private readonly AotWallRecording? _aotWall;
+
+    /// <summary>Where OS-sampled profiles save the machine code of functions without a file (<see cref="PprofOptions.CodeDirectory"/>).</summary>
+    internal string? CodeDirectory { get; set; }
     private readonly string? _cpuFallback;
     private string? _linesMissing;
     private readonly SemaphoreSlim? _gate;
@@ -74,7 +77,8 @@ internal sealed class ProfileRecording
     /// process BenchmarkDotNet starts for a benchmark). For the current process only one recording runs
     /// at a time: a second start throws <see cref="ProfilerBusyException"/>.
     /// </summary>
-    public static ProfileRecording Start(IReadOnlyCollection<ProfileKind> kinds, int? processId = null, CpuSampler cpuSampler = CpuSampler.Auto)
+    public static ProfileRecording Start(IReadOnlyCollection<ProfileKind> kinds, int? processId = null, CpuSampler cpuSampler = CpuSampler.Auto,
+        Native.Sampling.Linux.PerfEventSpec? perfEvent = null)
     {
         if (kinds.Count == 0) throw new ArgumentException("At least one profile kind is required.", nameof(kinds));
         var pid = processId ?? Environment.ProcessId;
@@ -83,6 +87,12 @@ internal sealed class ProfileRecording
         var block = distinct.Contains(ProfileKind.Block);
         if (block && !inProcess)
             throw new NotSupportedException("The block profile samples the current process only.");
+        if (distinct.Contains(ProfileKind.Event) != (perfEvent is not null))
+            throw new ArgumentException("The event profile needs its event (PprofOptions.Event).", nameof(kinds));
+        if (perfEvent is not null && !inProcess)
+            throw new NotSupportedException("The event profile samples the current process only.");
+        if (perfEvent is not null && !OperatingSystem.IsLinux())
+            throw new ProfilerUnavailableException("the event profile (perf events) is available on Linux only for now.");
 
         // A feature switch: NativeAOT compiles only this branch, so TraceEvent is trimmed away.
         if (!RuntimeFeature.IsDynamicCodeSupported)
@@ -98,7 +108,7 @@ internal sealed class ProfileRecording
             if (!inProcess)
                 throw new NotSupportedException("Under NativeAOT only the current process can be recorded.");
             var wall = distinct.Contains(ProfileKind.Wall);
-            return StartGated(inProcess, distinct.Contains(ProfileKind.Cpu), block, wall, parts =>
+            return StartGated(inProcess, distinct.Contains(ProfileKind.Cpu), block, wall, perfEvent, parts =>
             {
                 if (wall && !parts.NativeKinds.Contains(ProfileKind.Wall)) parts.AotWall = AotWallRecording.Start();
             });
@@ -118,9 +128,9 @@ internal sealed class ProfileRecording
         // The wall profile from the OS too (the runtime's SampleProfiler suspends every thread each millisecond),
         // where perf_event allows the context switches; otherwise from the runtime.
         var osWall = distinct.Contains(ProfileKind.Wall) && inProcess && OperatingSystem.IsLinux();
-        return StartGated(inProcess, osCpu, block, osWall, parts =>
+        return StartGated(inProcess, osCpu, block, osWall, perfEvent, parts =>
         {
-            var eventPipeKinds = distinct.Where(k => !parts.NativeKinds.Contains(k) && k != ProfileKind.Block).ToArray();
+            var eventPipeKinds = distinct.Where(k => !parts.NativeKinds.Contains(k) && k is not (ProfileKind.Block or ProfileKind.Event)).ToArray();
             // OS-sampled profiles under JIT take their source lines from the JIT's events: a session runs for them
             // too (with no kinds of its own if need be). Without it the profiles are still right, without lines.
             if (eventPipeKinds.Length > 0)
@@ -140,7 +150,8 @@ internal sealed class ProfileRecording
         }, cpuFallback: fallback, allowCpuFallback: cpuSampler == CpuSampler.Auto);
     }
 
-    private static ProfileRecording StartGated(bool inProcess, bool osCpu, bool block, bool osWall, Action<Parts> startRuntimePart,
+    private static ProfileRecording StartGated(bool inProcess, bool osCpu, bool block, bool osWall, Native.Sampling.Linux.PerfEventSpec? perfEvent,
+        Action<Parts> startRuntimePart,
         string? cpuFallback = null, bool allowCpuFallback = false)
     {
         var gate = inProcess ? Gate : null;
@@ -151,12 +162,12 @@ internal sealed class ProfileRecording
             var sw = Stopwatch.StartNew();
             var startTime = DateTimeOffset.UtcNow;
             parts.CpuFallback = cpuFallback;
-            if (osCpu || block || osWall)
+            if (osCpu || block || osWall || perfEvent is not null)
             {
                 // Under NativeAOT the wall profile can come from the runtime instead: a missing OS is no error for it.
                 NativeRecording native;
                 try { native = NativeRecording.Create(cpu: osCpu); }
-                catch (ProfilerUnavailableException e) when (!block && (!osCpu || allowCpuFallback))
+                catch (ProfilerUnavailableException e) when (!block && perfEvent is null && (!osCpu || allowCpuFallback))
                 {
                     if (osCpu) parts.CpuFallback = e.Message;
                     native = null!;
@@ -190,6 +201,11 @@ internal sealed class ProfileRecording
                         {
                             // Context switches need kernel.perf_event_paranoid 1 or lower: the wall profile comes from the runtime then.
                         }
+                    }
+                    if (perfEvent is not null)
+                    {
+                        native.StartEvent(perfEvent);
+                        parts.NativeKinds.Add(ProfileKind.Event);
                     }
                     if (parts.NativeKinds.Count == 0)
                     {
@@ -257,7 +273,7 @@ internal sealed class ProfileRecording
                     {
                         try
                         {
-                            var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines)).ConfigureAwait(false);
+                            var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines, CodeDirectory)).ConfigureAwait(false);
                             profile.SetTime(_start, nativeElapsed);
                             if (_linesMissing is not null)
                                 profile.AddComment("dotnet-pprof: no source lines for JIT code: " + _linesMissing);
@@ -277,7 +293,7 @@ internal sealed class ProfileRecording
             }
             if (_aotWall is not null)
             {
-                var wall = await _aotWall.StopAsync().ConfigureAwait(false);
+                var wall = await _aotWall.StopAsync(CodeDirectory).ConfigureAwait(false);
                 wall.SetTime(_start, _sw.Elapsed);
                 result[ProfileKind.Wall] = wall;
             }

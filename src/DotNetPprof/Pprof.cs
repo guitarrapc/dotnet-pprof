@@ -17,6 +17,20 @@ public sealed class PprofOptions
     /// </summary>
     public CpuSampler CpuSampler { get; init; } = CpuSampler.Auto;
 
+    /// <summary>
+    /// A directory where the OS-sampled profiles (cpu, wall, block) save the machine code of the sampled functions
+    /// that have no file on disk: JIT and ReadyToRun methods, and code registered with <see cref="NativeCode.Register"/>
+    /// (for example in memfd). One small ELF file per memory mapping; the profile points at them, so
+    /// <c>pprof -disasm</c> and <c>weblist</c> show their instructions. Null (the default): nothing is saved.
+    /// </summary>
+    public string? CodeDirectory { get; init; }
+
+    /// <summary>
+    /// A profile of a CPU or kernel event instead of time: where the cycles, cache misses, TLB misses or page faults
+    /// happen. Sampled by the OS (Linux perf_event, JIT and NativeAOT) at the stack of the thread that caused them.
+    /// </summary>
+    public EventProfile? Event { get; init; }
+
     internal IEnumerable<(ProfileKind Kind, string Path)> Targets()
     {
         if (Cpu is not null) yield return (ProfileKind.Cpu, Cpu);
@@ -25,7 +39,34 @@ public sealed class PprofOptions
         if (Mutex is not null) yield return (ProfileKind.Mutex, Mutex);
         if (Heap is not null) yield return (ProfileKind.Heap, Heap);
         if (Block is not null) yield return (ProfileKind.Block, Block);
+        if (Event is not null) yield return (ProfileKind.Event, Event.Path);
     }
+}
+
+/// <summary>
+/// A profile of a perf event (<see cref="PprofOptions.Event"/>). The value of a sample is the number of events it stands
+/// for (its period), so a function's value is how many of the events happened in it.
+/// </summary>
+public sealed class EventProfile
+{
+    /// <summary>
+    /// The event, by its <c>perf list</c> name. Hardware (needs a PMU, which many VMs do not expose): <c>cycles</c>,
+    /// <c>instructions</c>, <c>cache-references</c>, <c>cache-misses</c>, <c>branch-misses</c>, <c>ref-cycles</c>,
+    /// cache events such as <c>L1-dcache-load-misses</c>, <c>LLC-load-misses</c>, <c>dTLB-load-misses</c>,
+    /// <c>iTLB-load-misses</c>, and raw codes (<c>r01c4</c>). Software: <c>page-faults</c>, <c>minor-faults</c>,
+    /// <c>major-faults</c>, <c>cpu-migrations</c>.
+    /// </summary>
+    public required string Name { get; init; }
+
+    /// <summary>Where to write the profile.</summary>
+    public required string Path { get; init; }
+
+    /// <summary>
+    /// Events between two samples of a thread. 0 (the default): about one sample per millisecond of a busy thread for
+    /// cycles and instructions (1,000,003), 100,003 for cache accesses, 10,007 for misses, 1 for faults; more where
+    /// the kernel allows fewer samples per second (kernel.perf_event_max_sample_rate), so the sampling is not throttled.
+    /// </summary>
+    public long Period { get; init; }
 }
 
 /// <summary>
@@ -51,7 +92,9 @@ public static class Pprof
         var targets = options.Targets().ToArray();
         if (targets.Length == 0) throw new ArgumentException("Set at least one output path.", nameof(options));
 
-        var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray(), cpuSampler: options.CpuSampler);
+        var perfEvent = options.Event is { } e ? Native.Sampling.Linux.PerfEvents.Parse(e.Name, e.Period) : null;
+        var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray(), cpuSampler: options.CpuSampler, perfEvent: perfEvent);
+        recording.CodeDirectory = options.CodeDirectory;
         var session = new PprofSession(recording, targets);
         _current = session;
         return session;

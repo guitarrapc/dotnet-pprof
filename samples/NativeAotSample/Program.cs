@@ -11,10 +11,14 @@ using DotNetPprof;
 //   go tool pprof -top out/cpu.pb.gz     (the OS sampler: CPU time of every kind of code)
 //   go tool pprof -top out/wall.pb.gz    (the runtime's SampleProfiler: also time spent waiting)
 //   go tool pprof -top out/block.pb.gz   (with --block: where threads block, and for how long)
+// Made before the profile, so its memory is still mapped when the profile is written and its code can be saved.
+using var code = GeneratedCode.IsAvailable ? new GeneratedCode() : null;
 using var profile = Pprof.Start(new()
 {
     Cpu = "out/cpu.pb.gz",
     Wall = "out/wall.pb.gz",
+    // The code generated below has no file: save it, so pprof -disasm can show its instructions.
+    CodeDirectory = "out/code",
     // Off-CPU time (where threads block): needs kernel.perf_event_paranoid 1 or lower.
     Block = args.Contains("--block") ? "out/block.pb.gz" : null,
 });
@@ -30,9 +34,8 @@ workers.ForEach(t => t.Join());
 sleeper.Join();
 Console.WriteLine($"lock count: {Work.Contend(4, 300)}");
 Console.WriteLine("workers: done");
-if (GeneratedCode.IsAvailable)
+if (code is not null)
 {
-    using var code = new GeneratedCode();
     // One block is registered and gets its name; the other one stays "[memfd:sample-jit]" with its address.
     NativeCode.Register(code.Named, GeneratedCode.BlockSize, "jit_block_hot");
     code.Run(code.Named, milliseconds: 400);
