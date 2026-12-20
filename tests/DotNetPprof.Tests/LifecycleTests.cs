@@ -1,0 +1,135 @@
+using System.Diagnostics;
+
+namespace DotNetPprof.Tests;
+
+// Pprof.Start allows one recording per process: these tests run one at a time.
+[CollectionDefinition(nameof(LifecycleState), DisableParallelization = true)]
+public sealed class LifecycleState;
+
+/// <summary>How a recording behaves inside the app: stop on a UI thread, failed writes, a start after a failure.</summary>
+[Collection(nameof(LifecycleState))]
+public sealed class LifecycleTests : IDisposable
+{
+    private readonly string _dir = Directory.CreateTempSubdirectory("dotnet-pprof-lifecycle-").FullName;
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+
+    private static void Spin(TimeSpan time)
+    {
+        var sw = Stopwatch.StartNew();
+        ulong x = 1;
+        while (sw.Elapsed < time) x = x * 6364136223846793005 + 1;
+        GC.KeepAlive(x);
+    }
+
+    /// <summary>
+    /// A context like WPF's or WinForms': continuations posted to it run only when its thread pumps, which it does
+    /// not while it waits in Dispose.
+    /// </summary>
+    private sealed class BlockedUiContext : SynchronizationContext
+    {
+        private int _posted;
+        public int Posted => _posted;
+        public override void Post(SendOrPostCallback d, object? state) => Interlocked.Increment(ref _posted);
+        public override void Send(SendOrPostCallback d, object? state) => d(state);
+    }
+
+    [Theory]
+    [InlineData("cpu")]
+    [InlineData("wall")]
+    [InlineData("allocs")]
+    public void DisposeOnUiThreadDoesNotHang(string kind)
+    {
+        var path = Path.Combine(_dir, kind + ".pb.gz");
+        var options = kind switch
+        {
+            "cpu" => new PprofOptions { Cpu = path },
+            "wall" => new PprofOptions { Wall = path },
+            _ => new PprofOptions { Allocs = path },
+        };
+        var context = new BlockedUiContext();
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(context);
+                var session = Pprof.Start(options);
+                Spin(TimeSpan.FromMilliseconds(100));
+                session.Dispose();
+            }
+            catch (Exception e) { error = e; }
+        }) { IsBackground = true };
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(60)), $"Dispose did not return; {context.Posted} continuations wait for the UI thread");
+        Assert.Null(error);
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public void FailedWriteKeepsTheOthersAndRemovesTheStaleFile()
+    {
+        // The cpu path is a directory: it cannot be written. The wall path holds the file of an earlier run.
+        var cpu = Directory.CreateDirectory(Path.Combine(_dir, "cpu-is-a-directory")).FullName;
+        var wall = Path.Combine(_dir, "wall.pb.gz");
+        File.WriteAllText(wall, "old");
+
+        var session = Pprof.Start(new PprofOptions { Cpu = cpu, Wall = wall });
+        Spin(TimeSpan.FromMilliseconds(100));
+        var result = session.Stop(); // must not throw
+
+        Assert.False(result.Succeeded);
+        var cpuOut = Assert.Single(result.Outputs, o => o.Kind == ProfileKind.Cpu);
+        Assert.False(cpuOut.Written);
+        Assert.NotNull(cpuOut.Error);
+        Assert.True(Assert.Single(result.Outputs, o => o.Kind == ProfileKind.Wall).Written);
+        // The wall profile replaced the old file: a gzip file, not "old".
+        var bytes = File.ReadAllBytes(wall);
+        Assert.True(bytes.Length > 3 && bytes[0] == 0x1f && bytes[1] == 0x8b);
+        // No temporary file is left next to either path.
+        Assert.Empty(Directory.EnumerateFiles(_dir, "*.tmp", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void WriteBelowAFileIsReportedNotThrown()
+    {
+        // A file where the directory should be: the profile cannot be written below it.
+        var blocker = Path.Combine(_dir, "blocker");
+        File.WriteAllText(blocker, "x");
+        var cpu = Path.Combine(blocker, "cpu.pb.gz");
+        var session = Pprof.Start(new PprofOptions { Cpu = cpu });
+        var result = session.Stop();
+        Assert.False(Assert.Single(result.Outputs).Written);
+    }
+
+    [Fact]
+    public void DisposeNeverThrowsAndStartWorksAfterAFailure()
+    {
+        var cpu = Directory.CreateDirectory(Path.Combine(_dir, "dir")).FullName;
+        var session = Pprof.Start(new PprofOptions { Cpu = cpu });
+        session.Dispose();
+        session.Dispose(); // twice is fine
+
+        var next = Path.Combine(_dir, "next.pb.gz");
+        using (Pprof.Start(new PprofOptions { Cpu = next })) Spin(TimeSpan.FromMilliseconds(100));
+        Assert.True(File.Exists(next));
+    }
+
+    [Fact]
+    public async Task StopAsyncReportsWhatWasWritten()
+    {
+        var cpu = Path.Combine(_dir, "cpu.pb.gz");
+        var wall = Path.Combine(_dir, "sub", "wall.pb.gz");
+        var session = Pprof.Start(new PprofOptions { Cpu = cpu, Wall = wall });
+        Spin(TimeSpan.FromMilliseconds(100));
+        var result = await session.StopAsync();
+        Assert.True(result.Succeeded);
+        Assert.Equal([cpu, wall], result.Outputs.Select(o => o.Path));
+        Assert.True(File.Exists(cpu));
+        Assert.True(File.Exists(wall));
+        Assert.Same(result, await session.StopAsync());
+    }
+}

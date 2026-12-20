@@ -18,16 +18,16 @@ public static class PprofCollector
         var recording = ProfileRecording.Start([kind]);
         try
         {
-            if (started is not null) await started();
-            await Task.Delay(duration, cancellationToken);
+            if (started is not null) await started().ConfigureAwait(false);
+            await Task.Delay(duration, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
             // The caller went away (or could not be answered): stop the session so the next request can start, then rethrow.
-            try { await recording.StopAsync(); } catch { /* the original error matters more */ }
+            try { await recording.StopAsync().ConfigureAwait(false); } catch { /* the original error matters more */ }
             throw;
         }
-        var profiles = await recording.StopAsync();
+        var profiles = await recording.StopAsync().ConfigureAwait(false);
         return profiles[kind];
     }
 }

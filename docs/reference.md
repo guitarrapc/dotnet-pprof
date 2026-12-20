@@ -18,7 +18,13 @@ go tool pprof -http=: cpu.pb.gz
 
 - The files are written on `Dispose` (the end of `Main`). `Pprof.Stop()` stops the profile explicitly.
 - When `Dispose` does not run, for example after `Environment.Exit`, the files are still written on `ProcessExit`. Go has no such safety net: `os.Exit` skips `defer`. At that point the diagnostics port is already closed and no rundown is possible, so the header shows `WARNING ... without rundown`. In our tests the method names were still resolved, but the end of the recording can be missing.
-- A failure to write the profile never throws into the app and never changes its exit code. It is only reported on stderr.
+- `Stop`, `Dispose` and `DisposeAsync` never throw, also from a UI thread (a single-threaded `SynchronizationContext`), and never change the exit code. When one profile cannot be made or written, the others are still written. The failed one leaves no file at its path, so an older file there is not taken for this recording. A profile is written to a temporary file next to its path and then moved there, so a failed write leaves no partial file either. Each failure is reported on stderr and in the result of `Stop` / `StopAsync`:
+
+```csharp
+var result = session.Stop();
+foreach (var o in result.Outputs)
+    if (!o.Written) Console.WriteLine($"{o.Kind} {o.Path}: {o.Error!.Message}");
+```
 
 Sample: [samples/ConsoleSample](../samples/ConsoleSample/Program.cs)
 
