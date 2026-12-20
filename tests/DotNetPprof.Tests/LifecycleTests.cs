@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using DotNetPprof.Native.Sampling;
+using DotNetPprof.Native.Sampling.Linux;
 
 namespace DotNetPprof.Tests;
 
@@ -131,5 +133,59 @@ public sealed class LifecycleTests : IDisposable
         Assert.True(File.Exists(cpu));
         Assert.True(File.Exists(wall));
         Assert.Same(result, await session.StopAsync());
+    }
+}
+
+/// <summary>A child process the app starts while sampling is not in the app's profiles.</summary>
+[Collection(nameof(LifecycleState))]
+public sealed class ChildProcessTests
+{
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]   // a kernel before 5.13: the pid of each record leaves the child out
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void ChildProcessSamplesAreLeftOut(bool offCpu, bool inheritThread)
+    {
+        var mode = offCpu ? PerfMode.OffCpu : PerfMode.Cpu;
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        Assert.SkipWhen(File.Exists("/bin/sh") == false, "needs /bin/sh");
+        var source = new PerfEventSource(1_000_000, 64, null, mode, withPreempted: offCpu) { InheritThread = inheritThread };
+        try { source.Start(); }
+        catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); }
+        int child;
+        SampleSet set;
+        try
+        {
+            // A busy child (on CPU) that also sleeps (context switches).
+            using var p = Process.Start(new ProcessStartInfo("/bin/sh", "-c \"i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; sleep 0.05; sleep 0.05\""))!;
+            child = p.Id;
+            p.WaitForExit();
+        }
+        finally
+        {
+            set = source.Stop();
+        }
+        Assert.DoesNotContain(set.Stacks, s => s.Tid == child);
+        if (source.AllOffCpu is { } all) Assert.DoesNotContain(all.Stacks, s => s.Tid == child);
+    }
+}
+
+[Collection(nameof(LifecycleState))]
+public sealed class OutputPathTests
+{
+    [Fact]
+    public void TwoProfilesAtOnePathAreRefusedAtTheStart()
+    {
+        var dir = Path.GetTempPath();
+        var e = Assert.Throws<ArgumentException>(() => Pprof.Start(new PprofOptions
+        {
+            Cpu = Path.Combine(dir, "shared.pb.gz"),
+            Wall = Path.Combine(dir, ".", "shared.pb.gz"), // the same file, spelled otherwise
+        }));
+        Assert.Contains("cpu and wall", e.Message);
+        // Nothing was started: the next start works.
+        var path = Path.Combine(Directory.CreateTempSubdirectory("dotnet-pprof-path-").FullName, "cpu.pb.gz");
+        Assert.True(Pprof.Start(new PprofOptions { Cpu = path }).Stop().Succeeded);
     }
 }

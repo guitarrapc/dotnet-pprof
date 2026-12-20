@@ -72,6 +72,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong FlagExcludeCallchainKernel = 1UL << 21;
     private const nuint PERF_FLAG_FD_CLOEXEC = 8;
     private const ulong FlagInherit = 1UL << 1;
+    // Linux 5.13: only the threads of the process inherit the event, not its child processes.
+    private const ulong FlagInheritThread = 1UL << 35;
     private const nuint PERF_EVENT_IOC_SET_OUTPUT = 0x2405;
     private const uint PERF_ATTR_SIZE_VER5 = 112; // has sample_max_stack (Linux 4.8)
     private const uint PERF_RECORD_LOST = 2;
@@ -98,6 +100,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private SampleSet _set;
     private int _readerTid;
     private readonly ulong[] _stackScratch = new ulong[1024];
+    private static readonly int ProcessId = Environment.ProcessId;
+    // inherit_thread until the kernel refuses it (before 5.13); then the records of child processes are left out by their pid.
+    internal bool InheritThread { get => _inheritThread; set => _inheritThread = value; }
+    private bool _inheritThread = true;
+    private long _otherProcessRecords;
 
     /// <param name="periodNanos">CPU time between two samples of a thread.</param>
     /// <param name="dataPages">Ring buffer pages per thread, a power of two.</param>
@@ -148,6 +155,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     {
         _stopping = true;
         _reader?.Join();
+        if (_otherProcessRecords > 0)
+            _set.Notes.Add($"{_otherProcessRecords} records of child processes left out (this kernel has no inherit_thread)");
         if (_offAllSet is not null)
         {
             foreach (var (tid, name) in _set.ThreadNames) _offAllSet.NameThread(tid, name);
@@ -355,12 +364,22 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         // wakeup_watermark: the reader is woken when a buffer is half full, so a burst does not overflow it
         // before the next drain (otherwise every 10 ms).
         *(ulong*)(attr + 40) |= FlagWatermark;
+        // A child process (Process.Start forks) would inherit the events too, and its samples would be named from
+        // the mappings of this process.
+        if (_inheritThread) *(ulong*)(attr + 40) |= FlagInheritThread;
         *(uint*)(attr + 48) = (uint)(_dataPages * Environment.SystemPageSize / 2);
         if (SampleLinkRegister) *(ulong*)(attr + 80) = Arm64LinkRegister; // sample_regs_user
 
         var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
         if (fd >= 0) return fd;
         if (errno == ESRCH) return -1; // the thread ended meanwhile
+        if (_inheritThread && _buffers.Count == 0 && errno is EINVAL or E2BIG)
+        {
+            // The first event: a kernel before 5.13 does not know inherit_thread. The pid of each record tells
+            // the child processes apart then.
+            _inheritThread = false;
+            return OpenEvent(tid, cpu, throwOnRefusal);
+        }
         if (_mode == PerfMode.Cpu && KernelSampled && _buffers.Count == 0 && errno is EACCES or EPERM)
         {
             // The first event: the kernel is not allowed here, user space may be.
@@ -444,6 +463,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private void OnRecord(uint type, ushort misc, ReadOnlySpan<byte> record)
     {
+        // A sample has the pid after the ip; a switch record has it first (sample_id). Records of child processes
+        // (a kernel without inherit_thread) are left out.
+        var pidOffset = type == PERF_RECORD_SAMPLE ? 8 : type == PERF_RECORD_SWITCH ? 0 : -1;
+        if (pidOffset >= 0 && record.Length >= pidOffset + 4 && MemoryMarshal.Read<int>(record[pidOffset..]) != ProcessId)
+        {
+            _otherProcessRecords++;
+            return;
+        }
         switch (type)
         {
             case PERF_RECORD_SAMPLE when _mode == PerfMode.OffCpu:

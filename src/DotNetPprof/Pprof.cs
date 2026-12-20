@@ -91,6 +91,13 @@ public static class Pprof
     {
         var targets = options.Targets().ToArray();
         if (targets.Length == 0) throw new ArgumentException("Set at least one output path.", nameof(options));
+        // Two profiles at one path: the second would replace the first, without a word.
+        var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var shared = targets.GroupBy(t => System.IO.Path.GetFullPath(t.Path), comparer).FirstOrDefault(g => g.Count() > 1);
+        if (shared is not null)
+            throw new ArgumentException(
+                $"The {string.Join(" and ", shared.Select(t => t.Kind.ToString().ToLowerInvariant()))} profiles have the same path ({shared.Key}): " +
+                "each needs its own file.", nameof(options));
 
         var perfEvent = options.Event is { } e ? Native.Sampling.Linux.PerfEvents.Parse(e.Name, e.Period) : null;
         var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray(), cpuSampler: options.CpuSampler, perfEvent: perfEvent);
