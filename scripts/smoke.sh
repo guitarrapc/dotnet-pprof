@@ -106,6 +106,15 @@ if [ "$(uname -s)" = Linux ]; then
         || { go tool pprof -peek 'jit_block_hot' "$native"; fail "jit_block_hot has no C# caller"; }
       echo "ok: jit_block_hot is called from GeneratedCode.Run"
     fi
+    # Source lines of AOT code, from the DWARF line table in the .dbg file (IsPrime's loop is lines 63-65).
+    go tool pprof -list 'Work\.IsPrime' "$native" | grep -E '^ +[^ ]+ +[0-9.]+m?s +6[345]:' >/dev/null \
+      || { go tool pprof -list 'Work\.IsPrime' "$native" | head -20; fail "NativeAOT: no source lines for Work.IsPrime"; }
+    echo "ok: NativeAOT code has source lines"
+    # TraceEvent's Windows-only native files (ETW, PDB reading) stay out of the output.
+    if ls "$aot" | grep -Eiq 'msdia140|KernelTraceControl|TraceReloggerLib|Dia2Lib'; then
+      ls -R "$aot"; fail "the AOT output has TraceEvent's Windows native files"
+    fi
+    echo "ok: no Windows native files in the AOT output"
     # Wall clock under NativeAOT: the SampleProfiler read without TraceEvent, names from ELF symbols.
     expect "$work/out/wall.pb.gz" 'NativeAotSample\.Work\.Wait$'
     go tool pprof -top "$work/out/wall.pb.gz" | grep -q 'Type: wall' || fail "wall.pb.gz is not a wall profile"

@@ -17,7 +17,10 @@ internal sealed class CodeMapping
 /// <param name="Function">The name pprof shows (C#-like for NativeAOT methods).</param>
 /// <param name="SystemName">The raw symbol.</param>
 /// <param name="Osr">A .NET OSR method (JIT): it runs on the frame of its tier-0 version, which the walk shows above it.</param>
-internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName, bool Osr = false);
+/// <param name="SourceFile">The source file from the file's DWARF line table (NativeAOT code, native libraries with debug info).</param>
+/// <param name="SourceLine">The line in <paramref name="SourceFile"/>.</param>
+internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName, bool Osr = false,
+    string? SourceFile = null, int SourceLine = 0);
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses

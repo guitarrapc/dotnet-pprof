@@ -170,7 +170,7 @@ Showing nodes accounting for 4351ms, 100% of 4351ms total
 
 `HashLoop` is called by the `/cpu` endpoint lambda (`<Main>$>b__0_0`), and all of its time is in `SHA256.HashData`.
 
-`list` works but shows no source lines yet: profiles are at function level for now, so `list Work.Hash` prints only the function total.
+`list Workloads.HashLoop` shows the time per source line. The lines come from the app's portable PDB (JIT and ReadyToRun code) or from the DWARF line table that NativeAOT writes into the `.dbg` file; without them `list` prints only the function total.
 
 ## 4. Analyze in the browser: graph and flame graph
 

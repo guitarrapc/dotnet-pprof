@@ -70,7 +70,10 @@ internal sealed class SymbolTable
     public int Count => _starts.Length;
 
     /// <summary>The symbol that contains <paramref name="address"/>, if any.</summary>
-    public bool TryFind(ulong address, out string name, out ulong start)
+    public bool TryFind(ulong address, out string name, out ulong start) => TryFind(address, out name, out start, out _);
+
+    /// <summary>The symbol that contains <paramref name="address"/>, with the end of its range.</summary>
+    public bool TryFind(ulong address, out string name, out ulong start, out ulong end)
     {
         var i = Array.BinarySearch(_starts, address);
         if (i < 0) i = ~i - 1;
@@ -78,7 +81,7 @@ internal sealed class SymbolTable
         for (var j = i; j >= 0 && j > i - 4; j--)
         {
             var size = _sizes[j];
-            var end = size != 0 ? _starts[j] + size : (j + 1 < _starts.Length ? _starts[j + 1] : ulong.MaxValue);
+            end = size != 0 ? _starts[j] + size : (j + 1 < _starts.Length ? _starts[j + 1] : ulong.MaxValue);
             if (address >= _starts[j] && address < end)
             {
                 name = Name(j);
@@ -87,7 +90,7 @@ internal sealed class SymbolTable
             }
         }
         name = "";
-        start = 0;
+        start = end = 0;
         return false;
     }
 
