@@ -116,8 +116,9 @@ if [ "$(uname -s)" = Linux ]; then
       go tool pprof -peek 'jit_block_hot' "$native" | grep -q 'GeneratedCode.Run' \
         || { go tool pprof -peek 'jit_block_hot' "$native"; fail "jit_block_hot has no C# caller"; }
       echo "ok: jit_block_hot is called from GeneratedCode.Run"
-      # Its instructions, from the code saved for -disasm (x64: dec rdi; arm64: subs x0, x0, #1).
-      go tool pprof -disasm 'jit_block_hot' "$native" 2>&1 | grep -Eiq '[0-9.]+m?s +[0-9a-f]+: +(DECQ|SUBS)' \
+      # Its instructions, from the code saved for -disasm (x64: dec rdi; jne; arm64: subs x0, x0, #1; b.ne).
+      # The time is on the loop: on the decrement or, by skid, on the branch after it.
+      go tool pprof -disasm 'jit_block_hot' "$native" 2>&1 | grep -Eiq '[0-9.]+m?s +[0-9a-f]+: +(DECQ|JNE|SUBS|BNE)' \
         || { go tool pprof -disasm 'jit_block_hot' "$native" 2>&1 | head -20; fail "-disasm shows no instructions of jit_block_hot"; }
       echo "ok: -disasm shows the samples on the loop of jit_block_hot"
     fi
