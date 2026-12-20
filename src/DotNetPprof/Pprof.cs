@@ -100,19 +100,27 @@ public static class Pprof
         return session;
     }
 
-    /// <summary>Stops the running profile and writes its files (Go: pprof.StopCPUProfile). No-op when none runs.</summary>
-    public static void Stop() => _current?.Stop();
+    /// <summary>
+    /// Stops the running profile and writes its files (Go: pprof.StopCPUProfile). Null when none runs.
+    /// Never throws: see <see cref="PprofSession.Stop"/>.
+    /// </summary>
+    public static PprofResult? Stop() => _current?.Stop();
 
     internal static void Clear(PprofSession session) => Interlocked.CompareExchange(ref _current, null, session);
 }
 
 /// <summary>A running in-process profile. Dispose (or Stop) writes the files.</summary>
+/// <remarks>
+/// A profiler must not break the app: Stop, Dispose and DisposeAsync never throw. A profile that could not be made or
+/// written leaves no file at its path (an older file there would be taken for this recording); the others are still
+/// written. Each failure is reported on stderr and in the <see cref="PprofResult"/> that Stop and StopAsync return.
+/// </remarks>
 public sealed class PprofSession : IDisposable, IAsyncDisposable
 {
     private readonly ProfileRecording _recording;
     private readonly (ProfileKind Kind, string Path)[] _targets;
     private readonly EventHandler _onProcessExit;
-    private Task? _stopping;
+    private Task<PprofResult>? _stopping;
     private readonly Lock _lock = new();
 
     internal PprofSession(ProfileRecording recording, (ProfileKind Kind, string Path)[] targets)
@@ -120,26 +128,15 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         _recording = recording;
         _targets = targets;
         // Safety net that Go does not have: an Environment.Exit or a return without Dispose still writes the files.
-        // A profiler must never crash the app or change its exit code, so this handler swallows every error.
-        _onProcessExit = (_, _) =>
-        {
-            try
-            {
-                Stop();
-            }
-            catch (Exception e)
-            {
-                try { Console.Error.WriteLine($"dotnet-pprof: could not write the profile at process exit: {e.Message}"); }
-                catch { /* stderr may be gone too */ }
-            }
-        };
+        _onProcessExit = (_, _) => Stop();
         AppDomain.CurrentDomain.ProcessExit += _onProcessExit;
     }
 
     /// <summary>The files this session writes.</summary>
     public IReadOnlyList<string> Paths => _targets.Select(t => t.Path).ToArray();
 
-    public Task StopAsync()
+    /// <summary>Stops recording and writes the files. Never throws; the result tells which files were written.</summary>
+    public Task<PprofResult> StopAsync()
     {
         lock (_lock)
         {
@@ -147,37 +144,122 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         }
     }
 
-    public void Stop() => StopAsync().GetAwaiter().GetResult();
+    /// <inheritdoc cref="StopAsync"/>
+    public PprofResult Stop() => StopAsync().GetAwaiter().GetResult();
 
     public void Dispose() => Stop();
 
-    public async ValueTask DisposeAsync() => await StopAsync();
+    public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
 
-    private async Task StopCoreAsync()
+    private async Task<PprofResult> StopCoreAsync()
     {
         AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
         try
         {
-            // The profiles that could be made are written even when another one failed; a failed one leaves no file
-            // (an older file at its path would be taken for this recording).
-            var (profiles, error) = await _recording.StopPartialAsync().ConfigureAwait(false);
+            IReadOnlyDictionary<ProfileKind, Proto.ProfileBuilder> profiles;
+            IReadOnlyDictionary<ProfileKind, Exception> errors;
+            try
+            {
+                (profiles, errors) = await _recording.StopPartialAsync().ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                profiles = new Dictionary<ProfileKind, Proto.ProfileBuilder>();
+                errors = _targets.ToDictionary(t => t.Kind, _ => e);
+            }
+            var outputs = new List<PprofOutput>(_targets.Length);
             foreach (var (kind, path) in _targets)
             {
-                if (!profiles.TryGetValue(kind, out var profile))
+                Exception? error;
+                if (profiles.TryGetValue(kind, out var profile))
+                    error = Write(profile, path);
+                else
                 {
-                    if (File.Exists(path)) File.Delete(path);
-                    continue;
+                    error = errors.GetValueOrDefault(kind) ?? new InvalidOperationException($"the {kind.ToString().ToLowerInvariant()} profile was not recorded.");
+                    DeleteStale(path);
                 }
-                var dir = Path.GetDirectoryName(Path.GetFullPath(path));
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                await using var file = File.Create(path);
-                profile.WriteGzip(file);
+                outputs.Add(new PprofOutput(kind, path, error));
+                if (error is not null) Report($"dotnet-pprof: could not write the {kind.ToString().ToLowerInvariant()} profile to {path}: {error.GetType().Name}: {error.Message}");
             }
-            if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+            return new PprofResult(outputs);
+        }
+        catch (Exception e)
+        {
+            // Not expected; the contract holds anyway.
+            Report($"dotnet-pprof: could not stop the profile: {e.GetType().Name}: {e.Message}");
+            return new PprofResult(_targets.Select(t => new PprofOutput(t.Kind, t.Path, e)).ToArray());
         }
         finally
         {
             Pprof.Clear(this);
         }
     }
+
+    /// <summary>
+    /// Writes the profile to a temporary file next to <paramref name="path"/> and moves it there, so the path holds
+    /// either the whole new profile or nothing: never a cut file, nor the file of an earlier recording.
+    /// </summary>
+    private static Exception? Write(Proto.ProfileBuilder profile, string path)
+    {
+        string? temp = null;
+        try
+        {
+            var full = System.IO.Path.GetFullPath(path);
+            var dir = System.IO.Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            temp = full + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                profile.WriteGzip(file);
+            File.Move(temp, full, overwrite: true);
+            temp = null;
+            return null;
+        }
+        catch (Exception e)
+        {
+            if (temp is not null) TryDelete(temp);
+            DeleteStale(path);
+            return e;
+        }
+    }
+
+    private static void DeleteStale(string path)
+    {
+        if (File.Exists(path)) TryDelete(path);
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    private static void Report(string message)
+    {
+        try { Console.Error.WriteLine(message); }
+        catch { /* stderr may be gone too (process exit) */ }
+    }
+}
+
+/// <summary>What <see cref="PprofSession.Stop"/> did: one entry per requested profile, in the order of <see cref="PprofOptions"/>.</summary>
+public sealed class PprofResult
+{
+    internal PprofResult(IReadOnlyList<PprofOutput> outputs) => Outputs = outputs;
+
+    public IReadOnlyList<PprofOutput> Outputs { get; }
+
+    /// <summary>True when every requested profile was written.</summary>
+    public bool Succeeded => Outputs.All(o => o.Error is null);
+}
+
+/// <summary>One requested profile and whether it was written.</summary>
+public sealed class PprofOutput
+{
+    internal PprofOutput(ProfileKind kind, string path, Exception? error) => (Kind, Path, Error) = (kind, path, error);
+
+    public ProfileKind Kind { get; }
+    public string Path { get; }
+
+    /// <summary>Why the profile was not written; null when it was. A profile not written leaves no file at <see cref="Path"/>.</summary>
+    public Exception? Error { get; }
+
+    public bool Written => Error is null;
 }

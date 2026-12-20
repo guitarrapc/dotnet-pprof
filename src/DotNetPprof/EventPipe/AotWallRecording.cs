@@ -57,9 +57,16 @@ internal sealed class AotWallRecording
     {
         _symbolizer.CodeDirectory = codeDirectory;
         _symbolizer.Snapshot();
-        await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
-        await _copy.ConfigureAwait(false);
-        _session.Dispose();
+        try
+        {
+            await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
+            await _copy.ConfigureAwait(false);
+        }
+        finally
+        {
+            // Released also when the stop fails, so no session is left running.
+            _session.Dispose();
+        }
 
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack)>>();
         var reader = new NettraceReader();

@@ -228,24 +228,23 @@ internal sealed class ProfileRecording
     /// <summary>Stops every part and converts what was recorded. Returns one profile per requested kind.</summary>
     public async Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
     {
-        var (profiles, error) = await StopPartialAsync().ConfigureAwait(false);
-        if (error is not null) ExceptionDispatchInfo.Throw(error);
+        var (profiles, errors) = await StopPartialAsync().ConfigureAwait(false);
+        if (errors.Count > 0) ExceptionDispatchInfo.Throw(errors.Values.First());
         return profiles;
     }
 
     /// <summary>
-    /// Stops every part and converts what was recorded: the profiles that could be made, and the first error
-    /// (a kind that failed is missing from the profiles).
+    /// Stops every part and converts what was recorded: the profiles that could be made, and the error of each
+    /// kind that could not (it is missing from the profiles). Every part is stopped and released, also when one fails.
     /// </summary>
-    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, Exception? Error)> StopPartialAsync()
+    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors)> StopPartialAsync()
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
         try
         {
-            // Stop every part even when one fails, so no session is left running.
             var result = new Dictionary<ProfileKind, ProfileBuilder>();
-            Exception? error = null;
+            var errors = new Dictionary<ProfileKind, Exception>();
             // The OS samplers stop first, so the end of the EventPipe session (its rundown) is not in their profiles.
             var nativeStopped = false;
             if (_native is not null)
@@ -255,7 +254,11 @@ internal sealed class ProfileRecording
                     _native.StopSampling();
                     nativeStopped = true;
                 }
-                catch (Exception e) { error ??= e; _native.Dispose(); }
+                catch (Exception e)
+                {
+                    foreach (var kind in _nativeKinds) errors.TryAdd(kind, e);
+                    _native.Dispose();
+                }
             }
             var nativeElapsed = _sw.Elapsed;
             IReadOnlyDictionary<ProfileKind, ProfileBuilder> eventPipeProfiles = new Dictionary<ProfileKind, ProfileBuilder>();
@@ -263,7 +266,10 @@ internal sealed class ProfileRecording
             {
                 try { eventPipeProfiles = await _eventPipe.StopAsync().ConfigureAwait(false); }
                 catch (Exception e) when (_eventPipe.LinesOnly) { _linesMissing = e.Message; } // only the source lines are missing then
-                catch (Exception e) { error ??= e; }
+                catch (Exception e)
+                {
+                    foreach (var kind in _eventPipe.Kinds) errors.TryAdd(kind, e);
+                }
             }
             if (nativeStopped)
             {
@@ -279,7 +285,7 @@ internal sealed class ProfileRecording
                                 profile.AddComment("dotnet-pprof: no source lines for JIT code: " + _linesMissing);
                             result[kind] = profile;
                         }
-                        catch (Exception e) { error ??= e; }
+                        catch (Exception e) { errors.TryAdd(kind, e); }
                     }
                 }
                 finally { _native!.Dispose(); }
@@ -293,11 +299,16 @@ internal sealed class ProfileRecording
             }
             if (_aotWall is not null)
             {
-                var wall = await _aotWall.StopAsync(CodeDirectory).ConfigureAwait(false);
-                wall.SetTime(_start, _sw.Elapsed);
-                result[ProfileKind.Wall] = wall;
+                // A failed wall profile must not take the cpu and block profiles with it.
+                try
+                {
+                    var wall = await _aotWall.StopAsync(CodeDirectory).ConfigureAwait(false);
+                    wall.SetTime(_start, _sw.Elapsed);
+                    result[ProfileKind.Wall] = wall;
+                }
+                catch (Exception e) { errors.TryAdd(ProfileKind.Wall, e); }
             }
-            return (result, error);
+            return (result, errors);
         }
         finally
         {

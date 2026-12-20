@@ -97,6 +97,9 @@ internal sealed class EventPipeRecording
     /// <summary>The source lines of the JIT code seen in the trace, set by <see cref="StopAsync"/>.</summary>
     public SourceLines? Lines { get; private set; }
 
+    /// <summary>The profile kinds this session records.</summary>
+    public IReadOnlyList<ProfileKind> Kinds => _kinds;
+
     /// <summary>Recording only for <see cref="Lines"/>, no profile of its own.</summary>
     public bool LinesOnly => _kinds.Length == 0;
 
@@ -111,28 +114,40 @@ internal sealed class EventPipeRecording
         {
             var stopBegin = _sw.Elapsed;
             var degraded = false;
+            // The file and the session are released however the stop ends: a file left open could not be deleted
+            // on Windows, and a session left running keeps the runtime writing events.
             try
             {
-                if (_inProcess && _kinds.Contains(ProfileKind.Heap))
+                try
                 {
-                    // The heap profile counts what survives this full, blocking GC: its survival events
-                    // tell which sampled allocations are still alive.
-                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+                    if (_inProcess && _kinds.Contains(ProfileKind.Heap))
+                    {
+                        // The heap profile counts what survives this full, blocking GC: its survival events
+                        // tell which sampled allocations are still alive.
+                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+                    }
+                    // ConfigureAwait(false) throughout: Stop and Dispose wait for this synchronously, so a continuation
+                    // posted to the caller's SynchronizationContext (a UI thread) would never run.
+                    await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
+                    await _copy.ConfigureAwait(false);
                 }
-                await _session.StopAsync(CancellationToken.None);
-                await _copy;
+                catch (ServerNotAvailableException)
+                {
+                    // At process exit (Environment.Exit, end of Main without Dispose) the runtime has already
+                    // closed its diagnostics port: the session cannot be stopped, so no rundown happens.
+                    // Keep what was recorded so far; methods compiled before the start may stay unnamed.
+                    degraded = true;
+                    await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                }
+                await _file.FlushAsync().ConfigureAwait(false);
             }
-            catch (ServerNotAvailableException)
+            finally
             {
-                // At process exit (Environment.Exit, end of Main without Dispose) the runtime has already
-                // closed its diagnostics port: the session cannot be stopped, so no rundown happens.
-                // Keep what was recorded so far; methods compiled before the start may stay unnamed.
-                degraded = true;
-                await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2)));
+                // After a failed stop the copy may still run: ending the session ends its stream, and the copy with it.
+                _session.Dispose();
+                if (!_copy.IsCompleted) await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                await _file.DisposeAsync().ConfigureAwait(false);
             }
-            await _file.FlushAsync();
-            await _file.DisposeAsync();
-            _session.Dispose();
             var tRecorded = _sw.Elapsed;
             var elapsed = DateTimeOffset.UtcNow - _start;
 
@@ -167,7 +182,7 @@ internal sealed class EventPipeRecording
                         b.AddComment("dotnet-pprof: WARNING stopped at process exit without rundown; the end may be cut and some methods unnamed");
                 }
                 return (IReadOnlyDictionary<ProfileKind, ProfileBuilder>)result;
-            });
+            }).ConfigureAwait(false);
         }
         finally
         {
