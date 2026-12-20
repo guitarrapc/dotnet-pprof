@@ -15,21 +15,21 @@ internal static class NativeProfileConverter
     public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space and, where allowed, the kernel; stacks by frame pointers)";
 
     public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment,
-        string countType = "samples", SourceLines? lines = null) =>
-        Convert([(samples, null)], symbols, valueType, comment, countType, lines);
+        string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds") =>
+        Convert([(samples, null)], symbols, valueType, comment, countType, lines, valueUnit);
 
     /// <summary>
     /// One profile of several sample sets, for example the on-CPU and off-CPU halves of the wall profile.
     /// A set with a state gets the label <c>thread_state</c> on its samples. The period is the first set's.
     /// </summary>
     public static ProfileBuilder Convert(IReadOnlyList<(SampleSet Samples, string? State)> parts, ISymbolizer symbols, string valueType,
-        string comment, string countType = "samples", SourceLines? lines = null)
+        string comment, string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds")
     {
         var samples = parts[0].Samples;
         var b = new ProfileBuilder()
             .AddSampleType(countType, "count")
-            .AddSampleType(valueType, "nanoseconds")
-            .SetPeriod(valueType, "nanoseconds", samples.PeriodNanos)
+            .AddSampleType(valueType, valueUnit)
+            .SetPeriod(valueType, valueUnit, samples.PeriodNanos)
             .AddComment(comment);
 
         // Resolve first, so the symbolizer knows every mapping before the locations point to them.

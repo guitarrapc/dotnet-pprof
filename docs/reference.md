@@ -75,6 +75,7 @@ The same `Pprof.Start` and `MapPprof` work under NativeAOT. There the CPU profil
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz" });                              // Linux: perf_event (JIT and NativeAOT)
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", CpuSampler = CpuSampler.Os });  // fail instead of falling back
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", CodeDirectory = "code" });       // save JIT and memfd code for -disasm (Linux)
+using var _ = Pprof.Start(new() { Event = new() { Name = "dTLB-load-misses", Path = "tlb.pb.gz" } }); // where an event happens (Linux)
 ```
 
 With the OS sampler, AOT-compiled methods, code generated at run time (memfd) and native libraries all show up, and every frame keeps its address (`go tool pprof -addresses`). Linux only, call stacks by frame pointers. See [native.md](native.md).

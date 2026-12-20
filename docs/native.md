@@ -79,6 +79,42 @@ NativeCode.Register(entry, length, $"bb_{guestPc:x}");
 - `/tmp/perf-<pid>.map` (the perf map format, `START SIZE name` in hex) is read as well. .NET writes one for JIT code with `DOTNET_PerfMapEnabled=1`.
 - Code without a name keeps its address and gets the name of its mapping: `[memfd:<name>]`, `[anon]`. `go tool pprof -addresses` still tells the blocks apart.
 
+## Events: cycles, cache and TLB misses, page faults
+
+`PprofOptions.Event` records where a CPU or kernel event happens instead of where time goes, like `perf record -e`:
+
+```csharp
+using var profile = Pprof.Start(new()
+{
+    Event = new() { Name = "minor-faults", Path = "out/faults.pb.gz" }, // Period = 0: the default for the event
+});
+```
+
+```console
+$ go tool pprof -top out/faults.pb.gz      (samples/ProfileCheck --event minor-faults: 256 MB touched once)
+Type: minor-faults
+      flat  flat%   sum%        cum   cum%
+     65536 99.10% 99.10%      65557 99.14%  Workload.TouchPages
+```
+
+- The names are `perf list`'s: `cycles`, `instructions`, `cache-references`, `cache-misses`, `branch-misses`, `ref-cycles`, cache events (`L1-dcache-load-misses`, `LLC-load-misses`, `dTLB-load-misses`, `iTLB-load-misses`, ...), raw codes (`r01c4`), and the software events `page-faults`, `minor-faults`, `major-faults`, `cpu-migrations`.
+- A sample is taken every `Period` events of a thread and stands for that many, so a function's value is how many of the events happened in it. The defaults give about a sample per millisecond of a busy thread (1,000,003 cycles or instructions, 100,003 cache accesses, 10,007 misses, every fault).
+- Hardware events need a PMU that the kernel exposes (`ls /sys/bus/event_source/devices` shows `cpu`, or `cpu_core` and `cpu_atom` on a hybrid Intel CPU, `armv8_*` on arm64). Many cloud VMs and containers have none: the start is refused with a message that says so. WSL2 has one. On a hybrid CPU each core type's PMU counts on its own cores.
+- If the kernel throttles the sampling (more samples per second than `kernel.perf_event_max_sample_rate`), some samples are missing and the counts would be too low: the profile is refused, with the advice to raise the period.
+- Like the cpu profile: user space, and the kernel too where `kernel.perf_event_paranoid` is 1 or lower; every thread; JIT and NativeAOT; names, lines and addresses the same.
+- Checked against the kernel's own count (a counting perf event in each thread): `scripts/check-events.sh`. On WSL2 (AMD Ryzen 9 7950X3D, kernel 6.6, perf_event_max_sample_rate 1750, so the default periods were 13,729,979 cycles, 54,919,909 instructions and 457,667 misses), two runs each under JIT and NativeAOT:
+
+  | event | JIT | NativeAOT |
+  |---|---|---|
+  | cycles | −0.04 … −0.76% | −0.03 … −0.50% |
+  | instructions | −0.36 … −1.58% | −0.81 … −1.20% |
+  | cache-misses | −0.30 … −0.39% | −0.07 … −0.26% |
+  | dTLB-load-misses | −0.63 … −0.92% | −0.23 … −0.59% |
+  | branch-misses | −0.24 … −0.25% | −0.23 … −0.24% |
+  | minor-faults | +0.01% | +0.00% |
+
+  The profile is at most about one period short per thread (the last, partial period has no sample). `LLC-load-misses` does not exist on that CPU: the start is refused.
+
 ## Instruction level
 
 ```console

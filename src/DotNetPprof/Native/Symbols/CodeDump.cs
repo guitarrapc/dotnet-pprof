@@ -24,6 +24,9 @@ internal static class CodeDump
     /// Writes the code of <paramref name="functions"/> (one mapping's) to a file in <paramref name="directory"/>.
     /// Returns the range the file covers and the file offset of its start, or null when nothing could be read.
     /// </summary>
+    /// <param name="directory">Where the file goes (created if need be).</param>
+    /// <param name="label">The mapping's name, for the file name.</param>
+    /// <param name="functions">The functions to save, with the names the ELF symbols get.</param>
     /// <param name="bounds">The memory mapping the functions are in: the saved range is widened to whole pages inside it.</param>
     public static (string Path, ulong Start, ulong Limit, ulong Offset)? Write(string directory, string label, IReadOnlyCollection<Function> functions,
         (ulong Start, ulong Limit) bounds)
