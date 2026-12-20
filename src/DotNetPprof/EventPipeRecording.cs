@@ -23,6 +23,7 @@ internal sealed class EventPipeRecording
     private const long KwContention = 0x4000;
     private const long KwJittedMethodILToNativeMap = 0x20000;
     private const long KwGCHeapSurvivalAndMovement = 0x400000;
+    private const long KwAllocationSampling = 0x80000000000; // .NET 10: randomized allocation sampling
     // Keywords dotnet-trace uses for its cpu-sampling profile.
     private const long KwDotnetTraceDefault = 0x14C14FCCBD;
 
@@ -190,17 +191,15 @@ internal sealed class EventPipeRecording
                     keywords |= KwDotnetTraceDefault;
                     break;
                 case ProfileKind.Allocs:
-                    // AllocationTick is a Verbose event of the GC keyword.
-                    level = EventLevel.Verbose;
-                    keywords |= KwGC;
+                    // AllocationSampled: a random sample of the objects, Informational.
+                    keywords |= KwAllocationSampling;
                     break;
                 case ProfileKind.Mutex:
                     keywords |= KwContention;
                     break;
                 case ProfileKind.Heap:
-                    // AllocationTick (with the object address) and the GC events that say which objects survived or moved.
-                    level = EventLevel.Verbose;
-                    keywords |= KwGC | KwGCHeapSurvivalAndMovement;
+                    // AllocationSampled (with the object address) and the GC events that say which objects survived or moved.
+                    keywords |= KwAllocationSampling | KwGC | KwGCHeapSurvivalAndMovement;
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(kinds), kind, null);

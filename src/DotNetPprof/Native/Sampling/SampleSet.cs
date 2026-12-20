@@ -28,6 +28,9 @@ internal sealed class SampleSet
     /// <summary>The leaf of a sample taken while the thread ran in the kernel (a system call, a page fault). No user address is this high.</summary>
     public const ulong KernelFrame = 0x7FFF_FFFF_FFFF_F000UL;
 
+    /// <summary>The root of a stack the kernel cut at its depth limit (kernel.perf_event_max_stack): the callers above are missing.</summary>
+    public const ulong TruncatedFrame = 0x7FFF_FFFF_FFFF_F020UL;
+
     /// <summary>The one frame of the kernel time that could not be sampled (perf_event_paranoid 2): measured, not attributed.</summary>
     public const ulong UnsampledKernelFrame = 0x7FFF_FFFF_FFFF_F010UL;
 
@@ -38,6 +41,9 @@ internal sealed class SampleSet
     public long Lost { get; set; }
     /// <summary>Off-CPU intervals left out because their end may be among the lost records.</summary>
     public long Discarded { get; set; }
+
+    /// <summary>Samples whose stack the kernel cut at its depth limit.</summary>
+    public long Truncated { get; set; }
 
     /// <summary>The share of the records that the kernel dropped.</summary>
     public double LossRatio => Lost + Records == 0 ? 0 : (double)Lost / (Lost + Records);

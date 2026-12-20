@@ -47,7 +47,7 @@ $ go tool pprof -http=: 'http://127.0.0.1:5000/debug/pprof/profile?seconds=30'
 
 | Path | Profile | Default seconds |
 |---|---|---|
-| `/debug/pprof/profile` | CPU (threads running managed code) | 30 |
+| `/debug/pprof/profile` | CPU (Linux: every thread, all code, kernel time included; elsewhere threads running managed code) | 30 |
 | `/debug/pprof/wall` | Wall clock (also waiting threads) | 30 |
 | `/debug/pprof/allocs` | Allocations | 10 |
 | `/debug/pprof/mutex` | Lock contention | 10 |
@@ -78,7 +78,8 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 - On Windows and macOS (and where perf_event is refused) the CPU profile is the runtime's approximation: threads running managed code, also while preempted, and time in P/Invoke is counted differently on Windows and Linux. On Linux the OS sampler gives the real CPU time of all code, the time in the kernel included.
 - `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
 - Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL.
-- The overhead of recording on throughput is not measured yet.
+- Recording costs about 2–3% of throughput for cpu, wall and block on Linux (OS sampler), measured with [benchmarks/](benchmarks/README.md); EventPipe profiles (allocs, mutex, heap, and the runtime sampler) cost more.
+- Call stacks are cut at the kernel's depth limit (`kernel.perf_event_max_stack`, 127 frames by default) and at 100 frames for EventPipe; a cut stack has the root `[truncated]`.
 - Under NativeAOT (Linux), `cpu`, `wall` and `block` work; `allocs`, `mutex` and `heap` are refused at the start, because the .NET 10 AOT runtime records those events without call stacks. `block` needs `kernel.perf_event_paranoid` 1 or lower.
 
 Details: [docs/reference.md](docs/reference.md#known-limitations).

@@ -134,3 +134,35 @@ public class SampleIntervalsTests
         Assert.Equal([1_000_000L], SampleIntervals.Weights([5], 1_000_000));
     }
 }
+
+public class AllocationEstimateTests
+{
+    [Theory]
+    [InlineData(24L)]
+    [InlineData(1000L)]
+    [InlineData(100_024L)]
+    [InlineData(10_000_000L)]
+    public void A_sampled_object_stands_for_the_inverse_of_its_sampling_probability(long size)
+    {
+        // Each byte is a trial with p = 1/102400: an object is sampled with 1 - (1 - p)^size.
+        var probability = 1 - Math.Pow(1 - 1.0 / 102400, size);
+        var (objects, bytes) = ProfileConverter.AllocationEstimate(size);
+        Assert.Equal(1 / probability, objects, 1e-6 * objects);
+        Assert.Equal(size / probability, bytes, 1e-6 * bytes);
+        Assert.True(objects >= 1);
+    }
+
+    [Fact]
+    public void Small_objects_stand_for_about_100_KB_each() =>
+        Assert.InRange(ProfileConverter.AllocationEstimate(24).Bytes, 102_400, 102_430);
+
+    [Fact]
+    public void An_empty_size_stands_for_nothing() => Assert.Equal((0.0, 0.0), ProfileConverter.AllocationEstimate(0));
+}
+
+public class TruncationTests
+{
+    [Fact]
+    public void The_truncated_frame_resolves_to_its_name() =>
+        Assert.Equal("[truncated]", new LinuxSymbolizer(perfMapPath: "/nonexistent").Resolve(SampleSet.TruncatedFrame, true).Function);
+}

@@ -59,26 +59,22 @@ string chars: 96888890
 lock count: 9610
 $ ls out/
 allocs.pb.gz  cpu.pb.gz  mutex.pb.gz
-$ go tool pprof -top -nodecount=8 out/cpu.pb.gz
-File: [dotnet]
-dotnet-pprof: on-CPU approximation, threads running managed code only
-dotnet-pprof thread samples: External=19911 Managed=2988
-dotnet-pprof timings: start=71ms record=3896ms (stop=45ms) etlx=379ms convert=205ms nettrace=1701KB events=40246
+$ go tool pprof -top -cum -nodecount=6 -show='^(Work|System|Program)\.' out/cpu.pb.gz
+File: ConsoleSample
+dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space and, where allowed, the kernel; stacks by frame pointers)
+dotnet-pprof native: 1060 stacks fixed where the frame-pointer walk skips or doubles a .NET frame (OSR or frameless methods)
+dotnet-pprof native: samples=4094 lost=0 (0.00 % of the records) discarded=0 throttled=0
+dotnet-pprof native: 8053 names from the .NET jitdump
 Type: cpu
-Time: 2026-12-18 15:13:39 UTC
-Duration: 3.90s, Total samples = 2.99s (76.70%)
-Showing nodes accounting for 2.94s, 98.46% of 2.99s total
-Dropped 135 nodes (cum <= 0.01s)
-Showing top 8 nodes out of 34
+Duration: 3.56s, Total samples = 4.09s (114.94%)
       flat  flat%   sum%        cum   cum%
-     1.21s 40.46% 40.46%      1.24s 41.43%  Work.Hash
-     1.02s 34.30% 74.77%      1.02s 34.30%  System.Guid.NewGuid
-     0.39s 13.02% 87.78%      0.39s 13.02%  System.Threading.Thread.LongSpinWait
-     0.15s  5.09% 92.87%      0.15s  5.09%  System.Threading.WaitHandle.WaitOneNoCheck(...)
+    1449ms 35.39% 35.39%     1494ms 36.49%  Work.Hash
+         0     0% 35.39%     1219ms 29.78%  System.Threading.Tasks.Task.ExecuteWithThreadLocal
+       1ms 0.024% 35.42%     1219ms 29.78%  System.Threading.Tasks.TaskReplicator+Replica.Execute
      ...
 ```
 
-The three workloads show up as expected: `Work.Hash` (SHA256), `Guid.NewGuid` (called by `Work.Strings`) and the spin wait of the contended lock. The `dotnet-pprof ...` lines in the header are comments written by this library: what the CPU numbers mean, and how long recording and conversion took.
+On Linux the CPU profile is sampled by the OS: every thread and all code, the native libraries (`[libcrypto.so.3]` under `Work.Hash`) and the time in the kernel (`[kernel]`) included, so a plain `-top` shows native frames first; `-show` keeps the C# frames (`-top -cum` shows them all). The `dotnet-pprof ...` lines in the header are comments written by this library: how the profile was sampled, and whether anything was lost. On Windows and macOS the CPU profile comes from the runtime's sampler and says it is approximate. (The GIF above was recorded with that sampler.)
 
 ## 2. Web app: `go tool pprof <URL>`
 
@@ -137,7 +133,7 @@ Showing top 6 nodes out of 44
 
 | Endpoint | What | Default `seconds` |
 |---|---|---|
-| `/debug/pprof/profile` | CPU (threads running managed code) | 30 |
+| `/debug/pprof/profile` | CPU (Linux: every thread, all code, kernel time included; elsewhere threads running managed code) | 30 |
 | `/debug/pprof/wall` | Wall clock (also waiting threads; on Linux from the OS, see [native.md](native.md)) | 30 |
 | `/debug/pprof/allocs` | Allocations, with the type as the leaf frame `[alloc] TypeName` | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | 10 |
@@ -223,7 +219,7 @@ The allocated type is added as the leaf frame `[alloc] TypeName`, so the flame g
 ```console
 $ go tool pprof -top -nodecount=4 out/allocs.pb.gz
 File: [dotnet]
-dotnet-pprof: GC AllocationTick, one sample per ~100 KB allocated; alloc_objects counts ticks
+dotnet-pprof: GC AllocationSampled (randomized, one sample per ~100 KB on average); alloc_objects and alloc_space are unbiased estimates of the objects and bytes allocated
 Type: alloc_space
 Duration: 4.11s, Total samples = 257.25MB
 Showing nodes accounting for 256.82MB, 99.84% of 257.25MB total

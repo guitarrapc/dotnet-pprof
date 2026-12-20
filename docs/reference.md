@@ -34,11 +34,11 @@ go tool pprof -http=: http://127.0.0.1:5199/debug/pprof/profile?seconds=30
 
 | Path | Content | Source | Default seconds |
 |---|---|---|---|
-| `/debug/pprof/profile` | CPU (threads running managed code only) | SampleProfiler (1 ms) | 30 |
+| `/debug/pprof/profile` | CPU. Linux: every thread, all code, kernel time included. Elsewhere: threads running managed code (marked APPROXIMATE) | Linux perf_event task clock (1 ms); elsewhere SampleProfiler (1 ms) | 30 |
 | `/debug/pprof/wall` | Wall clock (also waiting threads) | Linux: OS on-CPU samples + context switches; elsewhere, or where switches are refused: SampleProfiler (1 ms) | 30 |
-| `/debug/pprof/allocs` | Allocations (the type is added as the leaf frame `[alloc] TypeName`) | GC AllocationTick (about every 100 KB) | 10 |
+| `/debug/pprof/allocs` | Allocations (the type is added as the leaf frame `[alloc] TypeName`) | GC AllocationSampled (randomized, about every 100 KB): `alloc_objects` and `alloc_space` are unbiased estimates of the objects and bytes | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | Contention Start/Stop | 10 |
-| `/debug/pprof/heap` | Live heap: allocations of the recording still alive after a full GC at its end (`inuse_space`, like Go's heap profile) | AllocationTick + GC survival and movement events | 30 |
+| `/debug/pprof/heap` | Live heap: allocations of the recording still alive after a full GC at its end (`inuse_space`, like Go's heap profile) | AllocationSampled + GC survival and movement events | 30 |
 | `/debug/pprof/block` | Off-CPU (like Go's block profile): where threads leave the CPU without being preempted, and for how long. Linux only, the same under JIT and NativeAOT | perf_event context switches (`kernel.perf_event_paranoid` 1 or lower) | 10 |
 
 Only one profile runs at a time. A second request gets 409. When the diagnostics port is not available, the endpoints return 503 with the reason. Errors are plain text with the `X-Go-Pprof` header, like Go's, so `go tool pprof` prints the reason (`server response: 409 Conflict - profiling is already in use`).
@@ -124,5 +124,5 @@ From Windows, use `127.0.0.1` and not `localhost` to reach a Docker Desktop cont
 - **Inlined methods are guessed, without lines**: the runtime does not report inlining in stacks. When a caller's statement does not call the next frame itself and calls nothing but one method of its own module, dotnet-pprof shows that method as an inlined frame (`(inline)` in pprof), with its time but no line numbers. Inlined framework methods (for example `List.Add`) stay in their caller, and so does code inlined into a generated method without IL to read: a minimal API handler and what it calls can end up in `dynamicClass.lambda_method7`. See [the note in examples.md](examples.md#why-methodimplmethodimploptionsnoinlining-in-the-sample).
 - Source lines (`list`, source view) need the app's portable PDB next to its DLL (the SDK default). Without it, profiles are function level.
 - `heap` shows where live objects were allocated, not who holds them (the retention graph); use `dotnet-gcdump` for that. `goroutine` (async stacks) is not implemented.
-- EventPipe adds overhead while recording, and the conversion uses a temporary file and memory. The effect on application throughput is not measured yet.
+- EventPipe adds overhead while recording, and the conversion uses a temporary file and memory. The OS-sampled profiles cost about 2–3% (see [benchmarks/](../benchmarks/README.md)); the EventPipe ones are not measured there yet.
 - Requires the diagnostics port (`DOTNET_EnableDiagnostics` not 0) and a writable temp directory. On macOS and Linux the runtime creates its diagnostics socket in `$TMPDIR` (or `/tmp`); the app and dotnet-pprof run in the same process, so they always agree on it.

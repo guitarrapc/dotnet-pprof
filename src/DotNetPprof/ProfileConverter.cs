@@ -11,6 +11,9 @@ internal static class ProfileConverter
 
     private const long SampleIntervalNanos = 1_000_000; // SampleProfiler samples every 1 ms.
 
+    /// <summary>The most frames EventPipe records per stack (EP_MAX_STACK_DEPTH).</summary>
+    internal const int EventPipeMaxStack = 100;
+
     public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => Convert(kind, log, new SourceLines());
 
     public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines) => kind switch
@@ -70,32 +73,54 @@ internal static class ProfileConverter
         return b;
     }
 
-    internal static long AllocationBytes(Microsoft.Diagnostics.Tracing.TraceEvent ev) => ev.PayloadByName("AllocationAmount64") switch
+    // Randomized allocation sampling (.NET 10, AllocationSampled): every allocated byte is a trial that succeeds with
+    // probability 1/102400, and an object is sampled when one of its bytes succeeds.
+    private const double TrialFailure = 1 - 1.0 / 102400;
+
+    /// <summary>
+    /// What one sampled object of <paramref name="size"/> bytes stands for: it was sampled with probability
+    /// 1 - q^size, so it counts 1 / (1 - q^size) objects and size / (1 - q^size) bytes. Both estimates are unbiased
+    /// (docs/design/features/RandomizedAllocationSampling.md in dotnet/runtime).
+    /// </summary>
+    internal static (double Objects, double Bytes) AllocationEstimate(long size)
     {
-        long l => l,
-        ulong u => (long)u,
-        _ => System.Convert.ToInt64(ev.PayloadByName("AllocationAmount") ?? 0),
-    };
+        if (size <= 0) return (0, 0);
+        var sampled = -double.ExpM1(size * Math.Log(TrialFailure)); // 1 - q^size, exact for small sizes too
+        return (1 / sampled, size / sampled);
+    }
+
+    internal static long ObjectSize(Microsoft.Diagnostics.Tracing.TraceEvent ev) => System.Convert.ToInt64(ev.PayloadByName("ObjectSize") ?? 0);
+
+    /// <summary>The randomized allocation sample events (GC AllocationSampled), with their estimates.</summary>
+    internal static bool IsAllocationSample(Microsoft.Diagnostics.Tracing.TraceEvent ev) =>
+        ev is Microsoft.Diagnostics.Tracing.Parsers.Clr.AllocationSampledTraceData;
 
     private static ProfileBuilder ConvertAllocs(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
             .AddSampleType("alloc_objects", "count")
             .AddSampleType("alloc_space", "bytes")
-            .AddComment("dotnet-pprof: GC AllocationTick, one sample per ~100 KB allocated; alloc_objects counts ticks");
+            .AddComment("dotnet-pprof: GC AllocationSampled (randomized, one sample per ~100 KB on average); " +
+                "alloc_objects and alloc_space are unbiased estimates of the objects and bytes allocated");
 
+        // The estimates are fractional (a 100 KB object stands for 1.6 objects): sum them per stack, round once.
+        var sums = new EstimateSums(2);
+        var samples = 0;
         foreach (var ev in log.Events)
         {
-            if (ev.ProviderName != RuntimeProvider || ev.EventName != "GC/AllocationTick") continue;
+            if (ev.ProviderName != RuntimeProvider || !IsAllocationSample(ev)) continue;
 
-            var bytes = AllocationBytes(ev);
             var typeName = ev.PayloadByName("TypeName") as string;
             var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
 
             var stack = Stack(b, lines, ev.CallStack(), leaf);
             if (stack.Length == 0) continue;
-            b.AddSample(stack, [1, bytes]);
+            var (objects, bytes) = AllocationEstimate(ObjectSize(ev));
+            sums.Add(stack, objects, bytes);
+            samples++;
         }
+        sums.AddTo(b);
+        b.AddComment($"dotnet-pprof allocs: {samples} sampled objects");
         return b;
     }
 
@@ -161,8 +186,10 @@ internal static class ProfileConverter
         var atLeaf = true;
         var first = sampledIP;
         string? callee = null; // the frame called by this one, to tell inlined methods (see CallSites)
+        var frames = 0;
         for (var frame = callStack; frame is not null; frame = frame.Caller, first = false)
         {
+            frames++;
             var address = frame.CodeAddress;
             var module = address.ModuleName ?? "";
             var name = address.FullMethodName;
@@ -181,6 +208,43 @@ internal static class ProfileConverter
                 inlined: f.InlinedName is null ? null : (f.InlinedName, f.InlinedFile ?? "")));
             callee = shortName;
         }
-        return ids.Count == (leaf is null ? 0 : 1) ? [] : ids.ToArray();
+        if (ids.Count == (leaf is null ? 0 : 1)) return [];
+        // EventPipe walks at most 100 frames: a stack that long was cut, and its root is not the real one.
+        if (frames >= EventPipeMaxStack) ids.Add(b.Location("[truncated]"));
+        return ids.ToArray();
+    }
+}
+
+/// <summary>Fractional sample values summed per stack, written as one rounded sample each.</summary>
+internal sealed class EstimateSums(int values)
+{
+    private readonly Dictionary<ulong[], double[]> _sums = new(StackComparer.Instance);
+    private readonly List<ulong[]> _order = [];
+
+    public void Add(ulong[] stack, params ReadOnlySpan<double> add)
+    {
+        if (!_sums.TryGetValue(stack, out var sum))
+        {
+            _sums[stack] = sum = new double[values];
+            _order.Add(stack);
+        }
+        for (var i = 0; i < add.Length; i++) sum[i] += add[i];
+    }
+
+    public void AddTo(ProfileBuilder b)
+    {
+        foreach (var stack in _order) b.AddSample(stack, _sums[stack].Select(v => (long)Math.Round(v)).ToArray());
+    }
+
+    private sealed class StackComparer : IEqualityComparer<ulong[]>
+    {
+        public static readonly StackComparer Instance = new();
+        public bool Equals(ulong[]? x, ulong[]? y) => x.AsSpan().SequenceEqual(y);
+        public int GetHashCode(ulong[] stack)
+        {
+            var h = new HashCode();
+            foreach (var id in stack) h.Add(id);
+            return h.ToHashCode();
+        }
     }
 }

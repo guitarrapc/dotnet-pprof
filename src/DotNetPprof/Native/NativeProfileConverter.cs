@@ -102,6 +102,9 @@ internal static class NativeProfileConverter
 
         b.AddComment($"dotnet-pprof native: samples={parts.Sum(p => p.Samples.Samples)} lost={parts.Sum(p => p.Samples.Lost)} " +
             $"({parts.Max(p => p.Samples.LossRatio):P2} of the records) discarded={parts.Sum(p => p.Samples.Discarded)} throttled={parts.Sum(p => p.Samples.Throttled)}");
+        if (parts.Sum(p => p.Samples.Truncated) is var truncated and > 0)
+            b.AddComment($"dotnet-pprof native: {truncated} stacks deeper than kernel.perf_event_max_stack ({Sampling.Linux.PerfEventSource.StackLimit}) " +
+                "have the root [truncated]: their outer callers are missing. Raise it with: sudo sysctl kernel.perf_event_max_stack=1024");
         foreach (var note in symbols.Notes) b.AddComment("dotnet-pprof native: " + note);
         foreach (var note in parts.SelectMany(p => p.Samples.Notes).Distinct().Take(10)) b.AddComment("dotnet-pprof native: " + note);
         return b;
