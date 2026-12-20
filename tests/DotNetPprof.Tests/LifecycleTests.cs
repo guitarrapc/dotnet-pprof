@@ -189,3 +189,39 @@ public sealed class OutputPathTests
         Assert.True(Pprof.Start(new PprofOptions { Cpu = path }).Stop().Succeeded);
     }
 }
+
+/// <summary>A start that fails leaves nothing open behind it.</summary>
+[Collection(nameof(LifecycleState))]
+public sealed class FailedStartTests
+{
+    private static int PerfDescriptors() => Directory.EnumerateFileSystemEntries("/proc/self/fd").Count(fd =>
+    {
+        try { return new FileInfo(fd).LinkTarget?.Contains("perf_event") == true; }
+        catch (IOException) { return false; }
+    });
+
+    [Fact]
+    public void FailedRingBufferMapLeaksNoDescriptor()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        // perf_event_open must work here; only the mmap of the ring buffer fails (as over kernel.perf_event_mlock_kb).
+        var probe = new PerfEventSource(1_000_000, 64, null);
+        try { probe.Start(); }
+        catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); }
+        probe.Stop();
+
+        var before = PerfDescriptors();
+        PerfEventSource.TestMmapErrno = 1; // EPERM
+        try
+        {
+            for (var i = 0; i < 3; i++)
+            {
+                var source = new PerfEventSource(1_000_000, 64, null);
+                var e = Assert.Throws<ProfilerUnavailableException>(source.Start);
+                Assert.Contains("mmap", e.Message);
+            }
+        }
+        finally { PerfEventSource.TestMmapErrno = null; }
+        Assert.Equal(before, PerfDescriptors());
+    }
+}

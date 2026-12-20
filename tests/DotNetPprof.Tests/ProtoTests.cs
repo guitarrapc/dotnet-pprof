@@ -42,6 +42,23 @@ public class ProtoTests
     }
 
     [Fact]
+    public void A_reused_stack_array_does_not_change_earlier_samples()
+    {
+        var b = new ProfileBuilder().AddSampleType("samples", "count");
+        var first = b.Location("First");
+        var second = b.Location("Second");
+        ulong[] stack = [first];
+        b.AddSample(stack, [1]);
+        stack[0] = second; // the caller reuses its array
+        b.AddSample(stack, [2]);
+        stack[0] = first;
+        b.AddSample(stack, [4]); // merges with the first sample, found by its own copy of the stack
+
+        var p = Decode(b);
+        Assert.Equal([((ulong)first, 5L), ((ulong)second, 2L)], p.Sample.Select(s => (s.LocationId.Single(), s.Value.Single())));
+    }
+
+    [Fact]
     public void Samples_locations_and_functions_link_up()
     {
         var b = new ProfileBuilder().AddSampleType("samples", "count").AddSampleType("cpu", "nanoseconds");
