@@ -46,7 +46,11 @@ go tool pprof -top "$console/out/cpu.pb.gz" | grep -E ' Work\.Hash$' >/dev/null 
 echo "ok: function names have no parameter list"
 
 # Instructions of JIT code: its code is saved (CodeDirectory) where the OS sampler runs (Linux).
-if [ "$(uname -s)" = Linux ]; then
+# Where perf_event_open is refused (perf_event_paranoid above 2, as on the arm64 runners before the
+# sysctl below), the profile comes from the SampleProfiler, which has no instruction addresses.
+if [ "$(uname -s)" = Linux ] && go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "APPROXIMATE cpu"; then
+  echo "skip: -disasm of JIT code needs the OS sampler (perf_event_paranoid is $(cat /proc/sys/kernel/perf_event_paranoid))"
+elif [ "$(uname -s)" = Linux ]; then
   go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | grep -Eq '^ +[^ ]+ +[^ ]+ +[0-9a-f]{8,}: ' \
     || { go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | head -20; fail "-disasm shows no instructions of the JIT code of Work.Hash"; }
   echo "ok: -disasm shows the JIT code of Work.Hash"
