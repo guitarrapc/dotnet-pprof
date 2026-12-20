@@ -135,6 +135,16 @@ if [ "$(uname -s)" = Linux ]; then
     # Wall clock under NativeAOT: the SampleProfiler read without TraceEvent, names from ELF symbols.
     expect "$work/out/wall.pb.gz" 'NativeAotSample\.Work\.Wait$'
     go tool pprof -top "$work/out/wall.pb.gz" | grep -q 'Type: wall' || fail "wall.pb.gz is not a wall profile"
+    # Every sampler stops before any profile is converted: the conversion is in no profile, and the wall profile
+    # covers the same time as the cpu profile.
+    if go tool pprof -top -cum -nodecount=1000 "$work/out/wall.pb.gz" 2>/dev/null | grep -Eq 'NativeProfileConverter|DwarfLines'; then
+      fail "aot wall: the conversion of the profiles is in the wall profile"
+    fi
+    dur_ms() { go tool pprof -top "$1" 2>/dev/null | sed -nE 's/^Duration: ([0-9.]+)(m?s),.*/\1 \2/p' | awk '{ print ($2 == "s") ? $1 * 1000 : $1 }'; }
+    cpu_dur=$(dur_ms "$native"); wall_dur=$(dur_ms "$work/out/wall.pb.gz")
+    awk -v c="$cpu_dur" -v w="$wall_dur" 'BEGIN { d = w - c; if (d < 0) d = -d; exit !(c > 0 && d <= 50) }' \
+      || fail "aot wall: Duration ${wall_dur} ms, cpu ${cpu_dur} ms: they should cover the same time"
+    echo "ok: aot wall and cpu cover the same time (${wall_dur} ms, ${cpu_dur} ms)"
     if [ -n "$block_args" ]; then
       # Off-CPU time: the contending threads wait in the lock.
       expect "$work/out/block.pb.gz" 'System\.Threading\.Lock\.Enter'

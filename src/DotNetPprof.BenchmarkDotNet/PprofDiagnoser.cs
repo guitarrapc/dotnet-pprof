@@ -109,14 +109,31 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             logger.WriteLineError(error);
     }
 
-    public IEnumerable<ValidationError> Validate(ValidationParameters validationParameters) => [];
+    // The benchmarks of this run whose file name is shared with another job's (several jobs or runtimes compared):
+    // their file names get the job, so one does not overwrite the other.
+    private readonly HashSet<BenchmarkCase> _withJob = [];
 
-    private static string FileName(BenchmarkCase benchmarkCase)
+    public IEnumerable<ValidationError> Validate(ValidationParameters validationParameters)
+    {
+        foreach (var group in validationParameters.Benchmarks.GroupBy(b => BaseName(b), StringComparer.OrdinalIgnoreCase))
+            if (group.Select(b => b.Job.ResolvedId).Distinct().Count() > 1)
+                foreach (var b in group) _withJob.Add(b);
+        return [];
+    }
+
+    private string FileName(BenchmarkCase benchmarkCase)
+    {
+        var name = BaseName(benchmarkCase);
+        if (_withJob.Contains(benchmarkCase)) name += "-" + benchmarkCase.Job.ResolvedId;
+        var invalid = Path.GetInvalidFileNameChars();
+        return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
+    }
+
+    private static string BaseName(BenchmarkCase benchmarkCase)
     {
         var name = $"{benchmarkCase.Descriptor.Type.Name}.{benchmarkCase.Descriptor.WorkloadMethod.Name}";
         if (benchmarkCase.HasParameters)
             name += "-" + benchmarkCase.Parameters.FolderInfo;
-        var invalid = Path.GetInvalidFileNameChars();
-        return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
+        return name;
     }
 }

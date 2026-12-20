@@ -261,6 +261,17 @@ internal sealed class ProfileRecording
                 }
             }
             var nativeElapsed = _sw.Elapsed;
+            // Every sampler stops before any conversion: a conversion must not be recorded in another profile,
+            // nor count in its duration.
+            Exception? aotWallError = null;
+            var aotWallElapsed = TimeSpan.Zero;
+            if (_aotWall is not null)
+            {
+                // Its end is when the stop is asked for: the samples the session takes after that are left out.
+                aotWallElapsed = _sw.Elapsed;
+                try { await _aotWall.StopRecordingAsync().ConfigureAwait(false); }
+                catch (Exception e) { aotWallError = e; }
+            }
             IReadOnlyDictionary<ProfileKind, ProfileBuilder> eventPipeProfiles = new Dictionary<ProfileKind, ProfileBuilder>();
             if (_eventPipe is not null)
             {
@@ -300,13 +311,17 @@ internal sealed class ProfileRecording
             if (_aotWall is not null)
             {
                 // A failed wall profile must not take the cpu and block profiles with it.
-                try
+                if (aotWallError is not null) errors.TryAdd(ProfileKind.Wall, aotWallError);
+                else
                 {
-                    var wall = await _aotWall.StopAsync(CodeDirectory).ConfigureAwait(false);
-                    wall.SetTime(_start, _sw.Elapsed);
-                    result[ProfileKind.Wall] = wall;
+                    try
+                    {
+                        var wall = await Task.Run(() => _aotWall.Convert(CodeDirectory)).ConfigureAwait(false);
+                        wall.SetTime(_start, aotWallElapsed);
+                        result[ProfileKind.Wall] = wall;
+                    }
+                    catch (Exception e) { errors.TryAdd(ProfileKind.Wall, e); }
                 }
-                catch (Exception e) { errors.TryAdd(ProfileKind.Wall, e); }
             }
             return (result, errors);
         }
