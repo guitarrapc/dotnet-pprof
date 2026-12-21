@@ -171,7 +171,8 @@ internal sealed class NettraceReader
         if (lost < 0) lost = rundown is null ? 0 : Math.Max(0, sequence - 1);
         if (lost > 0)
         {
-            if (last.Rundown) LostRundownEvents += lost;
+            // The rundown's own thread wrote nothing before: what it misses at its start is rundown too.
+            if (last.Rundown || (rundown == true && last.Sequence == 0)) LostRundownEvents += lost;
             else LostEvents += lost;
         }
         _threads[thread] = (sequence, rundown ?? last.Rundown);

@@ -148,11 +148,12 @@ public class NettraceTests
             Events((1, 1, 1), (1, 1, 2)),            // the id of thread 1 given to a new one: nothing dropped
             SequencePoint((1, 4), (2, 4), (3, 6)),   // 2 dropped at the end of thread 1, and all 6 of thread 3
             Events((2, 1, 5), (2, 1, 8)),            // the rundown: 2 dropped
+            Events((2, 9, 3)),                       // and 2 before its first event on a thread of its own
             SequencePoint((1, 9)))), null);          // and 1 more
         Assert.Equal(13, reader.LostEvents);
-        Assert.Equal(3, reader.LostRundownEvents);
-        Assert.Equal(8, reader.EventCount);
-        Assert.Equal(2, reader.RundownEventCount);
+        Assert.Equal(5, reader.LostRundownEvents);
+        Assert.Equal(9, reader.EventCount);
+        Assert.Equal(3, reader.RundownEventCount);
         Assert.True(reader.Complete);
     }
 
