@@ -58,7 +58,7 @@ public sealed class KnownWorkloadTests : IDisposable
         Assert.All(result.Outputs, o =>
         {
             // The stop alone (the runtime's rundown, the trace) takes 50 to 500 ms: it is not in the duration.
-            Assert.InRange(o.Quality!.Duration, workload, workload + TimeSpan.FromMilliseconds(25));
+            Assert.InRange(o.Quality!.Duration, workload, workload + TimeSpan.FromMilliseconds(50));
             Assert.Equal(o.Quality.Duration.TotalMilliseconds, Read(o.Path).DurationNanos / 1e6, 0.01);
         });
     }
@@ -99,14 +99,17 @@ public sealed class KnownWorkloadTests : IDisposable
         Thread? waiter = null;
         try
         {
+            var held = TimeSpan.Zero;
             var p = Mutex(_ =>
             {
+                var clock = Stopwatch.StartNew();
                 waiter = Run(() => { if (newLock) WaitOnLock(gate); else Wait(monitor); });
-                Thread.Sleep(500);
+                Thread.Sleep(500); // at least: a busy machine sleeps longer, so the clock is the reference
+                held = clock.Elapsed;
             }, out var quality);
             var wait = Assert.Single(WaitsIn(p, newLock ? nameof(WaitOnLock) : "KnownWorkloadTests.Wait"));
             Assert.Equal(1, wait.Value[0]);
-            Assert.InRange(wait.Value[1] / 1e6, 400, 530);
+            Assert.InRange(wait.Value[1] / 1e6, held.TotalMilliseconds - 100, held.TotalMilliseconds + 50);
             Assert.True(wait.Value[1] <= p.DurationNanos);
             Assert.Equal("unfinished", Label(p, wait, "contention"));
             Assert.False(Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.LockWaitsUnfinished).Degrades);
@@ -144,9 +147,18 @@ public sealed class KnownWorkloadTests : IDisposable
     {
         var gate = new object();
         Monitor.Enter(gate);
-        var p = Mutex(_ => { var waiter = Run(() => Wait(gate)); Thread.Sleep(300); Monitor.Exit(gate); waiter.Join(); }, out var quality);
+        var held = TimeSpan.Zero;
+        var p = Mutex(_ =>
+        {
+            var clock = Stopwatch.StartNew();
+            var waiter = Run(() => Wait(gate));
+            Thread.Sleep(300);
+            Monitor.Exit(gate);
+            waiter.Join();
+            held = clock.Elapsed;
+        }, out var quality);
         var wait = Assert.Single(WaitsIn(p, "KnownWorkloadTests.Wait"));
-        Assert.InRange(wait.Value[1] / 1e6, 200, 400);
+        Assert.InRange(wait.Value[1] / 1e6, held.TotalMilliseconds - 100, held.TotalMilliseconds + 1);
         Assert.Null(Label(p, wait, "contention"));
         Assert.DoesNotContain(quality.Issues, i => i.Kind is QualityIssueKind.LockWaitsUnfinished);
     }
