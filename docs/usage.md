@@ -12,6 +12,7 @@ All output on this page was recorded with the samples in this repository (.NET 1
 - [3. Analyze in the terminal: top, peek, list](#3-analyze-in-the-terminal-top-peek-list)
 - [4. Analyze in the browser: graph and flame graph](#4-analyze-in-the-browser-graph-and-flame-graph)
 - [5. Allocations and lock contention](#5-allocations-and-lock-contention)
+- [Relationship to `perf`](#relationship-to-perf)
 - [Cheat sheet](#cheat-sheet)
 - [Recording these images again](#recording-these-images-again)
 
@@ -249,6 +250,24 @@ Duration: 4.11s, Total samples = 5365.49ms (130.40%)
 The total can be more than 100% of the duration: several threads wait at the same time.
 
 ![Mutex (delay) flame graph](images/web-ui-flamegraph-mutex.png)
+
+## Relationship to `perf`
+
+On Linux you can also profile a .NET app with `perf`. dotnet-pprof answers the common questions from inside the app, with the same API under JIT and NativeAOT. This includes apps that generate native code at run time, for example a dynamic recompiler that writes blocks into memfd:
+
+- **Generated code** in memfd and anonymous memory is recorded. `NativeCode.Register` (or `/tmp/perf-<pid>.map`) names the blocks; unnamed code keeps its address and the name of its mapping. See [Names for generated code](native.md#names-for-generated-code).
+- **NativeAOT**: the profile is of the AOT build itself, with C#-like names from the ELF symbols and lines from DWARF.
+- **Instructions**: `-addresses` keeps each instruction. With `PprofOptions.CodeDirectory` set, `-disasm` shows JIT code and memfd code too. See [Instruction level](native.md#instruction-level).
+- **Events**: `PprofOptions.Event` records cycles, instructions, cache and TLB misses, and page faults. See [Events](native.md#events-cycles-cache-and-tlb-misses-page-faults).
+- **Allocations**: under JIT, an allocs profile shows where the C# side allocates (for example the code emitter). `-diff_base` compares two runs.
+
+Use `perf` for what dotnet-pprof does not try to reproduce:
+
+- the kernel's own functions (dotnet-pprof shows one `[kernel]` frame)
+- other processes, or the whole system
+- precise sampling (PEBS/IBS, the `:pp` modifier) and branch records (LBR)
+- call stacks of code without frame pointers (`--call-graph dwarf`)
+- `perf annotate` and `perf stat` workflows
 
 ## Cheat sheet
 
