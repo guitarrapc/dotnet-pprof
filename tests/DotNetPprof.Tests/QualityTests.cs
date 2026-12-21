@@ -166,3 +166,26 @@ public sealed class QualityTests : IDisposable
     [Fact]
     public void HandBuiltProfileHasNoQuality() => Assert.Null(new Proto.ProfileBuilder().Quality);
 }
+
+/// <summary>The one-line summary BenchmarkDotNet's diagnoser prints next to each profile.</summary>
+public sealed class QualitySummaryTests
+{
+    [Fact]
+    public void OkRuntimeProfile()
+    {
+        var q = new RecordingQuality(ProfileSource.Runtime) { Samples = 1937, Duration = TimeSpan.FromMilliseconds(2381) };
+        q.Add(new QualityIssue(QualityIssueKind.StacksTruncated, "cut", degrades: false));
+        Assert.Equal("ok, runtime, 1937 samples, 2.4 s", q.Summary());
+    }
+
+    [Fact]
+    public void DegradedOsProfileNamesItsIssuesAndLoss()
+    {
+        var q = new RecordingQuality(ProfileSource.Os) { Samples = 500, Duration = TimeSpan.FromSeconds(1), LossRatio = 0.004 };
+        q.Add(new QualityIssue(QualityIssueKind.RecordsLost, "lost", degrades: true));
+        q.Add(new QualityIssue(QualityIssueKind.ThreadsNotSampled, "thread 1", degrades: true));
+        q.Add(new QualityIssue(QualityIssueKind.ThreadsNotSampled, "thread 2", degrades: true));
+        q.Add(new QualityIssue(QualityIssueKind.BufferReduced, "smaller", degrades: false));
+        Assert.Equal("DEGRADED (RecordsLost, ThreadsNotSampled), os, 500 samples, 1.0 s, 0.4 % lost", q.Summary());
+    }
+}

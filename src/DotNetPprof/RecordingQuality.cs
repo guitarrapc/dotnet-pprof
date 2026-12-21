@@ -112,6 +112,14 @@ public sealed class RecordingQuality
         if (!_issues.Exists(i => i.Kind == issue.Kind && i.Message == issue.Message)) _issues.Add(issue);
     }
 
+    /// <summary>One short line for a list of profiles (BenchmarkDotNet): <c>ok, runtime, 1937 samples, 2.4 s</c>, or <c>DEGRADED (...)</c>, with the loss where it is measured.</summary>
+    internal string Summary() =>
+        (Level == QualityLevel.Degraded
+            ? "DEGRADED (" + string.Join(", ", _issues.Where(i => i.Degrades).Select(i => i.Kind).Distinct()) + ")"
+            : "ok") +
+        $", {Source.ToString().ToLowerInvariant()}, {Samples} samples, {Duration.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} s" +
+        (LossRatio is { } loss ? ", " + (loss * 100).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " % lost" : "");
+
     public override string ToString() =>
         $"{Level} ({Source}, {Duration.TotalSeconds:0.###} s, {Samples} samples" +
         (LossRatio is { } loss ? $", {loss:P2} lost" : "") + ")" +
