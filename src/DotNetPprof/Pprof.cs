@@ -89,11 +89,13 @@ public static class Pprof
     /// <summary>Starts recording. Throws <see cref="ProfilerBusyException"/> when another profile is being recorded.</summary>
     public static PprofSession Start(PprofOptions options)
     {
-        var targets = options.Targets().ToArray();
+        // The paths are made absolute now: a relative one means the current directory of the start, also when the app
+        // changes it before the stop. The same full path is checked, written and, on a failure, deleted.
+        var targets = options.Targets().Select(t => (t.Kind, Path: System.IO.Path.GetFullPath(t.Path))).ToArray();
         if (targets.Length == 0) throw new ArgumentException("Set at least one output path.", nameof(options));
         // Two profiles at one path: the second would replace the first, without a word.
         var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var shared = targets.GroupBy(t => System.IO.Path.GetFullPath(t.Path), comparer).FirstOrDefault(g => g.Count() > 1);
+        var shared = targets.GroupBy(t => t.Path, comparer).FirstOrDefault(g => g.Count() > 1);
         if (shared is not null)
             throw new ArgumentException(
                 $"The {string.Join(" and ", shared.Select(t => t.Kind.ToString().ToLowerInvariant()))} profiles have the same path ({shared.Key}): " +
@@ -101,7 +103,7 @@ public static class Pprof
 
         var perfEvent = options.Event is { } e ? Native.Sampling.Linux.PerfEvents.Parse(e.Name, e.Period) : null;
         var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray(), cpuSampler: options.CpuSampler, perfEvent: perfEvent);
-        recording.CodeDirectory = options.CodeDirectory;
+        recording.CodeDirectory = options.CodeDirectory is { } code ? System.IO.Path.GetFullPath(code) : null;
         var session = new PprofSession(recording, targets);
         _current = session;
         return session;
@@ -119,8 +121,10 @@ public static class Pprof
 /// <summary>A running in-process profile. Dispose (or Stop) writes the files.</summary>
 /// <remarks>
 /// A profiler must not break the app: Stop, Dispose and DisposeAsync never throw. A profile that could not be made or
-/// written leaves no file at its path (an older file there would be taken for this recording); the others are still
-/// written. Each failure is reported on stderr and in the <see cref="PprofResult"/> that Stop and StopAsync return.
+/// written is not at its path; an older file there is deleted, so it is not taken for this recording, and where the OS
+/// refuses that too, <see cref="PprofOutput.StaleFileError"/> says so. The others are still written. Each failure is
+/// reported on stderr and in the <see cref="PprofResult"/> that Stop and StopAsync return: check it, not whether the
+/// file exists. Relative paths are made absolute at the start.
 /// </remarks>
 public sealed class PprofSession : IDisposable, IAsyncDisposable
 {
@@ -139,7 +143,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         AppDomain.CurrentDomain.ProcessExit += _onProcessExit;
     }
 
-    /// <summary>The files this session writes.</summary>
+    /// <summary>The files this session writes, as full paths (fixed at the start).</summary>
     public IReadOnlyList<string> Paths => _targets.Select(t => t.Path).ToArray();
 
     /// <summary>Stops recording and writes the files. Never throws; the result tells which files were written.</summary>
@@ -178,20 +182,23 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
             foreach (var (kind, path) in _targets)
             {
                 Exception? error;
+                Exception? stale = null;
                 RecordingQuality? quality;
                 if (profiles.TryGetValue(kind, out var profile))
                 {
-                    error = Write(profile, path);
+                    (error, stale) = Write(profile, path);
                     quality = profile.Quality;
                 }
                 else
                 {
                     error = errors.GetValueOrDefault(kind) ?? new InvalidOperationException($"the {kind.ToString().ToLowerInvariant()} profile was not recorded.");
                     quality = (error as ProfileDataLostException)?.Quality;
-                    DeleteStale(path);
+                    stale = DeleteStale(path);
                 }
-                outputs.Add(new PprofOutput(kind, path, error, quality));
+                outputs.Add(new PprofOutput(kind, path, error, quality, stale));
                 if (error is not null) Report($"dotnet-pprof: could not write the {kind.ToString().ToLowerInvariant()} profile to {path}: {error.GetType().Name}: {error.Message}");
+                if (stale is not null)
+                    Report($"dotnet-pprof: {path} is a file of an earlier recording, not of this one: it could not be deleted ({stale.GetType().Name}: {stale.Message})");
                 else if (quality is { Level: QualityLevel.Degraded })
                     Report($"dotnet-pprof: the {kind.ToString().ToLowerInvariant()} profile {path} is degraded: " +
                         string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
@@ -211,40 +218,40 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Writes the profile to a temporary file next to <paramref name="path"/> and moves it there, so the path holds
-    /// either the whole new profile or nothing: never a cut file, nor the file of an earlier recording.
+    /// Writes the profile to a temporary file next to <paramref name="path"/> (a full path) and moves it there, so the
+    /// path holds either the whole new profile or no file of this recording, never a cut one. On a failure the file of
+    /// an earlier recording is deleted; the second result is why that failed too (the OS can refuse it, for example
+    /// while another process has the file open on Windows).
     /// </summary>
-    private static Exception? Write(Proto.ProfileBuilder profile, string path)
+    private static (Exception? Error, Exception? Stale) Write(Proto.ProfileBuilder profile, string path)
     {
         string? temp = null;
         try
         {
-            var full = System.IO.Path.GetFullPath(path);
-            var dir = System.IO.Path.GetDirectoryName(full);
+            var dir = System.IO.Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            temp = full + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+            temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
             using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
                 profile.WriteGzip(file);
-            File.Move(temp, full, overwrite: true);
+            File.Move(temp, path, overwrite: true);
             temp = null;
-            return null;
+            return (null, null);
         }
         catch (Exception e)
         {
             if (temp is not null) TryDelete(temp);
-            DeleteStale(path);
-            return e;
+            return (e, DeleteStale(path));
         }
     }
 
-    private static void DeleteStale(string path)
-    {
-        if (File.Exists(path)) TryDelete(path);
-    }
+    /// <summary>Deletes the file of an earlier recording at <paramref name="path"/>; null when none is left.</summary>
+    private static Exception? DeleteStale(string path) => File.Exists(path) ? TryDelete(path) : null;
 
-    private static void TryDelete(string path)
+    private static Exception? TryDelete(string path)
     {
-        try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        try { File.Delete(path); return null; }
+        catch (IOException e) { return e; }
+        catch (UnauthorizedAccessException e) { return e; }
     }
 
     private static void Report(string message)
@@ -271,14 +278,25 @@ public sealed class PprofResult
 /// <summary>One requested profile and whether it was written.</summary>
 public sealed class PprofOutput
 {
-    internal PprofOutput(ProfileKind kind, string path, Exception? error, RecordingQuality? quality = null) =>
-        (Kind, Path, Error, Quality) = (kind, path, error, quality);
+    internal PprofOutput(ProfileKind kind, string path, Exception? error, RecordingQuality? quality = null, Exception? staleFileError = null) =>
+        (Kind, Path, Error, Quality, StaleFileError) = (kind, path, error, quality, staleFileError);
 
     public ProfileKind Kind { get; }
+
+    /// <summary>The full path of the profile (a relative path is resolved at the start).</summary>
     public string Path { get; }
 
-    /// <summary>Why the profile was not written; null when it was. A profile not written leaves no file at <see cref="Path"/>.</summary>
+    /// <summary>
+    /// Why the profile was not written; null when it was. A profile not written is not at <see cref="Path"/>: a file
+    /// of an earlier recording there is deleted, unless <see cref="StaleFileError"/> says that failed.
+    /// </summary>
     public Exception? Error { get; }
+
+    /// <summary>
+    /// Set when the profile was not written and a file of an earlier recording at <see cref="Path"/> could not be
+    /// deleted either (the OS refused it): that file is not from this recording. Null otherwise.
+    /// </summary>
+    public Exception? StaleFileError { get; }
 
     public bool Written => Error is null;
 

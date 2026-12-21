@@ -18,7 +18,7 @@ namespace Service;
 /// </summary>
 internal static class Load
 {
-    private sealed record Scenario(string Name, string? Endpoint);
+    private sealed record Scenario(string Name, string? Endpoint, bool NoPprof = false);
 
     private static string? _save;
     private static int _saved;
@@ -31,7 +31,7 @@ internal static class Load
     {
         var server = Arg(args, "--server") ?? throw new ArgumentException("--server <Service.dll or the AOT executable> is required");
         var runs = int.Parse(Arg(args, "--runs") ?? "3");
-        var seconds = int.Parse(Arg(args, "--seconds") ?? "10");
+        var seconds = args.Contains("--soak") ? 0 : int.Parse(Arg(args, "--seconds") ?? "10");
         var idleThreads = int.Parse(Arg(args, "--idle-threads") ?? "200");
         var clients = int.Parse(Arg(args, "--clients") ?? "32");
         var rateArg = Arg(args, "--rate") ?? "auto";
@@ -45,7 +45,10 @@ internal static class Load
         };
         if (!aot) all.AddRange([new("allocs", "allocs"), new("mutex", "mutex"), new("heap", "heap")]);
         var only = Arg(args, "--scenario")?.Split(',');
+        // "no-pprof": the server without MapPprof, only when asked: with "none" (MapPprof, nobody profiles) it is what the endpoints cost idle.
+        if (only?.Contains("no-pprof") == true) all.Insert(0, new("no-pprof", null, NoPprof: true));
         var scenarios = only is null ? all : all.Where(s => s.Name == "none" || only.Contains(s.Name)).ToList();
+        if (args.Contains("--soak")) return await Soak(server, scenarios.Where(s => s.Endpoint is not null).ToList(), args, idleThreads);
 
         // The server gets all CPUs but the last, the driver the last one, so they do not take each other's time.
         var pin = OperatingSystem.IsLinux() && Environment.ProcessorCount >= 4 && File.Exists("/usr/bin/taskset") && !args.Contains("--no-pin");
@@ -80,7 +83,7 @@ internal static class Load
 
     private static async Task<Run> RunScenario(string server, Scenario scenario, double rate, int seconds, int clients, int idleThreads, bool pin)
     {
-        await using var s = await ServerProcess.StartAsync(server, idleThreads, pin);
+        await using var s = await ServerProcess.StartAsync(server, idleThreads, pin, scenario.NoPprof);
         var http = s.Client;
         // Warm up: tiered JIT (to the optimized code), connections, caches.
         await OpenLoop(http, rate, TimeSpan.FromSeconds(10), null);
@@ -250,8 +253,61 @@ internal static class Load
         return counts.Sum() / ((Stopwatch.GetTimestamp() - start) / (double)Stopwatch.Frequency);
     }
 
-    private static async Task<ProcessStats> Stats(HttpClient http) =>
-        JsonSerializer.Deserialize(await http.GetStringAsync("/stats"), ServiceJson.Default.ProcessStats)!;
+    /// <summary>
+    /// --soak: what a long recording and repeated recordings cost. For each scenario and each length in --seconds
+    /// (a list, for example 10,30,60,120), a fresh server serves --rate requests per second while --repeat profiles of
+    /// that length are taken one after another. After each: the stop time, the peak RSS so far, and 3 s later what is
+    /// left (RSS, GC heap, threads, file descriptors), against the same numbers before the first profile.
+    /// </summary>
+    private static async Task<int> Soak(string server, List<Scenario> scenarios, string[] args, int idleThreads)
+    {
+        var lengths = (Arg(args, "--seconds") ?? "10,30,60,120").Split(',').Select(int.Parse).ToArray();
+        var repeat = int.Parse(Arg(args, "--repeat") ?? "1");
+        var rate = double.Parse(Arg(args, "--rate") ?? "2000");
+        var pin = OperatingSystem.IsLinux() && Environment.ProcessorCount >= 4 && File.Exists("/usr/bin/taskset") && !args.Contains("--no-pin");
+        if (pin && OperatingSystem.IsLinux()) Process.GetCurrentProcess().ProcessorAffinity = (nint)(1L << (Environment.ProcessorCount - 1));
+        var aot = !server.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+        Console.WriteLine($"# soak: {(aot ? "NativeAOT" : "JIT")} server, {rate:0} requests/s, {idleThreads} idle threads, {repeat} profiles per length, .NET {Environment.Version}");
+        Console.WriteLine("| profile | length | # | stop | p99 / max while stopping | peak RSS | RSS after | GC heap after | after full GC: heap / RSS | threads after | fds after | profile |");
+        Console.WriteLine("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        var errors = 0;
+        foreach (var scenario in scenarios)
+            foreach (var seconds in lengths)
+            {
+                await using var s = await ServerProcess.StartAsync(server, idleThreads, pin);
+                var http = s.Client;
+                await OpenLoop(http, rate, TimeSpan.FromSeconds(10), null);
+                await Task.Delay(TimeSpan.FromSeconds(3));
+                var before = await Stats(http);
+                var beforeGc = await Stats(http, fullGc: true);
+                Console.WriteLine($"| {scenario.Name} | {seconds} s | before | - | - | {before.PeakRssKb / 1024.0:0} MB | {before.RssKb / 1024.0:0} MB | " +
+                    $"{before.GcHeapKb / 1024.0:0} MB | {beforeGc.GcHeapKb / 1024.0:0} / {beforeGc.RssKb / 1024.0:0} MB | {before.Threads} | {before.Fds} | - |");
+                for (var i = 1; i <= repeat; i++)
+                {
+                    var marks = new Marks();
+                    var latencies = await OpenLoop(http, rate, null, async () =>
+                    {
+                        await TakeProfile(http, scenario, seconds, marks);
+                        await Task.Delay(TimeSpan.FromSeconds(1));
+                    });
+                    errors += marks.Errors;
+                    await Task.Delay(TimeSpan.FromSeconds(3));
+                    var after = await Stats(http);
+                    // Only after the last profile: a forced collection in between would change what the next one measures.
+                    var afterGc = i == repeat ? await Stats(http, fullGc: true) : null;
+                    var stopping = latencies.Where(l => l.Due >= marks.Recorded && l.Due < marks.Done + Stopwatch.Frequency).ToList();
+                    Console.WriteLine($"| {scenario.Name} | {seconds} s | {i} | {(marks.Done - marks.Recorded) * 1000.0 / Stopwatch.Frequency:0} ms | " +
+                        $"{Percentile(stopping, 0.99):0.0} / {(stopping.Count == 0 ? 0 : stopping.Max(l => l.Ms)):0.0} | " +
+                        $"{after.PeakRssKb / 1024.0:0} MB | {after.RssKb / 1024.0:0} MB | {after.GcHeapKb / 1024.0:0} MB | " +
+                        $"{(afterGc is null ? "-" : $"{afterGc.GcHeapKb / 1024.0:0} / {afterGc.RssKb / 1024.0:0} MB")} | {after.Threads} | {after.Fds} | " +
+                        $"{marks.ProfileBytes / 1024.0:0} KB |");
+                }
+            }
+        return errors > 0 ? 1 : 0;
+    }
+
+    private static async Task<ProcessStats> Stats(HttpClient http, bool fullGc = false) =>
+        JsonSerializer.Deserialize(await http.GetStringAsync(fullGc ? "/stats?gc=true" : "/stats"), ServiceJson.Default.ProcessStats)!;
 
     private static double Percentile(List<Latency> latencies, double p)
     {
@@ -339,10 +395,10 @@ internal sealed class ServerProcess : IAsyncDisposable
         };
     }
 
-    public static async Task<ServerProcess> StartAsync(string server, int idleThreads, bool pin)
+    public static async Task<ServerProcess> StartAsync(string server, int idleThreads, bool pin, bool noPprof = false)
     {
         var port = FreePort();
-        var serverArgs = $"server --port {port} --idle-threads {idleThreads}";
+        var serverArgs = $"server --port {port} --idle-threads {idleThreads}{(noPprof ? " --no-pprof" : "")}";
         var (file, arguments) = server.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
             ? ("dotnet", $"\"{server}\" {serverArgs}")
             : (server, serverArgs);

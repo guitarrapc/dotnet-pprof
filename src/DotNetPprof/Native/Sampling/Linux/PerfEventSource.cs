@@ -163,8 +163,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (_offAllSet is not null)
         {
             foreach (var (tid, name) in _set.ThreadNames) _offAllSet.NameThread(tid, name);
-            // One stream of records makes both: the same losses.
-            (_offAllSet.Records, _offAllSet.Lost, _offAllSet.Discarded) = (_set.Records, _set.Lost, _set.Discarded);
+            // One stream of records makes both: the same records and losses. The intervals left out are each set's own
+            // (the wall set has the preempted ones too), so each is judged by its own share.
+            (_offAllSet.Records, _offAllSet.Lost, _offAllSet.Throttled) = (_set.Records, _set.Lost, _set.Throttled);
             _offAllSet.Notes.AddRange(_set.Notes);
         }
         return _set;
@@ -601,7 +602,20 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _set.Add(tid, _stackScratch.AsSpan(0, n), _set.PeriodNanos, Epoch(time));
     }
 
-    private enum SwitchKind { OutSample, OutPreempted, Out, In, Lost }
+    internal enum SwitchKind { OutSample, OutPreempted, Out, In, Lost }
+
+    /// <summary>Tests: pairs these switch records as the reader would (no perf_event); <see cref="Stop"/> then returns the sets.</summary>
+    internal void TestReplay(IEnumerable<(ulong Time, SwitchKind Kind, int Tid, ulong[]? Stack)> switches)
+    {
+        foreach (var s in switches)
+        {
+            if (s.Kind == SwitchKind.Lost) _set.Lost++;
+            else _set.Records++;
+            _switches.Add(s);
+        }
+        ProcessSwitches(ulong.MaxValue);
+        FlushOffCpu();
+    }
 
     // A thread blocks at the same few places again and again: each distinct stack is one array, kept until the end.
     private readonly HashSet<ulong[]>.AlternateLookup<ReadOnlySpan<ulong>> _interned = new HashSet<ulong[]>(StackComparer.Instance).GetAlternateLookup<ReadOnlySpan<ulong>>();
@@ -692,7 +706,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                     // them, and pairing its switch-out with a later switch-in would count time it ran. Drop those.
                     _set.Discarded += _offCpu.Count;
                     _offCpu.Clear();
-                    _offAll?.Clear();
+                    if (_offAll is not null)
+                    {
+                        _offAllSet!.Discarded += _offAll.Count;
+                        _offAll.Clear();
+                    }
                     break;
                 case SwitchKind.In:
                     if (_offCpu.Remove(tid, out var off) && time >= off.Time)

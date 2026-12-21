@@ -29,7 +29,10 @@ public enum QualityIssueKind
     SamplerFallback,
     /// <summary>The kernel dropped records because the reader could not keep up: the values are low by about <see cref="RecordingQuality.LossRatio"/>.</summary>
     RecordsLost,
-    /// <summary>The kernel throttled an event's sampling (kernel.perf_event_max_sample_rate): its counts would be too low.</summary>
+    /// <summary>
+    /// The kernel throttled the sampling (kernel.perf_event_max_sample_rate): samples are missing, and how many is not known.
+    /// An event profile is refused for it (its counts would be too low); the others are degraded.
+    /// </summary>
     Throttled,
     /// <summary>
     /// Stacks deeper than the sampler walks: their outer callers are missing (the root frame is <c>[truncated]</c>).

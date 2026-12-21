@@ -158,6 +158,13 @@ internal static class NativeProfileConverter
                     $"the kernel dropped {parts.Max(p => p.Samples.LossRatio):P2} of the records and {parts.Max(p => p.Samples.DiscardedRatio):P2} of the off-CPU intervals " +
                     "are left out (the reader could not keep up): the values are low by about as much", degrades: true, Prefix);
         }
+        // A throttled sampler took no samples for a while, and how many it missed is not known: the values are low.
+        // (An event profile is refused for it before it gets here: its counts are the point.)
+        if (source == ProfileSource.Os && parts.Sum(p => p.Samples.Throttled) is var throttled and > 0)
+            b.AddIssue(QualityIssueKind.Throttled,
+                $"the kernel throttled the sampling {throttled} times (kernel.perf_event_max_sample_rate, {Sampling.Linux.PerfEvents.MaxSampleRate()} here, " +
+                "or the interrupt time limit kernel.perf_cpu_time_max_percent): samples are missing for those stretches and how many is not known, " +
+                "so the values are low. Raise the limit, for example: sudo sysctl kernel.perf_event_max_sample_rate=100000", degrades: true, Prefix);
         // Detail, not values: the flat values stay right, only the outer callers of these stacks are missing.
         if (parts.Sum(p => p.Samples.Truncated) is var truncated and > 0)
             b.AddIssue(QualityIssueKind.StacksTruncated, source == ProfileSource.Os
