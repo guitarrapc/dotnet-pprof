@@ -224,4 +224,27 @@ public sealed class FailedStartTests
         finally { PerfEventSource.TestMmapErrno = null; }
         Assert.Equal(before, PerfDescriptors());
     }
+
+    [Fact]
+    public void RingBufferShrinksToTheLockedMemoryLimit()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        var probe = new PerfEventSource(1_000_000, 64, null);
+        try { probe.Start(); }
+        catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); }
+        probe.Stop();
+
+        var before = PerfDescriptors();
+        PerfEventSource.TestMaxDataPages = 64; // 256 KB with 4 KB pages: the larger buffers are refused
+        try
+        {
+            var source = new PerfEventSource(1_000_000, 256, null, minDataPages: 32);
+            source.Start();
+            Assert.Equal(64, source.DataPages);
+            var set = source.Stop();
+            Assert.Contains(set.Notes, n => n.Contains("reduced"));
+        }
+        finally { PerfEventSource.TestMaxDataPages = null; }
+        Assert.Equal(before, PerfDescriptors());
+    }
 }

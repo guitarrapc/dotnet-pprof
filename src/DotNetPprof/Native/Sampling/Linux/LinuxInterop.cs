@@ -15,6 +15,7 @@ internal static unsafe partial class LinuxInterop
     public const int ENOENT = 2;
     public const int ESRCH = 3;
     public const int E2BIG = 7;
+    public const int ENOMEM = 12;
     public const int EACCES = 13;
     public const int ENODEV = 19;
     public const int EINVAL = 22;

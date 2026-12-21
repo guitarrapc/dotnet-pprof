@@ -88,7 +88,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     // OffCpu: the same, preempted switches included, for the wall profile's off-CPU part (null when not asked).
     private readonly Dictionary<int, (ulong Time, ulong[] Stack, int Epoch)>? _offAll;
     private readonly SampleSet? _offAllSet;
-    private readonly int _dataPages;
+    private int _dataPages; // halved down to _minDataPages when the locked-memory limit refuses a buffer
+    private readonly int _minDataPages;
     private readonly Action? _onRescan;
     private readonly Dictionary<int, RingBuffer> _buffers = new(); // by CPU
     private readonly List<int> _redirected = []; // events that write into another event's buffer
@@ -111,9 +112,10 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <param name="onRescan">Called on the reader thread at every scan for new threads (the symbolizer looks at the mappings then).</param>
     /// <param name="mode">CPU samples, or off-CPU (context switch) samples.</param>
     /// <param name="withPreempted">OffCpu: also record every off-CPU interval, preempted ones included, in <see cref="AllOffCpu"/>.</param>
+    /// <param name="minDataPages">Where the locked-memory limit refuses <paramref name="dataPages"/>, the buffers are halved down to this.</param>
     /// <param name="perfEvent">Cpu: sample this event (cycles, cache misses...) instead of the task clock; each sample stands for its period.</param>
     public PerfEventSource(long periodNanos, int dataPages, Action? onRescan, PerfMode mode = PerfMode.Cpu, bool withPreempted = false,
-        PerfEventSpec? perfEvent = null)
+        PerfEventSpec? perfEvent = null, int? minDataPages = null)
     {
         if (perfEvent is not null && mode != PerfMode.Cpu) throw new ArgumentException("An event is sampled like the task clock (PerfMode.Cpu).", nameof(perfEvent));
         _event = perfEvent;
@@ -129,6 +131,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             throw new ArgumentOutOfRangeException(nameof(dataPages), dataPages, "Must be a power of two.");
         _periodNanos = periodNanos;
         _dataPages = dataPages;
+        _minDataPages = Math.Min(dataPages, minDataPages ?? dataPages);
         _onRescan = onRescan;
         _set = new SampleSet { PeriodNanos = perfEvent?.Period ?? (mode == PerfMode.Cpu ? periodNanos : 1) };
     }
@@ -292,21 +295,43 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private bool OpenThread(int tid, bool throwOnRefusal)
     {
         _cpus ??= OnlineCpus();
-        foreach (var cpu in _cpus)
+        while (true)
+        {
+            var result = TryOpenThread(tid, throwOnRefusal);
+            if (result is not null) return result.Value;
+            // Over the locked-memory limit, which all the buffers share: every buffer smaller, from the first CPU on
+            // (the buffers are mapped with the first thread, so nothing else is open yet). The events are opened again
+            // for their wakeup watermark.
+            CloseAll();
+            _dataPages /= 2;
+            _set.Notes.Add($"ring buffers reduced to {_dataPages * Environment.SystemPageSize / 1024} KB per CPU (locked-memory limit)");
+        }
+    }
+
+    /// <summary>True when opened, false when not, null when a buffer was over the locked-memory limit and can be smaller.</summary>
+    private bool? TryOpenThread(int tid, bool throwOnRefusal)
+    {
+        foreach (var cpu in _cpus!)
         {
             var fd = OpenEvent(tid, cpu, throwOnRefusal);
             if (fd < 0) return false;
             if (!_buffers.ContainsKey(cpu))
             {
                 RingBuffer? buffer;
-                try { buffer = Map(fd, throwOnRefusal); }
+                int mmapErrno;
+                try { buffer = Map(fd, throwOnRefusal && _dataPages <= _minDataPages, out mmapErrno); }
                 catch
                 {
                     // Not in _buffers yet, so CloseAll would not close it.
                     Close(fd);
                     throw;
                 }
-                if (buffer is null) { Close(fd); return false; }
+                if (buffer is null)
+                {
+                    Close(fd);
+                    if (_dataPages > _minDataPages && mmapErrno is EPERM or ENOMEM) return null;
+                    return false;
+                }
                 _buffers[cpu] = buffer;
             }
             else if (Ioctl(fd, PERF_EVENT_IOC_SET_OUTPUT, _buffers[cpu].Fd) != 0)
@@ -407,17 +432,25 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <summary>Tests only: every mmap of a ring buffer fails with this errno (the locked-memory limit, EPERM).</summary>
     internal static int? TestMmapErrno;
 
-    private RingBuffer? Map(int fd, bool throwOnRefusal)
+    /// <summary>Tests only: an mmap of more data pages than this fails with EPERM, like the locked-memory limit.</summary>
+    internal static int? TestMaxDataPages;
+
+    /// <summary>The data pages of the smallest ring buffer mapped (after any fallback).</summary>
+    internal int DataPages => _dataPages;
+
+    private RingBuffer? Map(int fd, bool throwOnRefusal, out int mmapErrno)
     {
         var pageSize = Environment.SystemPageSize;
         var length = (nuint)((1 + _dataPages) * pageSize);
-        var map = TestMmapErrno is null ? Mmap(null, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : (void*)-1;
+        var testErrno = TestMmapErrno ?? (_dataPages > TestMaxDataPages ? EPERM : null);
+        var map = testErrno is null ? Mmap(null, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : (void*)-1;
+        mmapErrno = 0;
         if (map != (void*)-1) return new RingBuffer(fd, (byte*)map, length, pageSize);
-        var mmapErrno = TestMmapErrno ?? Marshal.GetLastSystemError();
+        mmapErrno = testErrno ?? Marshal.GetLastSystemError();
         var message = $"mmap of the perf ring buffer failed (errno {mmapErrno}). " +
             "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK).";
         if (throwOnRefusal) throw new ProfilerUnavailableException(message);
-        _set.Notes.Add(message);
+        if (_dataPages <= _minDataPages) _set.Notes.Add(message);
         return null;
     }
 

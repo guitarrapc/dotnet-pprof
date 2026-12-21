@@ -16,9 +16,12 @@ internal sealed class NativeRecording
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(1); // the same period as SampleProfiler
     private const int BufferPages = 32; // 128 KB per CPU with 4 KB pages (one buffer per CPU, shared by all threads)
-    // Context switches come in bursts of far more records than CPU samples: twice the buffer. Both fit, with their
-    // metadata pages, into what an unprivileged user may lock (kernel.perf_event_mlock_kb, 516 KB per CPU by default).
-    private const int SwitchBufferPages = 64;
+    // Context switches come in bursts of far more records than CPU samples: a web API under load made ~400,000 a second,
+    // and 256 KB per CPU overflowed in its bursts (over 1 % of the records lost, so the profile was refused). 1 MB per
+    // CPU where the locked-memory limit allows it (root, CAP_IPC_LOCK, RLIMIT_MEMLOCK), down to 256 KB, which fits
+    // with the CPU buffer into what an unprivileged user may lock (kernel.perf_event_mlock_kb, 516 KB per CPU by default).
+    private const int SwitchBufferPages = 256;
+    private const int MinSwitchBufferPages = 64;
 
     public const string OsWallComment =
         "dotnet-pprof: wall clock from the OS (Linux perf_event): on-CPU samples of the task clock, and every interval a thread was " +
@@ -73,7 +76,7 @@ internal sealed class NativeRecording
     /// <summary>Starts the context-switch sampler; <paramref name="wall"/> also keeps the preempted intervals, for the wall profile.</summary>
     public void StartSwitches(bool wall)
     {
-        var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall);
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall, minDataPages: MinSwitchBufferPages);
         source.Start();
         _switches = source;
         _wall = wall;
