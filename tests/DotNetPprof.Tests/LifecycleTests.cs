@@ -204,16 +204,20 @@ public sealed class OutputPathTests : IDisposable
         var b = Directory.CreateDirectory(Path.Combine(_dir, "B")).FullName;
         var cwd = Environment.CurrentDirectory;
         PprofResult result;
+        IReadOnlyList<string> paths;
         try
         {
             Environment.CurrentDirectory = a;
+            a = Environment.CurrentDirectory; // macOS: /var/folders/... is /private/var/folders/...
             var session = Pprof.Start(new PprofOptions { Cpu = "x.pb.gz", Wall = Path.Combine(b, "x.pb.gz") });
-            Assert.Equal([Path.Combine(a, "x.pb.gz"), Path.Combine(b, "x.pb.gz")], session.Paths);
+            paths = session.Paths;
             Spin(TimeSpan.FromMilliseconds(100));
             Environment.CurrentDirectory = b;
             result = session.Stop();
         }
         finally { Environment.CurrentDirectory = cwd; }
+
+        Assert.Equal([Path.Combine(a, "x.pb.gz"), Path.Combine(b, "x.pb.gz")], paths);
 
         Assert.True(result.Succeeded);
         Assert.Equal([Path.Combine(a, "x.pb.gz"), Path.Combine(b, "x.pb.gz")], result.Outputs.Select(o => o.Path));
