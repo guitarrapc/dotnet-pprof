@@ -278,4 +278,36 @@ quality="$(curl -fs -D - -o /dev/null "http://127.0.0.1:$port/debug/pprof/profil
 grep -Eqi '^X-Dotnet-Pprof-Quality: (ok|degraded)(; .*)?; source=(os|runtime)' <<<"$quality" || fail "no X-Dotnet-Pprof-Quality header: '$quality'"
 echo "ok: $quality"
 
+# (Dia2Lib and TraceReloggerLib are also lib/ assemblies of TraceEvent, so a JIT build keeps them; NativeAOT drops them.)
+echo "== NuGet package: TraceEvent's Windows native files are left out, the app's own file of the same name stays"
+# The package, not a project reference: its buildTransitive targets run as in a user's project.
+pkg="$work/pkg"
+dotnet pack "$root/src/DotNetPprof/DotNetPprof.csproj" -c "$config" -p:Version=0.0.0-smoke -o "$pkg/feed" --nologo -v q
+mkdir -p "$pkg/app"
+cat > "$pkg/app/App.csproj" <<'XML'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RestorePackagesPath>$(MSBuildThisFileDirectory)packages</RestorePackagesPath>
+    <RestoreAdditionalProjectSources>$(MSBuildThisFileDirectory)../feed</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="DotNetPprof" Version="0.0.0-smoke" />
+    <None Update="msdia140.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
+XML
+echo 'System.Console.WriteLine();' > "$pkg/app/Program.cs"
+echo 'the app'"'"'s own file' > "$pkg/app/msdia140.dll"
+dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/out" --nologo -v q
+[ -f "$pkg/out/msdia140.dll" ] || fail "the app's own msdia140.dll is missing from its output"
+if (cd "$pkg/out" && find . \( -iname 'msdia140.dll' -o -iname 'KernelTraceControl*.dll' \) ! -path './msdia140.dll') | grep -q .; then
+  ls -R "$pkg/out"; fail "the output has TraceEvent's Windows native files"
+fi
+echo "ok: the app's own msdia140.dll is kept, TraceEvent's files are not copied"
+dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/keep" -p:DotNetPprofKeepTraceEventNative=true --nologo -v q
+[ -f "$pkg/keep/amd64/msdia140.dll" ] || fail "DotNetPprofKeepTraceEventNative=true does not keep TraceEvent's files"
+echo "ok: DotNetPprofKeepTraceEventNative=true keeps them"
+
 echo "All smoke checks passed on $(uname -s) $(uname -m)"
