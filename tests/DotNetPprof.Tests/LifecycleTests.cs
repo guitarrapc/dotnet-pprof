@@ -368,10 +368,11 @@ public sealed class AbortTests : IDisposable
     [Fact]
     public async Task CancelledRequestStartsNothing()
     {
-        var gen2 = GC.CollectionCount(2);
+        using var gcs = new InducedGcCounter();
+        var forced = await gcs.InducedSoFarAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => PprofCollector.CollectAsync(ProfileKind.Heap, TimeSpan.FromSeconds(1), new CancellationToken(true)));
-        Assert.Equal(gen2, GC.CollectionCount(2));
+        Assert.Equal(forced, await gcs.InducedSoFarAsync());
     }
 
     [Theory]
@@ -380,16 +381,19 @@ public sealed class AbortTests : IDisposable
     [InlineData(ProfileKind.Cpu)]
     public async Task CancelledRecordingIsDiscarded(ProfileKind kind)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
-        var gen2 = GC.CollectionCount(2);
+        using var gcs = new InducedGcCounter();
+        var forced = await gcs.InducedSoFarAsync();
         var temp = TraceFiles();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(30), cts.Token));
+        using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(30), cts.Token));
         // The heap profile's full GC runs only to make a profile; a discarded recording does not pay for it.
-        Assert.Equal(gen2, GC.CollectionCount(2));
+        Assert.Equal(forced, await gcs.InducedSoFarAsync());
         Assert.Equal(temp, TraceFiles()); // its trace file is gone
         // And the profiler is free again.
         var profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromMilliseconds(200), TestContext.Current.CancellationToken);
         Assert.NotNull(profile);
+        // The counter sees the GC that a heap profile does force.
+        if (kind == ProfileKind.Heap) Assert.Equal(forced + 1, await gcs.InducedSoFarAsync());
     }
 
     private static string[] TraceFiles() =>

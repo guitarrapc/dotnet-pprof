@@ -15,6 +15,7 @@
   <ItemGroup>
     <PackageReference Include="xunit.v3" Version="4.0.4" />
     <!-- pprof's own profile.proto, compiled by protoc: decodes what ProfileBuilder writes without our code. -->
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.16" />
     <PackageReference Include="Google.Protobuf" Version="3.37.1" />
     <PackageReference Include="Grpc.Tools" Version="2.86.0" PrivateAssets="all" />
   </ItemGroup>
@@ -28,6 +29,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\DotNetPprof\DotNetPprof.csproj" />
     <ProjectReference Include="..\..\src\DotNetPprof.BenchmarkDotNet\DotNetPprof.BenchmarkDotNet.csproj" />
+    <ProjectReference Include="..\..\src\DotNetPprof.AspNetCore\DotNetPprof.AspNetCore.csproj" />
   </ItemGroup>
 
 </Project>
