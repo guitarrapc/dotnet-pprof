@@ -342,3 +342,56 @@ public sealed class FailedStartTests
         Assert.Equal(before, PerfDescriptors());
     }
 }
+
+/// <summary>A start that fails on an option, and a recording nobody waits for any more, leave the profiler free.</summary>
+[Collection(nameof(LifecycleState))]
+public sealed class AbortTests : IDisposable
+{
+    private readonly string _dir = Directory.CreateTempSubdirectory("dotnet-pprof-abort-").FullName;
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+
+    [Fact]
+    public void BadOptionLeavesNoRecordingRunning()
+    {
+        Assert.Throws<ArgumentException>(() => Pprof.Start(new() { Wall = Path.Combine(_dir, "wall.pb.gz"), CodeDirectory = "" }));
+        Assert.Null(Pprof.Stop()); // nothing to stop: no recording was started
+
+        var next = Path.Combine(_dir, "next.pb.gz");
+        var result = Pprof.Start(new() { Wall = next }).Stop();
+        Assert.True(result.Outputs.Single().Written, result.Outputs.Single().Error?.ToString());
+    }
+
+    [Fact]
+    public async Task CancelledRequestStartsNothing()
+    {
+        var gen2 = GC.CollectionCount(2);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => PprofCollector.CollectAsync(ProfileKind.Heap, TimeSpan.FromSeconds(1), new CancellationToken(true)));
+        Assert.Equal(gen2, GC.CollectionCount(2));
+    }
+
+    [Theory]
+    [InlineData(ProfileKind.Heap)]
+    [InlineData(ProfileKind.Allocs)]
+    [InlineData(ProfileKind.Cpu)]
+    public async Task CancelledRecordingIsDiscarded(ProfileKind kind)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        var gen2 = GC.CollectionCount(2);
+        var temp = TraceFiles();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(30), cts.Token));
+        // The heap profile's full GC runs only to make a profile; a discarded recording does not pay for it.
+        Assert.Equal(gen2, GC.CollectionCount(2));
+        Assert.Equal(temp, TraceFiles()); // its trace file is gone
+        // And the profiler is free again.
+        var profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromMilliseconds(200), TestContext.Current.CancellationToken);
+        Assert.NotNull(profile);
+    }
+
+    private static string[] TraceFiles() =>
+        [.. Directory.EnumerateFiles(Path.GetTempPath(), $"dotnet-pprof-{Environment.ProcessId}-*.nettrace").Order()];
+}

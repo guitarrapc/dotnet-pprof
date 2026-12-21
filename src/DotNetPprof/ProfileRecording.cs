@@ -241,6 +241,34 @@ internal sealed class ProfileRecording
     }
 
     /// <summary>
+    /// Stops every part and releases it without making any profile: no full GC (heap), no symbols, no conversion.
+    /// For a recording whose result nobody reads (the request was cancelled, the start failed). Never throws.
+    /// </summary>
+    public async Task AbortAsync()
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
+        try
+        {
+            try { _native?.Dispose(); } catch { /* released as far as it goes */ }
+            if (_aotWall is not null)
+            {
+                try { await _aotWall.AbortAsync().ConfigureAwait(false); } catch { }
+            }
+            if (_eventPipe is not null)
+            {
+                try { await _eventPipe.AbortAsync().ConfigureAwait(false); } catch { }
+            }
+        }
+        finally
+        {
+            _gate?.Release();
+        }
+    }
+
+    /// <summary><see cref="AbortAsync"/>, waited for. Safe on a UI thread: nothing in it resumes on the caller's context.</summary>
+    public void Abort() => AbortAsync().GetAwaiter().GetResult();
+
+    /// <summary>
     /// Stops every part and converts what was recorded: the profiles that could be made, and the error of each
     /// kind that could not (it is missing from the profiles). Every part is stopped and released, also when one fails.
     /// </summary>

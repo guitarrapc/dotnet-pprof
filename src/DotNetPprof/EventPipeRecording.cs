@@ -192,6 +192,27 @@ internal sealed class EventPipeRecording
         }
     }
 
+    /// <summary>
+    /// Ends the session and deletes its trace without converting it: no full GC (heap), no ETLX, no profile.
+    /// Nothing happens when the recording is already stopped.
+    /// </summary>
+    public async Task AbortAsync()
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
+        try
+        {
+            try { await _session.StopAsync(CancellationToken.None).ConfigureAwait(false); }
+            catch (ServerNotAvailableException) { /* at process exit: the session ends with the process */ }
+        }
+        finally
+        {
+            _session.Dispose();
+            if (!_copy.IsCompleted) await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+            await _file.DisposeAsync().ConfigureAwait(false);
+            TryDelete(_nettrace);
+        }
+    }
+
     /// <summary>One provider list for all kinds: each provider at the widest level and the union of keywords.</summary>
     private static EventPipeProvider[] Providers(IEnumerable<ProfileKind> kinds)
     {

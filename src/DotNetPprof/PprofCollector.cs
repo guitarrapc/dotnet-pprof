@@ -15,6 +15,8 @@ public static class PprofCollector
     /// </summary>
     public static async Task<ProfileBuilder> CollectAsync(ProfileKind kind, TimeSpan duration, Func<Task>? started, CancellationToken cancellationToken = default)
     {
+        // A request that is already cancelled (the client went away) starts nothing.
+        cancellationToken.ThrowIfCancellationRequested();
         var recording = ProfileRecording.Start([kind]);
         try
         {
@@ -23,8 +25,9 @@ public static class PprofCollector
         }
         catch
         {
-            // The caller went away (or could not be answered): stop the session so the next request can start, then rethrow.
-            try { await recording.StopAsync().ConfigureAwait(false); } catch { /* the original error matters more */ }
+            // The caller went away (or could not be answered): nobody reads a profile now, so the recording is
+            // discarded without making one: no full GC for the heap profile, no conversion. The next request can start.
+            await recording.AbortAsync().ConfigureAwait(false);
             throw;
         }
         var profiles = await recording.StopAsync().ConfigureAwait(false);
