@@ -136,8 +136,7 @@ internal sealed class NativeRecording
         _symbolizer.CodeDirectory = codeDirectory;
         if (_cpu is not null && _cpuSamples is null && _switches is not null && _offCpuSamples is null)
             throw new InvalidOperationException("Sampling is not stopped.");
-        if (kind is ProfileKind.Cpu or ProfileKind.Wall) CheckLoss(kind, _cpuSamples!, "CPU samples");
-        if (kind is ProfileKind.Block or ProfileKind.Wall) CheckLoss(kind, _offCpuSamples!, "context switch records");
+        CheckLosses(kind, _cpuSamples, _offCpuSamples, _switches?.AllOffCpu);
         if (kind is ProfileKind.Event) CheckEvent(_eventSamples!, _event!);
         return kind switch
         {
@@ -157,6 +156,17 @@ internal sealed class NativeRecording
 
     /// <summary>The most a profile may lose of its records and still be written: its values would be off by about as much.</summary>
     public const double MaxLoss = 0.01;
+
+    /// <summary>
+    /// Refuses a profile that lost too much, judged by the sets it is made of: cpu by its samples; block by the blocked
+    /// intervals; wall by its samples and every off-CPU interval, preempted ones included (<paramref name="allOffCpu"/>).
+    /// </summary>
+    internal static void CheckLosses(ProfileKind kind, SampleSet? cpu, SampleSet? blocked, SampleSet? allOffCpu)
+    {
+        if (kind is ProfileKind.Cpu or ProfileKind.Wall) CheckLoss(kind, cpu!, "CPU samples");
+        if (kind is ProfileKind.Block) CheckLoss(kind, blocked!, "context switch records");
+        if (kind is ProfileKind.Wall) CheckLoss(kind, allOffCpu!, "context switch records");
+    }
 
     internal static void CheckLoss(ProfileKind kind, SampleSet set, string what)
     {

@@ -3,6 +3,7 @@ using System.IO.Compression;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
+using DotNetPprof.Native.Symbols;
 using Perftools.Profiles;
 
 namespace DotNetPprof.Tests;
@@ -161,6 +162,112 @@ public sealed class QualityTests : IDisposable
 
         // Within the limit: written, nothing thrown.
         NativeRecording.CheckLoss(ProfileKind.Block, new SampleSet { PeriodNanos = 1, Records = 999, Lost = 1 }, "context switch records");
+    }
+
+    /// <summary>
+    /// Off-CPU switch records as the reader sees them: <paramref name="blocked"/> and <paramref name="preempted"/>
+    /// finished intervals, then records lost while <paramref name="blockedInFlight"/> blocked and
+    /// <paramref name="preemptedInFlight"/> preempted threads were still off the CPU.
+    /// </summary>
+    private static (SampleSet Block, SampleSet Wall) Switches(int blocked, int preempted, int blockedInFlight, int preemptedInFlight)
+    {
+        var records = new List<(ulong, PerfEventSource.SwitchKind, int, ulong[]?)>();
+        ulong time = 1000;
+        var tid = 100;
+        ulong[] stack = [0x1000, 0x2000];
+        void Off(bool isPreempted)
+        {
+            records.Add((time, PerfEventSource.SwitchKind.OutSample, tid, stack));
+            records.Add((time, isPreempted ? PerfEventSource.SwitchKind.OutPreempted : PerfEventSource.SwitchKind.Out, tid, null));
+        }
+        for (var i = 0; i < blocked + preempted; i++, tid++)
+        {
+            Off(isPreempted: i >= blocked);
+            records.Add((time += 10, PerfEventSource.SwitchKind.In, tid, null));
+            time += 10;
+        }
+        for (var i = 0; i < blockedInFlight + preemptedInFlight; i++, tid++, time += 10) Off(isPreempted: i >= blockedInFlight);
+        records.Add((time += 10, PerfEventSource.SwitchKind.Lost, 0, null));
+
+        using var source = new PerfEventSource(1_000_000, 64, null, PerfMode.OffCpu, withPreempted: true);
+        source.TestReplay(records);
+        var block = source.Stop();
+        return (block, source.AllOffCpu!);
+    }
+
+    [Fact]
+    public void WallAcceptsWhenOnlyBlockExceedsLossLimit()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        // 1 blocked interval of 50 is left out (2 %), 1 of 1000 off-CPU intervals (0.1 %).
+        var (block, wall) = Switches(blocked: 49, preempted: 950, blockedInFlight: 1, preemptedInFlight: 0);
+        Assert.Equal(1, block.Discarded);
+        Assert.Equal(1, wall.Discarded);
+        Assert.Equal(0.02, block.DiscardedRatio, 3);
+        Assert.Equal(0.001, wall.DiscardedRatio, 4);
+        var cpu = new SampleSet { PeriodNanos = 1_000_000, Records = 1000 };
+        Assert.Throws<ProfileDataLostException>(() => NativeRecording.CheckLosses(ProfileKind.Block, cpu, block, wall));
+        NativeRecording.CheckLosses(ProfileKind.Wall, cpu, block, wall); // written: wall is judged by its own intervals
+    }
+
+    [Fact]
+    public void WallLossIncludesPreemptedIntervals()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        // Only preempted threads were off the CPU at the loss: block loses nothing, wall 20 of 1119 intervals (1.8 %).
+        var (block, wall) = Switches(blocked: 100, preempted: 999, blockedInFlight: 0, preemptedInFlight: 20);
+        Assert.Equal(0, block.Discarded);
+        Assert.Equal(20, wall.Discarded);
+        Assert.Equal(20.0 / 1119, wall.DiscardedRatio, 4);
+        var cpu = new SampleSet { PeriodNanos = 1_000_000, Records = 1000 };
+        NativeRecording.CheckLosses(ProfileKind.Block, cpu, block, wall);
+        var e = Assert.Throws<ProfileDataLostException>(() => NativeRecording.CheckLosses(ProfileKind.Wall, cpu, block, wall));
+        Assert.Equal(20.0 / 1119, e.Quality!.LossRatio!.Value, 4);
+    }
+
+    [Fact]
+    public void WallLossUsesAllOffCpuDenominator()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        var (block, wall) = Switches(blocked: 10, preempted: 90, blockedInFlight: 0, preemptedInFlight: 0);
+        // Same record stream, so the same records and losses; each set has its own intervals.
+        Assert.Equal(block.Records, wall.Records);
+        Assert.Equal(block.Lost, wall.Lost);
+        Assert.Equal(10, block.Samples);
+        Assert.Equal(100, wall.Samples);
+    }
+
+    private static RecordingQuality Converted(params (SampleSet Set, string? State)[] parts)
+    {
+        var symbols = new LinuxSymbolizer(perfMapPath: "/nonexistent/perf.map");
+        return NativeProfileConverter.Convert(parts, symbols, "wall", "test").Quality!;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ThrottleDegradesQuality(bool wall)
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "the OS sampler is Linux only");
+        var cpu = new SampleSet { PeriodNanos = 1_000_000, Records = 1, Throttled = wall ? 0 : 1 };
+        cpu.Add(1, [SampleSet.KernelFrame]);
+        var off = new SampleSet { PeriodNanos = 1, Records = 2, Throttled = wall ? 3 : 0 };
+        off.Add(1, [SampleSet.KernelFrame], 500);
+        var quality = wall ? Converted((cpu, "running"), (off, "off-cpu")) : Converted((cpu, null));
+
+        Assert.Equal(QualityLevel.Degraded, quality.Level);
+        var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.Throttled);
+        Assert.True(issue.Degrades);
+        Assert.Contains(wall ? "throttled the sampling 3 times" : "throttled the sampling 1 times", issue.Message);
+    }
+
+    [Fact]
+    public void UnthrottledProfileIsOk()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "the OS sampler is Linux only");
+        var cpu = new SampleSet { PeriodNanos = 1_000_000, Records = 1 };
+        cpu.Add(1, [SampleSet.KernelFrame]);
+        Assert.Equal(QualityLevel.Ok, Converted((cpu, null)).Level);
     }
 
     [Fact]
