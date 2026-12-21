@@ -2,6 +2,7 @@
   <Folder Name="/benchmarks/">
     <Project Path="benchmarks/DotNetPprof.Benchmarks/DotNetPprof.Benchmarks.csproj" />
     <Project Path="benchmarks/Overhead/Overhead.csproj" />
+    <Project Path="benchmarks/Service/Service.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/Benchmarks/Benchmarks.csproj" />
