@@ -45,6 +45,7 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
     private readonly ProfileKind[] _kinds = kinds.Count == 0 ? [ProfileKind.Cpu] : kinds.Distinct().ToArray();
     private readonly List<(string Benchmark, string Path)> _written = [];
     private readonly List<string> _errors = [];
+    private readonly List<string> _degraded = [];
     private ProfileRecording? _recording;
 
     public IEnumerable<string> Ids => ["PprofDiagnoser"];
@@ -65,7 +66,9 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             case HostSignal.BeforeActualRun:
                 try
                 {
-                    _recording = ProfileRecording.Start(_kinds, parameters.Process.Id);
+                    // The benchmark runs in another process, which the OS sampler cannot record: the runtime's sampler,
+                    // by choice and not as a fallback (its profile says it is an approximation).
+                    _recording = ProfileRecording.Start(_kinds, parameters.Process.Id, cpuSampler: CpuSampler.Runtime);
                 }
                 catch (Exception e)
                 {
@@ -87,6 +90,9 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
                         var path = Path.Combine(dir, $"{name}.{kind.ToString().ToLowerInvariant()}.pb.gz");
                         using (var file = File.Create(path)) profile.WriteGzip(file);
                         _written.Add((parameters.BenchmarkCase.DisplayInfo, path));
+                        if (profile.Quality is { Level: QualityLevel.Degraded } quality)
+                            _degraded.Add($"{parameters.BenchmarkCase.DisplayInfo}: the {kind.ToString().ToLowerInvariant()} profile is degraded: " +
+                                string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
                     }
                 }
                 catch (Exception e)
@@ -105,6 +111,8 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
         logger.WriteLineHeader("// * pprof profiles *");
         foreach (var (benchmark, path) in _written)
             logger.WriteLineInfo($"{benchmark}: go tool pprof -http=: \"{path}\"");
+        foreach (var degraded in _degraded)
+            logger.WriteLineHint(degraded);
         foreach (var error in _errors)
             logger.WriteLineError(error);
     }

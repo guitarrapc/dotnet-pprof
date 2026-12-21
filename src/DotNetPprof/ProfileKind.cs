@@ -69,4 +69,12 @@ public sealed class ProfilerUnavailableException(string message, Exception? inne
 /// The OS dropped so many of the recorded events (its buffers were full) that the profile's values would be wrong,
 /// so it is not written. The other profiles of the same recording are.
 /// </summary>
-public sealed class ProfileDataLostException(string message) : Exception(message);
+public sealed class ProfileDataLostException : Exception
+{
+    public ProfileDataLostException(string message) : base(message) { }
+
+    internal ProfileDataLostException(string message, RecordingQuality quality) : base(message) => Quality = quality;
+
+    /// <summary>What was recorded before the profile was refused: how much was lost, and why.</summary>
+    public RecordingQuality? Quality { get; }
+}

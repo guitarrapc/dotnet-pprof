@@ -81,6 +81,7 @@ internal sealed class AotWallRecording
     {
         _symbolizer.CodeDirectory = codeDirectory;
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack)>>();
+        var truncated = 0L;
         var reader = new NettraceReader();
         reader.Read(_trace.GetBuffer().AsSpan(0, (int)_trace.Length), (in TraceEventRecord e) =>
         {
@@ -90,11 +91,13 @@ internal sealed class AotWallRecording
             var tid = (int)e.ThreadId;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
             // EventPipe walks at most 100 frames: mark a stack that long as cut.
-            list.Add((e.Timestamp, e.Stack.Length >= ProfileConverter.EventPipeMaxStack ? [.. e.Stack, SampleSet.TruncatedFrame] : e.Stack.ToArray()));
+            var cut = e.Stack.Length >= ProfileConverter.EventPipeMaxStack;
+            if (cut) truncated++;
+            list.Add((e.Timestamp, cut ? [.. e.Stack, SampleSet.TruncatedFrame] : e.Stack.ToArray()));
         });
         // Each sample stands for the real time until the next sample of its thread, not a nominal 1 ms.
         var nanosPerTick = 1_000_000_000.0 / reader.QpcFrequency;
-        var samples = new SampleSet { PeriodNanos = SampleIntervalNanos };
+        var samples = new SampleSet { PeriodNanos = SampleIntervalNanos, Truncated = truncated };
         foreach (var (tid, list) in byThread)
         {
             var weights = SampleIntervals.Weights(list.Select(s => (long)(s.Time * nanosPerTick)).ToList(), SampleIntervalNanos);
@@ -107,7 +110,8 @@ internal sealed class AotWallRecording
             catch (IOException) { }
         }
         var b = NativeProfileConverter.Convert(samples, _symbolizer, "wall",
-            "dotnet-pprof: wall clock, all managed threads incl. waiting ones (NativeAOT SampleProfiler, names from ELF symbols)");
+            "dotnet-pprof: wall clock, all managed threads incl. waiting ones (NativeAOT SampleProfiler, names from ELF symbols)",
+            source: ProfileSource.Runtime);
         b.AddComment($"dotnet-pprof nettrace: {_trace.Length / 1024}KB events={reader.EventCount}");
         return b;
     }

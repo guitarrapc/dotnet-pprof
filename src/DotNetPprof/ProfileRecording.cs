@@ -33,6 +33,7 @@ internal sealed class ProfileRecording
     /// <summary>Where OS-sampled profiles save the machine code of functions without a file (<see cref="PprofOptions.CodeDirectory"/>).</summary>
     internal string? CodeDirectory { get; set; }
     private readonly string? _cpuFallback;
+    private readonly string? _wallFallback;
     private string? _linesMissing;
     private readonly SemaphoreSlim? _gate;
     private readonly DateTimeOffset _start;
@@ -46,6 +47,7 @@ internal sealed class ProfileRecording
         _eventPipe = parts.EventPipe;
         _aotWall = parts.AotWall;
         _cpuFallback = parts.CpuFallback;
+        _wallFallback = parts.WallFallback;
         _linesMissing = parts.LinesMissing;
         _gate = gate;
         _start = start;
@@ -62,6 +64,8 @@ internal sealed class ProfileRecording
         public AotWallRecording? AotWall { get; set; }
         /// <summary>Why the CPU profile comes from the runtime's sampler although the OS one was wanted (CpuSampler.Auto).</summary>
         public string? CpuFallback { get; set; }
+        /// <summary>Why the wall profile comes from the runtime's sampler although the OS one was tried.</summary>
+        public string? WallFallback { get; set; }
         /// <summary>Why the OS-sampled profiles have no source lines of JIT code, when they have none.</summary>
         public string? LinesMissing { get; set; }
 
@@ -170,6 +174,7 @@ internal sealed class ProfileRecording
                 catch (ProfilerUnavailableException e) when (!block && perfEvent is null && (!osCpu || allowCpuFallback))
                 {
                     if (osCpu) parts.CpuFallback = e.Message;
+                    if (osWall) parts.WallFallback = e.Message;
                     native = null!;
                 }
                 if (native is not null)
@@ -186,6 +191,7 @@ internal sealed class ProfileRecording
                         {
                             // CpuSampler.Auto under JIT: the runtime's sampler instead, and the profile says so.
                             if (osCpu) parts.CpuFallback = e.Message;
+                            if (osWall) parts.WallFallback = e.Message;
                         }
                     }
                     var wallFromOs = osWall && native.HasCpu;
@@ -197,9 +203,10 @@ internal sealed class ProfileRecording
                             if (block) parts.NativeKinds.Add(ProfileKind.Block);
                             if (native.HasWall) parts.NativeKinds.Add(ProfileKind.Wall);
                         }
-                        catch (ProfilerUnavailableException) when (!block)
+                        catch (ProfilerUnavailableException e) when (!block)
                         {
                             // Context switches need kernel.perf_event_paranoid 1 or lower: the wall profile comes from the runtime then.
+                            parts.WallFallback = e.Message;
                         }
                     }
                     if (perfEvent is not null)
@@ -293,8 +300,13 @@ internal sealed class ProfileRecording
                             var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines, CodeDirectory)).ConfigureAwait(false);
                             profile.SetTime(_start, nativeElapsed);
                             if (_linesMissing is not null)
-                                profile.AddComment("dotnet-pprof: no source lines for JIT code: " + _linesMissing);
+                                profile.AddIssue(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + _linesMissing, degrades: false);
                             result[kind] = profile;
+                        }
+                        catch (ProfileDataLostException e)
+                        {
+                            if (e.Quality is not null) e.Quality.Duration = nativeElapsed;
+                            errors.TryAdd(kind, e);
                         }
                         catch (Exception e) { errors.TryAdd(kind, e); }
                     }
@@ -304,8 +316,10 @@ internal sealed class ProfileRecording
             foreach (var (kind, profile) in eventPipeProfiles)
             {
                 if (kind == ProfileKind.Cpu && _cpuFallback is not null)
-                    profile.AddComment("dotnet-pprof: APPROXIMATE cpu: from the .NET runtime's SampleProfiler, because " + _cpuFallback.TrimEnd('.') +
-                        ". It counts a thread as on CPU while it runs managed code, also while it waits for a core (preempted), and misses native code.");
+                    profile.AddIssue(QualityIssueKind.SamplerFallback, "APPROXIMATE cpu: from the .NET runtime's SampleProfiler, because " + _cpuFallback.TrimEnd('.') +
+                        ". It counts a thread as on CPU while it runs managed code, also while it waits for a core (preempted), and misses native code.", degrades: true);
+                if (kind == ProfileKind.Wall && _wallFallback is not null)
+                    profile.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
                 result[kind] = profile;
             }
             if (_aotWall is not null)
@@ -318,6 +332,7 @@ internal sealed class ProfileRecording
                     {
                         var wall = await Task.Run(() => _aotWall.Convert(CodeDirectory)).ConfigureAwait(false);
                         wall.SetTime(_start, aotWallElapsed);
+                        if (_wallFallback is not null) wall.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
                         result[ProfileKind.Wall] = wall;
                     }
                     catch (Exception e) { errors.TryAdd(ProfileKind.Wall, e); }
@@ -330,4 +345,8 @@ internal sealed class ProfileRecording
             _gate?.Release();
         }
     }
+
+    private static string WallFallbackMessage(string reason) =>
+        "wall from the .NET runtime's SampleProfiler, because the OS sampler could not run: " + reason.TrimEnd('.') +
+        ". It has the managed threads only (native threads are missing), each at its last managed frame.";
 }

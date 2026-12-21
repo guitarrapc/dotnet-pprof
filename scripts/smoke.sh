@@ -273,4 +273,9 @@ wait "$busy_pid"
 grep -q "409 Conflict - profiling is already in use" <<<"$busy" || { echo "$busy"; fail "no 409 with the reason"; }
 echo "ok: 409 with the reason"
 
+echo "== The profile's quality in a response header"
+quality="$(curl -fs -D - -o /dev/null "http://127.0.0.1:$port/debug/pprof/profile?seconds=1" | tr -d '\r' | grep -i '^X-Dotnet-Pprof-Quality:' || true)"
+grep -Eqi '^X-Dotnet-Pprof-Quality: (ok|degraded)(; .*)?; source=(os|runtime)' <<<"$quality" || fail "no X-Dotnet-Pprof-Quality header: '$quality'"
+echo "ok: $quality"
+
 echo "All smoke checks passed on $(uname -s) $(uname -m)"

@@ -62,7 +62,14 @@ public static class PprofEndpoints
             early.Cancel();
             if (profile is not null)
             {
-                if (!response.HasStarted) SetProfileHeaders();
+                if (profile.Quality is { Level: QualityLevel.Degraded } quality)
+                    log?.LogWarning("dotnet-pprof: the {Kind} profile is degraded: {Issues}", kind,
+                        string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
+                if (!response.HasStarted)
+                {
+                    SetProfileHeaders();
+                    if (profile.Quality is { } q) response.Headers[QualityHeader] = QualityHeaderValue(q);
+                }
                 await response.Body.WriteAsync(profile.ToGzipBytes(), ctx.RequestAborted);
                 return;
             }
@@ -116,6 +123,23 @@ public static class PprofEndpoints
 
     /// <summary>The headers go out this long before go tool pprof would stop waiting for them.</summary>
     private const double HeaderMarginSeconds = 1;
+
+    /// <summary>
+    /// The profile's quality, for a client that checks it (curl -D -): <c>ok</c> or <c>degraded</c>, the kinds of the
+    /// issues that degrade it, and the share of records lost where it is measured. go tool pprof ignores it; the app's
+    /// log has the messages.
+    /// </summary>
+    internal const string QualityHeader = "X-Dotnet-Pprof-Quality";
+
+    internal static string QualityHeaderValue(RecordingQuality quality)
+    {
+        var parts = new List<string> { quality.Level == QualityLevel.Degraded ? "degraded" : "ok" };
+        var degrading = quality.Issues.Where(i => i.Degrades).Select(i => i.Kind.ToString()).Distinct().ToArray();
+        if (degrading.Length > 0) parts.Add("issues=" + string.Join(",", degrading));
+        parts.Add("source=" + quality.Source.ToString().ToLowerInvariant());
+        if (quality.LossRatio is { } loss) parts.Add(FormattableString.Invariant($"lost={loss * 100:0.##}%"));
+        return string.Join("; ", parts);
+    }
 
     /// <summary>
     /// An error the way Go's net/http/pprof writes it: plain text with the X-Go-Pprof header,

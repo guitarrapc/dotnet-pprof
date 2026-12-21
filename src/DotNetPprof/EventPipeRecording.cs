@@ -179,7 +179,8 @@ internal sealed class EventPipeRecording
                     b.SetTime(_start, elapsed);
                     b.AddComment(timings);
                     if (degraded)
-                        b.AddComment("dotnet-pprof: WARNING stopped at process exit without rundown; the end may be cut and some methods unnamed");
+                        b.AddIssue(QualityIssueKind.NoRundown, "stopped at process exit without rundown; the end may be cut and some methods unnamed",
+                            degrades: true, "dotnet-pprof: WARNING ");
                 }
                 return (IReadOnlyDictionary<ProfileKind, ProfileBuilder>)result;
             }).ConfigureAwait(false);

@@ -242,7 +242,7 @@ public sealed class FailedStartTests
             source.Start();
             Assert.Equal(64, source.DataPages);
             var set = source.Stop();
-            Assert.Contains(set.Notes, n => n.Contains("reduced"));
+            Assert.Contains(set.Notes, n => n.Kind == QualityIssueKind.BufferReduced && !n.Degrades && n.Message.Contains("reduced"));
         }
         finally { PerfEventSource.TestMaxDataPages = null; }
         Assert.Equal(before, PerfDescriptors());

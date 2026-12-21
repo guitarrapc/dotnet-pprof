@@ -1,0 +1,168 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using DotNetPprof.Native;
+using DotNetPprof.Native.Sampling;
+using DotNetPprof.Native.Sampling.Linux;
+using Perftools.Profiles;
+
+namespace DotNetPprof.Tests;
+
+/// <summary>What <see cref="PprofOutput.Quality"/> says about a recording, and that the profile's comments say the same.</summary>
+[Collection(nameof(LifecycleState))]
+public sealed class QualityTests : IDisposable
+{
+    private readonly string _dir = Directory.CreateTempSubdirectory("dotnet-pprof-quality-").FullName;
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+
+    private static void Spin(TimeSpan time)
+    {
+        var sw = Stopwatch.StartNew();
+        ulong x = 1;
+        while (sw.Elapsed < time) x = x * 6364136223846793005 + 1;
+        GC.KeepAlive(x);
+    }
+
+    private static string[] Comments(string path)
+    {
+        using var gz = new GZipStream(File.OpenRead(path), CompressionMode.Decompress);
+        var p = Profile.Parser.ParseFrom(gz);
+        return p.Comment.Select(c => p.StringTable[(int)c]).ToArray();
+    }
+
+    private static bool OsSamplerWorks()
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        var probe = new PerfEventSource(1_000_000, 64, null);
+        try { probe.Start(); }
+        catch (ProfilerUnavailableException) { return false; }
+        probe.Stop();
+        return true;
+    }
+
+    private static void AssertCommentsHaveIssues(PprofOutput output)
+    {
+        var comments = Comments(output.Path);
+        foreach (var issue in output.Quality!.Issues)
+            Assert.Contains(comments, c => c.EndsWith(issue.Message, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void OsCpuProfileHasItsSamplesAndLoss()
+    {
+        Assert.SkipUnless(OsSamplerWorks(), "perf_event_open is refused here");
+        var path = Path.Combine(_dir, "cpu.pb.gz");
+        var session = Pprof.Start(new PprofOptions { Cpu = path, CpuSampler = CpuSampler.Os });
+        Spin(TimeSpan.FromMilliseconds(300));
+        var output = Assert.Single(session.Stop().Outputs);
+
+        Assert.True(output.Written);
+        var quality = Assert.IsType<RecordingQuality>(output.Quality);
+        Assert.Equal(ProfileSource.Os, quality.Source);
+        Assert.True(quality.Samples > 0);
+        Assert.InRange(quality.Duration, TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(30));
+        Assert.NotNull(quality.LossRatio);
+        Assert.DoesNotContain(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback);
+        AssertCommentsHaveIssues(output);
+    }
+
+    [Fact]
+    public void RuntimeSamplerDoesNotMeasureLoss()
+    {
+        var path = Path.Combine(_dir, "cpu.pb.gz");
+        var session = Pprof.Start(new PprofOptions { Cpu = path, CpuSampler = CpuSampler.Runtime });
+        Spin(TimeSpan.FromMilliseconds(300));
+        var output = Assert.Single(session.Stop().Outputs);
+
+        var quality = Assert.IsType<RecordingQuality>(output.Quality);
+        Assert.Equal(ProfileSource.Runtime, quality.Source);
+        Assert.True(quality.Samples > 0);
+        Assert.Null(quality.LossRatio); // not measured, which is not "nothing lost"
+        // Asked for: an approximation by choice, not a fallback.
+        Assert.Equal(QualityLevel.Ok, quality.Level);
+    }
+
+    [Fact]
+    public void FallbackToTheRuntimeSamplerIsDegraded()
+    {
+        Assert.SkipUnless(OsSamplerWorks(), "perf_event_open is refused here");
+        var path = Path.Combine(_dir, "cpu.pb.gz");
+        var stderr = Console.Error;
+        var captured = new StringWriter();
+        PerfEventSource.TestMmapErrno = 1; // EPERM: the OS sampler cannot map its buffer, CpuSampler.Auto falls back
+        PprofResult result;
+        try
+        {
+            Console.SetError(captured);
+            var session = Pprof.Start(new PprofOptions { Cpu = path });
+            Spin(TimeSpan.FromMilliseconds(200));
+            result = session.Stop();
+        }
+        finally
+        {
+            PerfEventSource.TestMmapErrno = null;
+            Console.SetError(stderr);
+        }
+
+        var output = Assert.Single(result.Outputs);
+        Assert.True(result.Succeeded);
+        Assert.False(result.AllOk);
+        var quality = output.Quality!;
+        Assert.Equal(QualityLevel.Degraded, quality.Level);
+        Assert.Equal(ProfileSource.Runtime, quality.Source);
+        var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback);
+        Assert.True(issue.Degrades);
+        Assert.Contains("mmap", issue.Message);
+        AssertCommentsHaveIssues(output);
+        // One line on stderr says so.
+        var line = Assert.Single(captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("is degraded", line);
+        Assert.Contains(path, line);
+    }
+
+    [Fact]
+    public void ReducedBuffersAloneAreNoDegradation()
+    {
+        Assert.SkipUnless(OsSamplerWorks(), "perf_event_open is refused here");
+        var path = Path.Combine(_dir, "block.pb.gz");
+        PerfEventSource.TestMaxDataPages = 128; // the 1 MB switch buffers are refused, 512 KB fit
+        PprofResult result;
+        try
+        {
+            PprofSession session;
+            try { session = Pprof.Start(new PprofOptions { Block = path }); }
+            catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); return; }
+            for (var i = 0; i < 20; i++) Thread.Sleep(5);
+            result = session.Stop();
+        }
+        finally { PerfEventSource.TestMaxDataPages = null; }
+
+        var output = Assert.Single(result.Outputs);
+        Assert.True(output.Written, output.Error?.Message);
+        var quality = output.Quality!;
+        var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.BufferReduced);
+        Assert.False(issue.Degrades);
+        if (quality.LossRatio == 0) Assert.Equal(QualityLevel.Ok, quality.Level);
+        AssertCommentsHaveIssues(output);
+    }
+
+    [Fact]
+    public void RefusedProfileStillTellsWhatWasLost()
+    {
+        var set = new SampleSet { PeriodNanos = 1, Records = 95, Lost = 5 };
+        var e = Assert.Throws<ProfileDataLostException>(() => NativeRecording.CheckLoss(ProfileKind.Block, set, "context switch records"));
+        var quality = Assert.IsType<RecordingQuality>(e.Quality);
+        Assert.Equal(0.05, quality.LossRatio!.Value, 3);
+        Assert.Equal(QualityLevel.Degraded, quality.Level);
+        Assert.Equal(QualityIssueKind.RecordsLost, Assert.Single(quality.Issues).Kind);
+
+        // Within the limit: written, nothing thrown.
+        NativeRecording.CheckLoss(ProfileKind.Block, new SampleSet { PeriodNanos = 1, Records = 999, Lost = 1 }, "context switch records");
+    }
+
+    [Fact]
+    public void HandBuiltProfileHasNoQuality() => Assert.Null(new Proto.ProfileBuilder().Quality);
+}

@@ -159,12 +159,13 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _stopping = true;
         _reader?.Join();
         if (_otherProcessRecords > 0)
-            _set.Notes.Add($"{_otherProcessRecords} records of child processes left out (this kernel has no inherit_thread)");
+            _set.Note(QualityIssueKind.ChildProcessesExcluded, $"{_otherProcessRecords} records of child processes left out (this kernel has no inherit_thread)", degrades: false);
         if (_offAllSet is not null)
         {
             foreach (var (tid, name) in _set.ThreadNames) _offAllSet.NameThread(tid, name);
             // One stream of records makes both: the same losses.
             (_offAllSet.Records, _offAllSet.Lost, _offAllSet.Discarded) = (_set.Records, _set.Lost, _set.Discarded);
+            _offAllSet.Notes.AddRange(_set.Notes);
         }
         return _set;
     }
@@ -225,7 +226,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         catch (Exception e)
         {
             // A profiler must not take the app down: keep what was recorded and say why it ended.
-            _set.Notes.Add($"sampling stopped early: {e.GetType().Name}: {e.Message}");
+            _set.Note(QualityIssueKind.SamplingStoppedEarly, $"sampling stopped early: {e.GetType().Name}: {e.Message}", degrades: true);
         }
         finally
         {
@@ -304,7 +305,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // for their wakeup watermark.
             CloseAll();
             _dataPages /= 2;
-            _set.Notes.Add($"ring buffers reduced to {_dataPages * Environment.SystemPageSize / 1024} KB per CPU (locked-memory limit)");
+            _set.Note(QualityIssueKind.BufferReduced, $"ring buffers reduced to {_dataPages * Environment.SystemPageSize / 1024} KB per CPU (locked-memory limit)", degrades: false);
         }
     }
 
@@ -338,7 +339,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             {
                 var errno = Marshal.GetLastSystemError();
                 Close(fd);
-                _set.Notes.Add($"thread {tid}: PERF_EVENT_IOC_SET_OUTPUT failed (errno {errno})");
+                _set.Note(QualityIssueKind.ThreadsNotSampled, $"thread {tid}: PERF_EVENT_IOC_SET_OUTPUT failed (errno {errno})", degrades: true);
                 return false;
             }
             else
@@ -425,7 +426,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 : $"perf event \"{refused.Name}\" is not supported on this CPU (errno {errno}). See perf list for the events it has.")
             : Refusal(errno, _mode);
         if (throwOnRefusal) throw error;
-        _set.Notes.Add($"thread {tid} not sampled: {error.Message}");
+        _set.Note(QualityIssueKind.ThreadsNotSampled, $"thread {tid} not sampled: {error.Message}", degrades: true);
         return -1;
     }
 
@@ -450,7 +451,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         var message = $"mmap of the perf ring buffer failed (errno {mmapErrno}). " +
             "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK).";
         if (throwOnRefusal) throw new ProfilerUnavailableException(message);
-        if (_dataPages <= _minDataPages) _set.Notes.Add(message);
+        if (_dataPages <= _minDataPages) _set.Note(QualityIssueKind.ThreadsNotSampled, message, degrades: true);
         return null;
     }
 
@@ -459,14 +460,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         var needed = mode == PerfMode.Cpu ? 2 : 1;
         var what = mode == PerfMode.Cpu
             ? "sampling the user space of your own process"
-            : "the block (off-CPU) profile, which samples context switches in the kernel,";
+            : "the block (off-CPU) and OS wall profiles, which sample context switches in the kernel,";
         var paranoidText = ReadSmall("/proc/sys/kernel/perf_event_paranoid");
         var paranoid = int.TryParse(paranoidText, out var level) ? level : (int?)null;
         return errno switch
         {
             EACCES or EPERM when paranoid > needed => new ProfilerUnavailableException(
                 $"perf_event_open was refused (errno {errno}): kernel.perf_event_paranoid is {paranoid}, " +
-                $"and {what} needs {needed} or lower. " +
+                $"and {what} {(mode == PerfMode.Cpu ? "needs" : "need")} {needed} or lower. " +
                 $"Allow it with: sudo sysctl kernel.perf_event_paranoid={needed} (or give the process CAP_PERFMON)."),
             EACCES or EPERM => new ProfilerUnavailableException(
                 $"perf_event_open was refused (errno {errno}) although kernel.perf_event_paranoid is {paranoidText ?? "unknown"}. " +

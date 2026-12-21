@@ -18,6 +18,7 @@ internal static class HeapConverter
     public static ProfileBuilder Convert(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
+            .WithQuality(ProfileSource.Runtime)
             .AddSampleType("alloc_objects", "count")
             .AddSampleType("alloc_space", "bytes")
             .AddSampleType("inuse_objects", "count")
@@ -96,9 +97,10 @@ internal static class HeapConverter
             sums.Add(s.Stack, s.Objects, s.Bytes, isLive ? s.Objects : 0, isLive ? s.Bytes : 0);
         }
         sums.AddTo(b);
+        b.Quality!.Samples = all.Count;
         b.AddComment($"dotnet-pprof heap: sampled={all.Count} alive={alive.Count} after_last_full_gc={all.Count - beforeLastFullGC} full_gcs={fullGCs}");
         if (fullGCs == 0)
-            b.AddComment("dotnet-pprof: WARNING no full blocking GC was recorded, so inuse is empty");
+            b.AddIssue(QualityIssueKind.NoFullGc, "no full blocking GC was recorded, so inuse is empty", degrades: true, "dotnet-pprof: WARNING ");
         return b;
 
         void EndGC()
