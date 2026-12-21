@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DotNetPprof.AspNetCore\DotNetPprof.AspNetCore.csproj" />
+  </ItemGroup>
+
+  <!--
+    What profiling costs a web API while it serves traffic: run under JIT (dotnet build) and NativeAOT (dotnet publish).
+    The same executable is the server and the load driver; see benchmarks/README.md.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Done by the DotNetPprof package (buildTransitive); a project reference needs it here. -->
+    <EventSourceSupport>true</EventSourceSupport>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+</Project>
