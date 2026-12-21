@@ -17,7 +17,13 @@ public sealed unsafe class DecoderTests : IDisposable
     public DecoderTests() => new Span<byte>(_code, 8192).Clear();
     public void Dispose() => NativeMemory.AlignedFree(_code);
 
-    private static void SkipOffLinux() => Assert.SkipUnless(OperatingSystem.IsLinux(), "reads memory with process_vm_readv (Linux)");
+    private static void SkipOffLinux()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "reads memory with process_vm_readv (Linux)");
+        // A sandbox or seccomp profile can refuse it (EPERM): what is tested cannot run there.
+        var errno = Native.Sampling.Linux.LinuxInterop.ReadMemoryErrno;
+        Assert.SkipWhen(errno != 0, $"process_vm_readv is refused here (errno {errno})");
+    }
 
     private void Bytes(int offset, params byte[] bytes) => bytes.CopyTo(new Span<byte>(_code + offset, bytes.Length));
     private void UInt32(int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(_code + offset, 4), value);

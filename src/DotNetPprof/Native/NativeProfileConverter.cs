@@ -172,6 +172,12 @@ internal static class NativeProfileConverter
                   "have the root [truncated]: their outer callers are missing. Raise it with: sudo sysctl kernel.perf_event_max_stack=1024"
                 : $"{truncated} of {quality.Samples} stacks deeper than the {ProfileConverter.EventPipeMaxStack} frames the runtime walks have the root [truncated]: their outer callers are missing",
                 degrades: false, Prefix);
+        // Linux reads the code of this process for -disasm and for the callers the frame-pointer walk skips.
+        if (OperatingSystem.IsLinux() && Sampling.Linux.LinuxInterop.ReadMemoryErrno is var errno and not 0)
+            b.AddIssue(QualityIssueKind.CodeNotReadable,
+                $"this process may not read its own memory (process_vm_readv: {(errno == 1 ? "EPERM" : "errno " + errno)}; a seccomp profile or a sandbox " +
+                "refuses it): no machine code is saved for -disasm, and callers that the frame-pointer walk skips are not put back. " +
+                "Allow process_vm_readv for the app (Docker: a seccomp profile that permits it) to have them", degrades: false, Prefix);
         foreach (var note in symbols.Notes) b.AddComment(Prefix + note);
         foreach (var note in parts.SelectMany(p => p.Samples.Notes).DistinctBy(n => n.Message).Take(10)) b.AddIssue(note, Prefix);
         return b;

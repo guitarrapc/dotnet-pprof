@@ -61,6 +61,25 @@ internal static unsafe partial class LinuxInterop
         }
     }
 
+    private static int? _readErrno;
+
+    /// <summary>
+    /// 0 when <see cref="TryRead"/> works here, else why not (the errno; EPERM where a seccomp profile or a sandbox
+    /// refuses process_vm_readv). Probed once: <see cref="TryRead"/> alone cannot tell a refusal from an unmapped page.
+    /// </summary>
+    public static int ReadMemoryErrno => _readErrno ??= ProbeRead();
+
+    private static int ProbeRead()
+    {
+        byte[] source = [0x64, 0x6f, 0x74, 0x6e, 0x65, 0x74, 0x70, 0x70];
+        var copy = new byte[source.Length];
+        fixed (byte* p = source)
+        {
+            if (TryRead((ulong)p, copy) && copy.AsSpan().SequenceEqual(source)) return 0;
+            return Marshal.GetLastPInvokeError() is var errno and not 0 ? errno : -1;
+        }
+    }
+
     [LibraryImport(Libc, EntryPoint = "close", SetLastError = true)]
     public static partial int Close(int fd);
 

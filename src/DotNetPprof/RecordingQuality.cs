@@ -58,6 +58,12 @@ public enum QualityIssueKind
     SourceLinesMissing,
     /// <summary>Samples of child processes were left out (a kernel without inherit_thread). The values are right.</summary>
     ChildProcessesExcluded,
+    /// <summary>
+    /// The process may not read its own memory (process_vm_readv refused, for example by a seccomp profile): the
+    /// machine code is not saved for <c>-disasm</c> (<see cref="PprofOptions.CodeDirectory"/>), and the callers that
+    /// the frame-pointer walk skips (a call in a function's prologue, a stub) are not put back. The values are right.
+    /// </summary>
+    CodeNotReadable,
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>
