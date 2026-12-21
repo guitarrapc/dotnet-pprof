@@ -172,8 +172,98 @@ public sealed class ChildProcessTests
 }
 
 [Collection(nameof(LifecycleState))]
-public sealed class OutputPathTests
+public sealed class OutputPathTests : IDisposable
 {
+    private readonly string _dir = Directory.CreateTempSubdirectory("dotnet-pprof-path-").FullName;
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+
+    private static void Spin(TimeSpan time)
+    {
+        var sw = Stopwatch.StartNew();
+        ulong x = 1;
+        while (sw.Elapsed < time) x = x * 6364136223846793005 + 1;
+        GC.KeepAlive(x);
+    }
+
+    private static string ProfileType(string path)
+    {
+        using var gz = new System.IO.Compression.GZipStream(File.OpenRead(path), System.IO.Compression.CompressionMode.Decompress);
+        var p = Perftools.Profiles.Profile.Parser.ParseFrom(gz);
+        return p.StringTable[(int)p.SampleType[^1].Type];
+    }
+
+    [Fact]
+    public void OutputPathsAreFixedAtStart()
+    {
+        // A relative path is where the start was: a later change of the current directory does not move it onto another profile.
+        var a = Directory.CreateDirectory(Path.Combine(_dir, "A")).FullName;
+        var b = Directory.CreateDirectory(Path.Combine(_dir, "B")).FullName;
+        var cwd = Environment.CurrentDirectory;
+        PprofResult result;
+        try
+        {
+            Environment.CurrentDirectory = a;
+            var session = Pprof.Start(new PprofOptions { Cpu = "x.pb.gz", Wall = Path.Combine(b, "x.pb.gz") });
+            Assert.Equal([Path.Combine(a, "x.pb.gz"), Path.Combine(b, "x.pb.gz")], session.Paths);
+            Spin(TimeSpan.FromMilliseconds(100));
+            Environment.CurrentDirectory = b;
+            result = session.Stop();
+        }
+        finally { Environment.CurrentDirectory = cwd; }
+
+        Assert.True(result.Succeeded);
+        Assert.Equal([Path.Combine(a, "x.pb.gz"), Path.Combine(b, "x.pb.gz")], result.Outputs.Select(o => o.Path));
+        Assert.Equal("cpu", ProfileType(Path.Combine(a, "x.pb.gz")));
+        Assert.Equal("wall", ProfileType(Path.Combine(b, "x.pb.gz")));
+    }
+
+    [Fact]
+    public void FailedStaleDeletionIsReported()
+    {
+        // An older file the OS will not let go of: on Windows, open in another handle; elsewhere, in a read-only directory.
+        var dir = Directory.CreateDirectory(Path.Combine(_dir, "locked")).FullName;
+        var path = Path.Combine(dir, "cpu.pb.gz");
+        File.WriteAllText(path, "old");
+        FileStream? handle = null;
+        if (OperatingSystem.IsWindows()) handle = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        else
+        {
+            Assert.SkipWhen(Environment.IsPrivilegedProcess, "root may delete in a read-only directory");
+            File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        PprofResult result;
+        try
+        {
+            var session = Pprof.Start(new PprofOptions { Cpu = path });
+            Spin(TimeSpan.FromMilliseconds(100));
+            result = session.Stop(); // must not throw
+        }
+        finally
+        {
+            handle?.Dispose();
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        var output = Assert.Single(result.Outputs);
+        Assert.False(output.Written);
+        Assert.NotNull(output.StaleFileError);
+        Assert.Equal("old", File.ReadAllText(path)); // still there, and the result says it is not this recording's
+        Assert.Empty(Directory.EnumerateFiles(dir, "*.tmp"));
+    }
+
+    [Fact]
+    public void FailedWriteWithoutOldFileHasNoStaleError()
+    {
+        var cpu = Directory.CreateDirectory(Path.Combine(_dir, "cpu-dir")).FullName; // a directory, not a file: nothing to delete
+        var output = Assert.Single(Pprof.Start(new PprofOptions { Cpu = cpu }).Stop().Outputs);
+        Assert.False(output.Written);
+        Assert.Null(output.StaleFileError);
+    }
+
     [Fact]
     public void TwoProfilesAtOnePathAreRefusedAtTheStart()
     {
