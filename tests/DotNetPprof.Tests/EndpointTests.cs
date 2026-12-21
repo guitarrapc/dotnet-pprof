@@ -91,14 +91,15 @@ public sealed class EndpointTests
     {
         await using var app = await App(null);
         using var client = app.GetTestClient();
-        var gen2 = GC.CollectionCount(2);
+        using var gcs = new InducedGcCounter();
+        var forced = await gcs.InducedSoFarAsync();
         using (var cts = CancellationTokenSource.CreateLinkedTokenSource(Token))
         {
             cts.CancelAfter(TimeSpan.FromMilliseconds(500));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.GetAsync("/debug/pprof/heap?seconds=30", cts.Token));
         }
         // The recording is discarded, without the heap profile's full GC: wait until the profiler is free (a start that
-        // is aborted again makes no GC either), then count.
+        // is aborted again makes no GC either), then count the forced GCs.
         var free = false;
         for (var i = 0; i < 100 && !free; i++)
         {
@@ -106,7 +107,7 @@ public sealed class EndpointTests
             catch (ProfilerBusyException) { await Task.Delay(50, Token); }
         }
         Assert.True(free, "the profiler is still busy 5 s after the client went away");
-        Assert.Equal(gen2, GC.CollectionCount(2));
+        Assert.Equal(forced, await gcs.InducedSoFarAsync());
         // And the next request can start.
         var next = await client.GetAsync("/debug/pprof/allocs?seconds=1", Token);
         Assert.Equal(HttpStatusCode.OK, next.StatusCode);
