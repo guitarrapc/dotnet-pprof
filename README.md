@@ -67,7 +67,7 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 
 ## Docs
 
-- [docs/usage.md](docs/usage.md): walkthrough from the code to the flame graph, with GIFs and screenshots.
+- [docs/usage.md](docs/usage.md): walkthrough from the code to the flame graph, with GIFs and screenshots, and when to use `perf` instead.
 - [docs/examples.md](docs/examples.md): find, fix and check, step by step with videos. Slow code and memory leaks, console and ASP.NET Core.
 - [docs/agents.md](docs/agents.md): for coding agents and scripts. Non-interactive commands, and a snippet for `AGENTS.md`.
 - [docs/native.md](docs/native.md): native CPU profiles for NativeAOT and generated code (Linux perf_event).
@@ -76,10 +76,12 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 ## Limitations
 
 - On Windows and macOS (and where perf_event is refused) the CPU profile is the runtime's approximation: threads running managed code, also while preempted, and time in P/Invoke is counted differently on Windows and Linux. On Linux the OS sampler gives the real CPU time of all code, the time in the kernel included.
-- `allocs`, `mutex` and `heap` record for a duration; `heap` shows what grew during it, not the whole heap.
-- Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL (NativeAOT: the `.dbg` file next to the binary).
+- `allocs`, `mutex` and `heap` record for a duration. They are not snapshots, because the runtime does not record them all the time: `heap` shows what grew during the recording, not the whole heap.
+- Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL (NativeAOT: the `.dbg` file next to the binary). Under JIT the framework's own code has names but no lines, because its PDBs are not on disk.
 - Recording costs about 2–3% of throughput for cpu, wall and block on Linux (OS sampler), measured with [benchmarks/](benchmarks/README.md); EventPipe profiles (allocs, mutex, heap, and the runtime sampler) cost more.
 - Call stacks are cut at the kernel's depth limit (`kernel.perf_event_max_stack`, 127 frames by default) and at 100 frames for EventPipe; a cut stack has the root `[truncated]`.
-- Under NativeAOT (Linux), `cpu`, `wall` and `block` work; `allocs`, `mutex` and `heap` are refused at the start, because the .NET 10 AOT runtime records those events without call stacks. `block` needs `kernel.perf_event_paranoid` 1 or lower.
+- The OS sampler's call stacks follow frame pointers: native code built without them loses its callers. Under JIT, a caller that the frame-pointer walk skips is put back, except when the call went through a register (virtual, interface, delegate).
+- The kernel's own functions are not resolved: kernel time is one `[kernel]` frame. The runtime's native libraries are stripped, so their code shows as `[libcoreclr.so]` or `[libclrjit.so]`.
+- Under NativeAOT (Linux), `cpu`, `wall` and `block` work; `allocs`, `mutex` and `heap` are refused at the start, because the .NET 10 AOT runtime records those events without call stacks. `block` needs `kernel.perf_event_paranoid` 1 or lower. On Windows and macOS there is no OS sampler yet, so `cpu` and `wall` are refused under NativeAOT too.
 
-Details: [docs/reference.md](docs/reference.md#known-limitations).
+Details: [docs/reference.md](docs/reference.md#known-limitations), and [docs/native.md](docs/native.md#limitations) for the OS sampler and NativeAOT.
