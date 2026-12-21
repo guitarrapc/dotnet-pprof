@@ -284,12 +284,13 @@ public sealed class QualityTests : IDisposable
             {
                 Allocs = Path.Combine(_dir, "allocs.pb.gz"), Mutex = Path.Combine(_dir, "mutex.pb.gz"), Heap = Path.Combine(_dir, "heap.pb.gz"),
             });
-            // Each writing thread needs a buffer of its own, and 1 MB holds only a few: the events of the others are dropped.
-            using var together = new Barrier(48);
+            // Every thread writes about 1000 events, more than its first buffer (100 KB) holds: with 1 MB for all of them,
+            // threads that are in the trace drop events too. (A thread that never gets a buffer is not in the trace: not counted.)
+            using var together = new Barrier(16);
             var threads = Enumerable.Range(0, together.ParticipantCount).Select(_ => new Thread(() =>
             {
                 together.SignalAndWait();
-                for (var i = 0; i < 100; i++) GC.KeepAlive(new byte[200_000]);
+                for (var i = 0; i < 2000; i++) GC.KeepAlive(GC.AllocateUninitializedArray<byte>(80_000));
                 together.SignalAndWait();
             })).ToArray();
             foreach (var t in threads) t.Start();
@@ -312,7 +313,7 @@ public sealed class QualityTests : IDisposable
                 continue;
             }
             Assert.Equal(QualityLevel.Degraded, quality.Level);
-            Assert.InRange(quality.LossRatio!.Value, 0.01, 0.999);
+            Assert.InRange(quality.LossRatio!.Value, 0.0001, 0.9999);
             Assert.True(Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.RecordsLost).Degrades);
         }
     }

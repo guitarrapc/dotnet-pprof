@@ -122,7 +122,8 @@ public sealed class RecordingQuality
     /// A profile over 1 % is not written (<see cref="ProfileDataLostException"/>).
     /// <see cref="ProfileSource.Runtime"/>: the events the runtime dropped, of all the events of the recording: the kinds
     /// recorded together share it, because which events were dropped is not known. It is a lower bound: a thread whose events
-    /// were all dropped leaves no trace. The profile is written, and degraded by any loss.
+    /// were all dropped leaves no trace, so 0 means that no loss was seen. That takes a full buffer (256 MB, at least 100 KB
+    /// for each thread that writes events), for example thousands of threads allocating at once. The profile is written, and degraded by any loss.
     /// Null when it is not known (the process exited before the runtime ended the recording), which does not mean that nothing was lost.
     /// </summary>
     public double? LossRatio { get; internal set; }
