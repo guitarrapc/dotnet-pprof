@@ -123,8 +123,8 @@ internal sealed class NativeRecording
         var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0);
         if (nanos <= 0) return;
         samples.AddMeasured(0, [SampleSet.UnsampledKernelFrame], Math.Max(1, nanos / samples.PeriodNanos), nanos);
-        samples.Notes.Add($"{nanos / 1_000_000} ms in the kernel measured, not sampled (kernel.perf_event_paranoid is above 1): " +
-            "the frame \"[kernel, not sampled]\" has it. With 1 or lower (or CAP_PERFMON) it is sampled at the stack that entered the kernel.");
+        samples.Note(QualityIssueKind.KernelNotSampled, $"{nanos / 1_000_000} ms in the kernel measured, not sampled (kernel.perf_event_paranoid is above 1): " +
+            "the frame \"[kernel, not sampled]\" has it. With 1 or lower (or CAP_PERFMON) it is sampled at the stack that entered the kernel.", degrades: false);
     }
 
     /// <summary>
@@ -158,16 +158,17 @@ internal sealed class NativeRecording
     /// <summary>The most a profile may lose of its records and still be written: its values would be off by about as much.</summary>
     public const double MaxLoss = 0.01;
 
-    private static void CheckLoss(ProfileKind kind, SampleSet set, string what)
+    internal static void CheckLoss(ProfileKind kind, SampleSet set, string what)
     {
         // Off-CPU intervals whose end may be lost are left out: their share is the error of the values.
-        var discarded = set.Discarded + set.Samples == 0 ? 0 : (double)set.Discarded / (set.Discarded + set.Samples);
+        var discarded = set.DiscardedRatio;
         if (set.LossRatio <= MaxLoss && discarded <= MaxLoss) return;
-        throw new ProfileDataLostException(
+        var message =
             $"the {kind.ToString().ToLowerInvariant()} profile is not written: the kernel dropped {set.LossRatio:P1} of the {what} " +
             $"({set.Lost} of {set.Lost + set.Records}; {discarded:P1} of the off-CPU intervals unknown) because the reader could not keep up, " +
             "so its values would be wrong. " +
-            "This happens with very many context switches per second; profile a shorter, less switch-heavy stretch, or use the cpu profile.");
+            "This happens with very many context switches per second; profile a shorter, less switch-heavy stretch, or use the cpu profile.";
+        throw new ProfileDataLostException(message, Refused(set, QualityIssueKind.RecordsLost, message));
     }
 
     /// <summary>
@@ -178,10 +179,24 @@ internal sealed class NativeRecording
     {
         CheckLoss(ProfileKind.Event, set, "event samples");
         if (set.Throttled == 0) return;
-        throw new ProfileDataLostException(
+        var message =
             $"the {source.Event!.Name} profile is not written: the kernel throttled the sampling {set.Throttled} times (more samples per second than " +
             $"kernel.perf_event_max_sample_rate, {Sampling.Linux.PerfEvents.MaxSampleRate()} here, allows), so its counts would be too low. " +
-            $"Sample less often: a period above {source.Event.Period} (EventProfile.Period), for example {source.Event.Period * 10 + 1}.");
+            $"Sample less often: a period above {source.Event.Period} (EventProfile.Period), for example {source.Event.Period * 10 + 1}.";
+        throw new ProfileDataLostException(message, Refused(set, QualityIssueKind.Throttled, message));
+    }
+
+    /// <summary>The quality of a refused profile: what was recorded, and the reason (its duration is set by the recording).</summary>
+    private static RecordingQuality Refused(SampleSet set, QualityIssueKind kind, string message)
+    {
+        var quality = new RecordingQuality(ProfileSource.Os)
+        {
+            Samples = set.Samples,
+            LossRatio = Math.Max(set.LossRatio, set.DiscardedRatio),
+        };
+        quality.Add(new QualityIssue(kind, message, degrades: true));
+        foreach (var note in set.Notes) quality.Add(note);
+        return quality;
     }
 
     private int _disposed;

@@ -178,15 +178,23 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
             foreach (var (kind, path) in _targets)
             {
                 Exception? error;
+                RecordingQuality? quality;
                 if (profiles.TryGetValue(kind, out var profile))
+                {
                     error = Write(profile, path);
+                    quality = profile.Quality;
+                }
                 else
                 {
                     error = errors.GetValueOrDefault(kind) ?? new InvalidOperationException($"the {kind.ToString().ToLowerInvariant()} profile was not recorded.");
+                    quality = (error as ProfileDataLostException)?.Quality;
                     DeleteStale(path);
                 }
-                outputs.Add(new PprofOutput(kind, path, error));
+                outputs.Add(new PprofOutput(kind, path, error, quality));
                 if (error is not null) Report($"dotnet-pprof: could not write the {kind.ToString().ToLowerInvariant()} profile to {path}: {error.GetType().Name}: {error.Message}");
+                else if (quality is { Level: QualityLevel.Degraded })
+                    Report($"dotnet-pprof: the {kind.ToString().ToLowerInvariant()} profile {path} is degraded: " +
+                        string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
             }
             return new PprofResult(outputs);
         }
@@ -255,12 +263,16 @@ public sealed class PprofResult
 
     /// <summary>True when every requested profile was written.</summary>
     public bool Succeeded => Outputs.All(o => o.Error is null);
+
+    /// <summary>True when every requested profile was written and nothing is known to be off in any of them (<see cref="QualityLevel.Ok"/>).</summary>
+    public bool AllOk => Outputs.All(o => o.Written && o.Quality?.Level == QualityLevel.Ok);
 }
 
 /// <summary>One requested profile and whether it was written.</summary>
 public sealed class PprofOutput
 {
-    internal PprofOutput(ProfileKind kind, string path, Exception? error) => (Kind, Path, Error) = (kind, path, error);
+    internal PprofOutput(ProfileKind kind, string path, Exception? error, RecordingQuality? quality = null) =>
+        (Kind, Path, Error, Quality) = (kind, path, error, quality);
 
     public ProfileKind Kind { get; }
     public string Path { get; }
@@ -269,4 +281,11 @@ public sealed class PprofOutput
     public Exception? Error { get; }
 
     public bool Written => Error is null;
+
+    /// <summary>
+    /// How far the profile can be trusted: its source, duration, samples, loss and issues (the same as its comments).
+    /// Also set for a profile refused because too much was lost (<see cref="ProfileDataLostException"/>); null when
+    /// nothing was recorded for it, for example when its conversion failed.
+    /// </summary>
+    public RecordingQuality? Quality { get; }
 }

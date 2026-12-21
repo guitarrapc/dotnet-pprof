@@ -1,0 +1,119 @@
+namespace DotNetPprof;
+
+/// <summary>Whether a profile's values can be taken as they are.</summary>
+public enum QualityLevel
+{
+    /// <summary>Nothing is known to be off or missing. A <see cref="QualityIssue"/> may still say how it was recorded.</summary>
+    Ok,
+    /// <summary>
+    /// Written, but some values are approximate or some samples are missing (see the issues whose
+    /// <see cref="QualityIssue.Degrades"/> is true). Compare such a profile with care, or record again after the fix the issue gives.
+    /// Missing detail with right values (cut stacks, unsampled kernel, no source lines) is not a degradation.
+    /// </summary>
+    Degraded,
+}
+
+/// <summary>Who took the samples (or recorded the events) of a profile.</summary>
+public enum ProfileSource
+{
+    /// <summary>The operating system (Linux perf_event): its loss of records is measured (<see cref="RecordingQuality.LossRatio"/>).</summary>
+    Os,
+    /// <summary>The .NET runtime (EventPipe): a loss of its events is not measured.</summary>
+    Runtime,
+}
+
+/// <summary>What a <see cref="QualityIssue"/> is about. More kinds may be added.</summary>
+public enum QualityIssueKind
+{
+    /// <summary>The OS sampler could not run, so the runtime's sampler made the profile (approximate cpu, managed-only wall).</summary>
+    SamplerFallback,
+    /// <summary>The kernel dropped records because the reader could not keep up: the values are low by about <see cref="RecordingQuality.LossRatio"/>.</summary>
+    RecordsLost,
+    /// <summary>The kernel throttled an event's sampling (kernel.perf_event_max_sample_rate): its counts would be too low.</summary>
+    Throttled,
+    /// <summary>
+    /// Stacks deeper than the sampler walks: their outer callers are missing (the root frame is <c>[truncated]</c>).
+    /// The flat values are right, so it does not degrade the profile; deep stacks (a test host, ASP.NET) are common.
+    /// </summary>
+    StacksTruncated,
+    /// <summary>
+    /// The kernel could not be sampled (kernel.perf_event_paranoid 2, the default for a user): its time is measured,
+    /// in one frame <c>[kernel, not sampled]</c>. The values are right, so it does not degrade the profile.
+    /// </summary>
+    KernelNotSampled,
+    /// <summary>Some threads could not be followed, so their samples are missing.</summary>
+    ThreadsNotSampled,
+    /// <summary>Sampling ended before the stop, so the end of the recording is missing.</summary>
+    SamplingStoppedEarly,
+    /// <summary>The runtime's session ended at process exit without its rundown: the end may be cut and some methods unnamed.</summary>
+    NoRundown,
+    /// <summary>No full blocking GC was recorded, so the heap profile has nothing alive to show.</summary>
+    NoFullGc,
+    /// <summary>The perf ring buffers were made smaller to fit the locked-memory limit. Harmless unless records were lost too.</summary>
+    BufferReduced,
+    /// <summary>JIT code has no source lines (the runtime's events could not be read). The values are right.</summary>
+    SourceLinesMissing,
+    /// <summary>Samples of child processes were left out (a kernel without inherit_thread). The values are right.</summary>
+    ChildProcessesExcluded,
+}
+
+/// <summary>One thing about how a profile was recorded that its reader should know.</summary>
+public sealed class QualityIssue
+{
+    internal QualityIssue(QualityIssueKind kind, string message, bool degrades) => (Kind, Message, Degrades) = (kind, message, degrades);
+
+    public QualityIssueKind Kind { get; }
+
+    /// <summary>What happened and, where there is one, the fix. The same text is in the profile's comments (<c>go tool pprof -comments</c>).</summary>
+    public string Message { get; }
+
+    /// <summary>True when the profile's values are approximate or partly missing because of it: the profile is <see cref="QualityLevel.Degraded"/>.</summary>
+    public bool Degrades { get; }
+
+    public override string ToString() => $"{Kind}: {Message}";
+}
+
+/// <summary>
+/// How far a profile can be trusted: who recorded it, for how long, how much was lost, and what else its reader
+/// should know. It says the same as the profile's comments, as data a program can check (CI, A/B comparisons,
+/// a profile taken in production).
+/// </summary>
+public sealed class RecordingQuality
+{
+    private readonly List<QualityIssue> _issues = [];
+
+    internal RecordingQuality(ProfileSource source) => Source = source;
+
+    /// <summary><see cref="QualityLevel.Degraded"/> when any issue <see cref="QualityIssue.Degrades"/> the values.</summary>
+    public QualityLevel Level => _issues.Exists(i => i.Degrades) ? QualityLevel.Degraded : QualityLevel.Ok;
+
+    public ProfileSource Source { get; internal set; }
+
+    /// <summary>The time the profile covers.</summary>
+    public TimeSpan Duration { get; internal set; }
+
+    /// <summary>
+    /// The samples (or events) the profile was made of: OS samples and context switches, runtime samples, sampled
+    /// allocations, contentions.
+    /// </summary>
+    public long Samples { get; internal set; }
+
+    /// <summary>
+    /// The share of the records the kernel dropped (0 to 1), and of the off-CPU intervals left out because of it.
+    /// Null when it is not measured (<see cref="ProfileSource.Runtime"/>), which does not mean that nothing was lost.
+    /// A profile over 1 % is not written (<see cref="ProfileDataLostException"/>).
+    /// </summary>
+    public double? LossRatio { get; internal set; }
+
+    public IReadOnlyList<QualityIssue> Issues => _issues;
+
+    internal void Add(QualityIssue issue)
+    {
+        if (!_issues.Exists(i => i.Kind == issue.Kind && i.Message == issue.Message)) _issues.Add(issue);
+    }
+
+    public override string ToString() =>
+        $"{Level} ({Source}, {Duration.TotalSeconds:0.###} s, {Samples} samples" +
+        (LossRatio is { } loss ? $", {loss:P2} lost" : "") + ")" +
+        (_issues.Count > 0 ? ": " + string.Join("; ", _issues) : "");
+}

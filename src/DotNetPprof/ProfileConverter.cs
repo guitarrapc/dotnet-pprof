@@ -16,7 +16,18 @@ internal static class ProfileConverter
 
     public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => Convert(kind, log, new SourceLines());
 
-    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines) => kind switch
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines)
+    {
+        var b = ConvertKind(kind, log, lines);
+        // Detail, not values: the flat values stay right, only the outer callers of these stacks are missing.
+        if (b.TruncatedStacks > 0)
+            b.AddIssue(QualityIssueKind.StacksTruncated,
+                $"{b.TruncatedStacks} of {b.Quality!.Samples} stacks deeper than the {EventPipeMaxStack} frames EventPipe walks have the root [truncated]: their outer callers are missing",
+                degrades: false);
+        return b;
+    }
+
+    private static ProfileBuilder ConvertKind(ProfileKind kind, TraceLog log, SourceLines lines) => kind switch
     {
         ProfileKind.Cpu => ConvertSamples(log, lines, wall: false),
         ProfileKind.Wall => ConvertSamples(log, lines, wall: true),
@@ -30,6 +41,7 @@ internal static class ProfileConverter
     {
         var valueType = wall ? "wall" : "cpu";
         var b = new ProfileBuilder()
+            .WithQuality(ProfileSource.Runtime)
             .AddSampleType("samples", "count")
             .AddSampleType(valueType, "nanoseconds")
             .SetPeriod(valueType, "nanoseconds", SampleIntervalNanos)
@@ -67,6 +79,7 @@ internal static class ProfileConverter
                 samples++;
             }
         }
+        b.Quality!.Samples = samples;
         if (samples > 0)
             b.AddComment($"dotnet-pprof: {sampledNanos / samples / 1000} us per sample on average (the SampleProfiler aims at 1000)");
         b.AddComment("dotnet-pprof thread samples: " + string.Join(" ", stateCounts.Select(kv => $"{kv.Key}={kv.Value}")));
@@ -98,6 +111,7 @@ internal static class ProfileConverter
     private static ProfileBuilder ConvertAllocs(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
+            .WithQuality(ProfileSource.Runtime)
             .AddSampleType("alloc_objects", "count")
             .AddSampleType("alloc_space", "bytes")
             .AddComment("dotnet-pprof: GC AllocationSampled (randomized, one sample per ~100 KB on average); " +
@@ -120,6 +134,7 @@ internal static class ProfileConverter
             samples++;
         }
         sums.AddTo(b);
+        b.Quality!.Samples = samples;
         b.AddComment($"dotnet-pprof allocs: {samples} sampled objects");
         return b;
     }
@@ -127,6 +142,7 @@ internal static class ProfileConverter
     private static ProfileBuilder ConvertContention(TraceLog log, SourceLines lines)
     {
         var b = new ProfileBuilder()
+            .WithQuality(ProfileSource.Runtime)
             .AddSampleType("contentions", "count")
             .AddSampleType("delay", "nanoseconds")
             .AddComment("dotnet-pprof: Contention Start/Stop, every contention, stack at Start");
@@ -146,6 +162,7 @@ internal static class ProfileConverter
                     {
                         var delayNanos = (long)((ev.TimeStampRelativeMSec - s.StartMSec) * 1_000_000);
                         b.AddSample(s.Stack, [1, Math.Max(delayNanos, 0)]);
+                        b.Quality!.Samples++;
                     }
                     break;
             }
@@ -210,7 +227,11 @@ internal static class ProfileConverter
         }
         if (ids.Count == (leaf is null ? 0 : 1)) return [];
         // EventPipe walks at most 100 frames: a stack that long was cut, and its root is not the real one.
-        if (frames >= EventPipeMaxStack) ids.Add(b.Location("[truncated]"));
+        if (frames >= EventPipeMaxStack)
+        {
+            ids.Add(b.Location("[truncated]"));
+            b.TruncatedStacks++;
+        }
         return ids.ToArray();
     }
 }

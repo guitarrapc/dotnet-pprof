@@ -47,10 +47,15 @@ internal sealed class SampleSet
 
     /// <summary>The share of the records that the kernel dropped.</summary>
     public double LossRatio => Lost + Records == 0 ? 0 : (double)Lost / (Lost + Records);
+
+    /// <summary>The share of the off-CPU intervals left out because their end may be among the lost records.</summary>
+    public double DiscardedRatio => Discarded + Samples == 0 ? 0 : (double)Discarded / (Discarded + Samples);
     public long Throttled { get; set; }
 
-    /// <summary>Notes for the profile header, for example threads that could not be followed.</summary>
-    public List<string> Notes { get; } = [];
+    /// <summary>What the profile's reader should know, for example threads that could not be followed (comments and <see cref="RecordingQuality"/>).</summary>
+    public List<QualityIssue> Notes { get; } = [];
+
+    public void Note(QualityIssueKind kind, string message, bool degrades) => Notes.Add(new QualityIssue(kind, message, degrades));
 
     /// <summary>
     /// Every distinct stack of a thread with its count and its summed value (the period times the count, or what

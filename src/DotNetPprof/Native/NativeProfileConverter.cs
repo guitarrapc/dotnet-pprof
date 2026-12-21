@@ -15,18 +15,20 @@ internal static class NativeProfileConverter
     public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space and, where allowed, the kernel; stacks by frame pointers)";
 
     public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment,
-        string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds") =>
-        Convert([(samples, null)], symbols, valueType, comment, countType, lines, valueUnit);
+        string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds", ProfileSource source = ProfileSource.Os) =>
+        Convert([(samples, null)], symbols, valueType, comment, countType, lines, valueUnit, source);
 
     /// <summary>
     /// One profile of several sample sets, for example the on-CPU and off-CPU halves of the wall profile.
     /// A set with a state gets the label <c>thread_state</c> on its samples. The period is the first set's.
     /// </summary>
     public static ProfileBuilder Convert(IReadOnlyList<(SampleSet Samples, string? State)> parts, ISymbolizer symbols, string valueType,
-        string comment, string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds")
+        string comment, string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds",
+        ProfileSource source = ProfileSource.Os)
     {
         var samples = parts[0].Samples;
         var b = new ProfileBuilder()
+            .WithQuality(source)
             .AddSampleType(countType, "count")
             .AddSampleType(valueType, valueUnit)
             .SetPeriod(valueType, valueUnit, samples.PeriodNanos)
@@ -143,13 +145,28 @@ internal static class NativeProfileConverter
         if (repaired > 0)
             b.AddComment($"dotnet-pprof native: {repaired} stacks fixed where the frame-pointer walk skips or doubles a .NET frame (OSR or frameless methods)");
 
-        b.AddComment($"dotnet-pprof native: samples={parts.Sum(p => p.Samples.Samples)} lost={parts.Sum(p => p.Samples.Lost)} " +
+        const string Prefix = "dotnet-pprof native: ";
+        var quality = b.Quality!;
+        quality.Samples = parts.Sum(p => p.Samples.Samples);
+        b.AddComment($"{Prefix}samples={quality.Samples} lost={parts.Sum(p => p.Samples.Lost)} " +
             $"({parts.Max(p => p.Samples.LossRatio):P2} of the records) discarded={parts.Sum(p => p.Samples.Discarded)} throttled={parts.Sum(p => p.Samples.Throttled)}");
+        if (source == ProfileSource.Os)
+        {
+            quality.LossRatio = parts.Max(p => Math.Max(p.Samples.LossRatio, p.Samples.DiscardedRatio));
+            if (parts.Sum(p => p.Samples.Lost + p.Samples.Discarded) > 0)
+                b.AddIssue(QualityIssueKind.RecordsLost,
+                    $"the kernel dropped {parts.Max(p => p.Samples.LossRatio):P2} of the records and {parts.Max(p => p.Samples.DiscardedRatio):P2} of the off-CPU intervals " +
+                    "are left out (the reader could not keep up): the values are low by about as much", degrades: true, Prefix);
+        }
+        // Detail, not values: the flat values stay right, only the outer callers of these stacks are missing.
         if (parts.Sum(p => p.Samples.Truncated) is var truncated and > 0)
-            b.AddComment($"dotnet-pprof native: {truncated} stacks deeper than kernel.perf_event_max_stack ({Sampling.Linux.PerfEventSource.StackLimit}) " +
-                "have the root [truncated]: their outer callers are missing. Raise it with: sudo sysctl kernel.perf_event_max_stack=1024");
-        foreach (var note in symbols.Notes) b.AddComment("dotnet-pprof native: " + note);
-        foreach (var note in parts.SelectMany(p => p.Samples.Notes).Distinct().Take(10)) b.AddComment("dotnet-pprof native: " + note);
+            b.AddIssue(QualityIssueKind.StacksTruncated, source == ProfileSource.Os
+                ? $"{truncated} of {quality.Samples} stacks deeper than kernel.perf_event_max_stack ({Sampling.Linux.PerfEventSource.StackLimit}) " +
+                  "have the root [truncated]: their outer callers are missing. Raise it with: sudo sysctl kernel.perf_event_max_stack=1024"
+                : $"{truncated} of {quality.Samples} stacks deeper than the {ProfileConverter.EventPipeMaxStack} frames the runtime walks have the root [truncated]: their outer callers are missing",
+                degrades: false, Prefix);
+        foreach (var note in symbols.Notes) b.AddComment(Prefix + note);
+        foreach (var note in parts.SelectMany(p => p.Samples.Notes).DistinctBy(n => n.Message).Take(10)) b.AddIssue(note, Prefix);
         return b;
 
         string? ThreadName(int tid)

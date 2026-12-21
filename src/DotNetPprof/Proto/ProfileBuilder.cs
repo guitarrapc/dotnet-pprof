@@ -51,8 +51,35 @@ public sealed class ProfileBuilder
     {
         _timeNanos = (start - DateTimeOffset.UnixEpoch).Ticks * 100;
         _durationNanos = duration.Ticks * 100;
+        if (Quality is not null) Quality.Duration = duration;
         return this;
     }
+
+    /// <summary>
+    /// How far the profile can be trusted, for the profiles dotnet-pprof records (<see cref="PprofCollector"/>);
+    /// null for a profile built by hand.
+    /// </summary>
+    public RecordingQuality? Quality { get; private set; }
+
+    /// <summary>Stacks cut at the runtime's depth limit (EventPipe profiles).</summary>
+    internal long TruncatedStacks { get; set; }
+
+    /// <summary>Starts the quality record of a profile dotnet-pprof makes.</summary>
+    internal ProfileBuilder WithQuality(ProfileSource source)
+    {
+        Quality = new RecordingQuality(source) { Duration = TimeSpan.FromTicks(_durationNanos / 100) };
+        return this;
+    }
+
+    /// <summary>An issue of the profile's quality, also written as a comment, so the file and the API say the same.</summary>
+    internal ProfileBuilder AddIssue(QualityIssueKind kind, string message, bool degrades, string commentPrefix = "dotnet-pprof: ")
+    {
+        Quality?.Add(new QualityIssue(kind, message, degrades));
+        return AddComment(commentPrefix + message);
+    }
+
+    internal ProfileBuilder AddIssue(QualityIssue issue, string commentPrefix = "dotnet-pprof: ") =>
+        AddIssue(issue.Kind, issue.Message, issue.Degrades, commentPrefix);
 
     public ProfileBuilder AddComment(string comment)
     {

@@ -26,6 +26,16 @@ foreach (var o in result.Outputs)
     if (!o.Written) Console.WriteLine($"{o.Kind} {o.Path}: {o.Error!.Message}");
 ```
 
+- Each output also says how far its profile can be trusted (`PprofOutput.Quality`, the same as the profile's comments, `go tool pprof -comments`): who recorded it (`Source`: `Os` or `Runtime`), `Duration`, `Samples`, `LossRatio` (the share of records the kernel dropped; `null` where it is not measured, the runtime's EventPipe, which does not mean nothing was lost) and `Issues`, each with a `Kind` and a `Message` that gives the fix. `Level` is `Degraded` when an issue makes values approximate or samples missing: the runtime's sampler instead of the OS one (`SamplerFallback`), records lost (`RecordsLost`, up to 1 %; above that the profile is refused and `Error` is a `ProfileDataLostException` whose `Quality` has the numbers), threads not followed, sampling stopped early, no rundown, no full GC for heap. Missing detail with right values is not a degradation: cut stacks (`StacksTruncated`), the kernel measured but not sampled (`KernelNotSampled`, `kernel.perf_event_paranoid` 2), smaller ring buffers (`BufferReduced`), no source lines. A degraded profile is written and also reported on stderr in one line. The 1 % limit cannot be raised; a stricter check reads `LossRatio`. Use it to keep a degraded profile out of an A/B comparison (`-diff_base`), or out of what a periodic profile keeps:
+
+```csharp
+var result = session.Stop();
+if (!result.AllOk)                      // every profile written and Level Ok
+    foreach (var o in result.Outputs)
+        foreach (var issue in o.Quality?.Issues.Where(i => i.Degrades) ?? [])
+            Console.Error.WriteLine($"{o.Kind}: {issue.Kind}: {issue.Message}");
+```
+
 Sample: [samples/ConsoleSample](../samples/ConsoleSample/Program.cs)
 
 ## Web (like net/http/pprof)
@@ -49,7 +59,7 @@ go tool pprof -http=: http://127.0.0.1:5199/debug/pprof/profile?seconds=30
 
 Only one profile runs at a time. A second request gets 409. When the diagnostics port is not available, the endpoints return 503 with the reason. Errors are plain text with the `X-Go-Pprof` header, like Go's, so `go tool pprof` prints the reason (`server response: 409 Conflict - profiling is already in use`).
 
-The response headers wait for the profile. A profile that cannot be made then gets an error status with its reason, which `go tool pprof` prints. That covers a profile refused at the start (`409` busy, `503` unavailable) and one refused at the stop (`500`, for example a block profile whose records the kernel dropped). `go tool pprof` waits at most 1.5 x `seconds` + 5 s for the headers, and then as long as the body takes (measured with Go 1.24). Only a stop that would run past that wait gets the headers first, 1 s before the limit, as `200`. A failure after that can only cut the connection, and the reason is in the app's log.
+The response headers wait for the profile. A profile that cannot be made then gets an error status with its reason, which `go tool pprof` prints. That covers a profile refused at the start (`409` busy, `503` unavailable) and one refused at the stop (`500`, for example a block profile whose records the kernel dropped). `go tool pprof` waits at most 1.5 x `seconds` + 5 s for the headers, and then as long as the body takes (measured with Go 1.24). Only a stop that would run past that wait gets the headers first, 1 s before the limit, as `200`. A failure after that can only cut the connection, and the reason is in the app's log. A profile that is made carries its quality in the header `X-Dotnet-Pprof-Quality` (for example `degraded; issues=SamplerFallback; source=runtime`, or `ok; source=os; lost=0%`; `go tool pprof` ignores it, `curl -D -` shows it), and a degraded one is logged as a warning with the issues. BenchmarkDotNet's `PprofDiagnoser` lists degraded profiles after the run.
 
 Sample: [samples/SampleApp](../samples/SampleApp/Program.cs)
 
