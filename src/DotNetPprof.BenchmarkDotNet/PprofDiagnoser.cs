@@ -43,7 +43,7 @@ public sealed class PprofDiagnoserAttribute : Attribute, IConfigSource
 public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDiagnoser
 {
     private readonly ProfileKind[] _kinds = kinds.Count == 0 ? [ProfileKind.Cpu] : kinds.Distinct().ToArray();
-    private readonly List<(string Benchmark, string Path)> _written = [];
+    private readonly List<(string Benchmark, ProfileKind Kind, string Path, RecordingQuality? Quality)> _written = [];
     private readonly List<string> _errors = [];
     private readonly List<string> _degraded = [];
     private ProfileRecording? _recording;
@@ -89,7 +89,7 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
                     {
                         var path = Path.Combine(dir, $"{name}.{kind.ToString().ToLowerInvariant()}.pb.gz");
                         using (var file = File.Create(path)) profile.WriteGzip(file);
-                        _written.Add((parameters.BenchmarkCase.DisplayInfo, path));
+                        _written.Add((parameters.BenchmarkCase.DisplayInfo, kind, path, profile.Quality));
                         if (profile.Quality is { Level: QualityLevel.Degraded } quality)
                             _degraded.Add($"{parameters.BenchmarkCase.DisplayInfo}: the {kind.ToString().ToLowerInvariant()} profile is degraded: " +
                                 string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
@@ -109,8 +109,13 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
     {
         if (_written.Count == 0 && _errors.Count == 0) return;
         logger.WriteLineHeader("// * pprof profiles *");
-        foreach (var (benchmark, path) in _written)
-            logger.WriteLineInfo($"{benchmark}: go tool pprof -http=: \"{path}\"");
+        // Each profile with its quality, so a profile that cannot be compared (DEGRADED) or holds few samples shows.
+        foreach (var (benchmark, kind, path, quality) in _written)
+        {
+            var line = $"{benchmark}: {kind.ToString().ToLowerInvariant()} [{quality?.Summary() ?? "quality unknown"}]: go tool pprof -http=: \"{path}\"";
+            if (quality is { Level: QualityLevel.Degraded }) logger.WriteLineHint(line);
+            else logger.WriteLineInfo(line);
+        }
         foreach (var degraded in _degraded)
             logger.WriteLineHint(degraded);
         foreach (var error in _errors)
