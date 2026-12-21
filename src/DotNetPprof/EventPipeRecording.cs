@@ -94,6 +94,9 @@ internal sealed class EventPipeRecording
         }
     }
 
+    /// <summary>Tests only: replaces <see cref="ProfileConverter.Convert"/>, to make one kind fail.</summary>
+    internal static Func<ProfileKind, TraceLog, SourceLines, ProfileBuilder>? ConvertHook;
+
     /// <summary>The source lines of the JIT code seen in the trace, set by <see cref="StopAsync"/>.</summary>
     public SourceLines? Lines { get; private set; }
 
@@ -103,8 +106,12 @@ internal sealed class EventPipeRecording
     /// <summary>Recording only for <see cref="Lines"/>, no profile of its own.</summary>
     public bool LinesOnly => _kinds.Length == 0;
 
-    /// <summary>Stops the session and converts the trace. Returns one profile per requested kind.</summary>
-    public async Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
+    /// <summary>
+    /// Stops the session and converts the trace: one profile per requested kind, and the error of each kind whose
+    /// conversion failed (it is missing from the profiles; the others are still made). It throws only when the trace
+    /// itself cannot be read, which every kind needs.
+    /// </summary>
+    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors)> StopAsync()
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
@@ -156,7 +163,8 @@ internal sealed class EventPipeRecording
                 if (_kinds.Length == 0)
                 {
                     Lines = new SourceLines(_nettrace);
-                    return (IReadOnlyDictionary<ProfileKind, ProfileBuilder>)new Dictionary<ProfileKind, ProfileBuilder>();
+                    return ((IReadOnlyDictionary<ProfileKind, ProfileBuilder>)new Dictionary<ProfileKind, ProfileBuilder>(),
+                        (IReadOnlyDictionary<ProfileKind, Exception>)new Dictionary<ProfileKind, Exception>());
                 }
                 var nettraceBytes = new FileInfo(_nettrace).Length;
                 etlx = TraceLog.CreateFromEventPipeDataFile(_nettrace);
@@ -164,9 +172,14 @@ internal sealed class EventPipeRecording
                 using var log = new TraceLog(etlx);
 
                 var result = new Dictionary<ProfileKind, ProfileBuilder>();
+                var errors = new Dictionary<ProfileKind, Exception>();
                 var lines = Lines = new SourceLines(_nettrace);
+                // One failed conversion must not take the other profiles of the same trace with it.
                 foreach (var kind in _kinds)
-                    result[kind] = ProfileConverter.Convert(kind, log, lines);
+                {
+                    try { result[kind] = (ConvertHook ?? ProfileConverter.Convert)(kind, log, lines); }
+                    catch (Exception e) { errors[kind] = e; }
+                }
                 var tConverted = _sw.Elapsed;
 
                 // Timings make the cost of a profile visible to whoever reads it (the pprof header).
@@ -182,7 +195,7 @@ internal sealed class EventPipeRecording
                         b.AddIssue(QualityIssueKind.NoRundown, "stopped at process exit without rundown; the end may be cut and some methods unnamed",
                             degrades: true, "dotnet-pprof: WARNING ");
                 }
-                return (IReadOnlyDictionary<ProfileKind, ProfileBuilder>)result;
+                return ((IReadOnlyDictionary<ProfileKind, ProfileBuilder>)result, (IReadOnlyDictionary<ProfileKind, Exception>)errors);
             }).ConfigureAwait(false);
         }
         finally

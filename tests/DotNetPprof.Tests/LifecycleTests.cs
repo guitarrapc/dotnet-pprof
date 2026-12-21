@@ -395,3 +395,35 @@ public sealed class AbortTests : IDisposable
     private static string[] TraceFiles() =>
         [.. Directory.EnumerateFiles(Path.GetTempPath(), $"dotnet-pprof-{Environment.ProcessId}-*.nettrace").Order()];
 }
+
+/// <summary>The profiles of one EventPipe trace: one that fails to convert does not take the others with it.</summary>
+[Collection(nameof(LifecycleState))]
+public sealed class PartialConversionTests : IDisposable
+{
+    private readonly string _dir = Directory.CreateTempSubdirectory("dotnet-pprof-partial-").FullName;
+
+    public void Dispose()
+    {
+        EventPipeRecording.ConvertHook = null;
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+
+    [Fact]
+    public void FailedConversionKeepsTheOtherProfiles()
+    {
+        EventPipeRecording.ConvertHook = (kind, log, lines) =>
+            kind == ProfileKind.Heap ? throw new InvalidOperationException("heap conversion failed (test)") : ProfileConverter.Convert(kind, log, lines);
+        var allocs = Path.Combine(_dir, "allocs.pb.gz");
+        var mutex = Path.Combine(_dir, "mutex.pb.gz");
+        var heap = Path.Combine(_dir, "heap.pb.gz");
+        var result = Pprof.Start(new() { Allocs = allocs, Mutex = mutex, Heap = heap }).Stop();
+
+        Assert.True(result.Outputs.Single(o => o.Kind == ProfileKind.Allocs).Written);
+        Assert.True(result.Outputs.Single(o => o.Kind == ProfileKind.Mutex).Written);
+        Assert.True(File.Exists(allocs) && File.Exists(mutex));
+        var failed = result.Outputs.Single(o => o.Kind == ProfileKind.Heap);
+        Assert.False(failed.Written);
+        Assert.Contains("heap conversion failed", failed.Error!.Message);
+        Assert.False(File.Exists(heap));
+    }
+}
