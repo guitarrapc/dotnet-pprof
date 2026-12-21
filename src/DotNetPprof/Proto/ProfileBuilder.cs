@@ -134,8 +134,10 @@ public sealed class ProfileBuilder
             for (var i = 0; i < values.Length; i++) existing.Values[i] += values[i];
             return;
         }
-        var entry = new SampleEntry(stack, (long[])values.Clone(), internedLabels);
-        _sampleIndex[key] = entry;
+        // The caller may reuse its array for the next sample: keep a copy, shared by the key and the sample.
+        var owned = (ulong[])stack.Clone();
+        var entry = new SampleEntry(owned, (long[])values.Clone(), internedLabels);
+        _sampleIndex[new SampleKey(owned, internedLabels)] = entry;
         _samples.Add(entry);
     }
 

@@ -298,7 +298,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             if (fd < 0) return false;
             if (!_buffers.ContainsKey(cpu))
             {
-                var buffer = Map(fd, throwOnRefusal);
+                RingBuffer? buffer;
+                try { buffer = Map(fd, throwOnRefusal); }
+                catch
+                {
+                    // Not in _buffers yet, so CloseAll would not close it.
+                    Close(fd);
+                    throw;
+                }
                 if (buffer is null) { Close(fd); return false; }
                 _buffers[cpu] = buffer;
             }
@@ -397,13 +404,16 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         return -1;
     }
 
+    /// <summary>Tests only: every mmap of a ring buffer fails with this errno (the locked-memory limit, EPERM).</summary>
+    internal static int? TestMmapErrno;
+
     private RingBuffer? Map(int fd, bool throwOnRefusal)
     {
         var pageSize = Environment.SystemPageSize;
         var length = (nuint)((1 + _dataPages) * pageSize);
-        var map = Mmap(null, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        var map = TestMmapErrno is null ? Mmap(null, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : (void*)-1;
         if (map != (void*)-1) return new RingBuffer(fd, (byte*)map, length, pageSize);
-        var mmapErrno = Marshal.GetLastSystemError();
+        var mmapErrno = TestMmapErrno ?? Marshal.GetLastSystemError();
         var message = $"mmap of the perf ring buffer failed (errno {mmapErrno}). " +
             "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK).";
         if (throwOnRefusal) throw new ProfilerUnavailableException(message);
