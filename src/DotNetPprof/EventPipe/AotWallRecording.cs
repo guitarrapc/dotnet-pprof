@@ -76,6 +76,13 @@ internal sealed class AotWallRecording
         }
     }
 
+    /// <summary>Ends the session and drops what it recorded: no profile is made from it.</summary>
+    public async Task AbortAsync()
+    {
+        try { await _session.StopAsync(CancellationToken.None).ConfigureAwait(false); }
+        finally { _session.Dispose(); }
+    }
+
     /// <summary>The wall profile of what <see cref="StopRecordingAsync"/> recorded.</summary>
     public ProfileBuilder Convert(string? codeDirectory = null)
     {

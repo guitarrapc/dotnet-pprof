@@ -101,12 +101,24 @@ public static class Pprof
                 $"The {string.Join(" and ", shared.Select(t => t.Kind.ToString().ToLowerInvariant()))} profiles have the same path ({shared.Key}): " +
                 "each needs its own file.", nameof(options));
 
+        // Every option is checked before the recording starts: a bad one must not leave a recording running that no
+        // Stop can reach, holding the profiler for the rest of the process (DP-APP-SAFE).
         var perfEvent = options.Event is { } e ? Native.Sampling.Linux.PerfEvents.Parse(e.Name, e.Period) : null;
+        var codeDirectory = options.CodeDirectory is { } code ? System.IO.Path.GetFullPath(code) : null;
         var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray(), cpuSampler: options.CpuSampler, perfEvent: perfEvent);
-        recording.CodeDirectory = options.CodeDirectory is { } code ? System.IO.Path.GetFullPath(code) : null;
-        var session = new PprofSession(recording, targets);
-        _current = session;
-        return session;
+        try
+        {
+            recording.CodeDirectory = codeDirectory;
+            var session = new PprofSession(recording, targets);
+            _current = session;
+            return session;
+        }
+        catch
+        {
+            // Not expected; if it happens, the recording is discarded so the next start is not refused as busy.
+            recording.Abort();
+            throw;
+        }
     }
 
     /// <summary>
