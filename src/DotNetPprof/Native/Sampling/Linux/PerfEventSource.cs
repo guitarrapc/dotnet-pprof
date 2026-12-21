@@ -460,14 +460,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         var needed = mode == PerfMode.Cpu ? 2 : 1;
         var what = mode == PerfMode.Cpu
             ? "sampling the user space of your own process"
-            : "the block (off-CPU) profile, which samples context switches in the kernel,";
+            : "the block (off-CPU) and OS wall profiles, which sample context switches in the kernel,";
         var paranoidText = ReadSmall("/proc/sys/kernel/perf_event_paranoid");
         var paranoid = int.TryParse(paranoidText, out var level) ? level : (int?)null;
         return errno switch
         {
             EACCES or EPERM when paranoid > needed => new ProfilerUnavailableException(
                 $"perf_event_open was refused (errno {errno}): kernel.perf_event_paranoid is {paranoid}, " +
-                $"and {what} needs {needed} or lower. " +
+                $"and {what} {(mode == PerfMode.Cpu ? "needs" : "need")} {needed} or lower. " +
                 $"Allow it with: sudo sysctl kernel.perf_event_paranoid={needed} (or give the process CAP_PERFMON)."),
             EACCES or EPERM => new ProfilerUnavailableException(
                 $"perf_event_open was refused (errno {errno}) although kernel.perf_event_paranoid is {paranoidText ?? "unknown"}. " +
