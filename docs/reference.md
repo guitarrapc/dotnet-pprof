@@ -113,14 +113,22 @@ Sample: [samples/NativeAotSample](../samples/NativeAotSample/Program.cs)
 
 ## Labels and comments
 
-- Labels: `thread` (thread id) and `thread_state` (Managed / External). Filter with `-tagfocus`.
-- Each profile has comments with the recording and conversion times (`dotnet-pprof timings: ...`) and the number of thread samples per state. `go tool pprof -top` shows them in its header.
+- Labels, to filter with `-tagfocus`:
+  - Profiles from the OS sampler (cpu, wall, block, event on Linux): `thread` (thread id) and `thread_name`; wall also has `thread_state` (`running` / `off-cpu`).
+  - cpu and wall from the runtime's sampler under JIT: `thread` and `thread_state` (`Managed` / `External`; the cpu profile keeps only `Managed`). The wall fallback under NativeAOT has `thread` and `thread_name`.
+  - allocs, mutex and heap have no labels.
+- Each profile has comments that say how it was recorded. Profiles from the OS sampler have the number of samples and of lost records (`dotnet-pprof native: samples=... lost=...`). EventPipe profiles have the recording and conversion times (`dotnet-pprof timings: ...`), and the runtime's sampler also the number of thread samples per state. `go tool pprof -top` shows them in its header.
 
 ## How it works
 
-1. Start an EventPipe session with `DiagnosticsClient` on the current process (or on the benchmark process), with rundown.
-2. Write the nettrace to a temporary file, and resolve stacks and symbols with TraceEvent's `TraceLog`.
-3. Convert to profile.proto with a small protobuf writer (no extra dependency).
+There are two sources, and one recording can use both:
+
+- **The OS sampler** (Linux: cpu, wall, block and event): `perf_event_open` on the process's own threads, read from ring buffers in memory. Names come from ELF symbols, and under JIT from the runtime's jitdump. See [native.md](native.md#how-it-works).
+- **EventPipe** (allocs, mutex and heap, and cpu and wall where the OS sampler cannot run):
+  1. Start an EventPipe session with `DiagnosticsClient` on the current process (or on the benchmark process), with rundown.
+  2. Write the nettrace to a temporary file, and resolve stacks and symbols with TraceEvent's `TraceLog`. (The wall fallback under NativeAOT keeps it in memory and uses dotnet-pprof's own reader.)
+
+Under JIT, OS-sampled profiles also run a small EventPipe session for the source lines of JIT code. Both sources are converted to profile.proto with a small protobuf writer (no extra dependency).
 
 ## Tested environments
 
@@ -155,5 +163,5 @@ From Windows, use `127.0.0.1` and not `localhost` to reach a Docker Desktop cont
 - **Inlined methods are guessed, without lines**: the runtime does not report inlining in stacks. When a caller's statement does not call the next frame itself and calls nothing but one method of its own module, dotnet-pprof shows that method as an inlined frame (`(inline)` in pprof), with its time but no line numbers. Inlined framework methods (for example `List.Add`) stay in their caller, and so does code inlined into a generated method without IL to read: a minimal API handler and what it calls can end up in `dynamicClass.lambda_method7`. See [the note in examples.md](examples.md#why-methodimplmethodimploptionsnoinlining-in-the-sample).
 - Source lines (`list`, source view) need the app's portable PDB next to its DLL (the SDK default), or under NativeAOT the `.dbg` file next to the binary (DWARF). Without them, profiles are function level.
 - `heap` shows where live objects were allocated, not who holds them (the retention graph); use `dotnet-gcdump` for that. `goroutine` (async stacks) is not implemented.
-- EventPipe adds overhead while recording, and the conversion uses a temporary file and memory. The OS-sampled profiles cost about 2–3% (see [benchmarks/](../benchmarks/README.md)); the EventPipe ones are not measured there yet.
-- Requires the diagnostics port (`DOTNET_EnableDiagnostics` not 0) and a writable temp directory. On macOS and Linux the runtime creates its diagnostics socket in `$TMPDIR` (or `/tmp`); the app and dotnet-pprof run in the same process, so they always agree on it.
+- EventPipe adds overhead while recording, and the conversion uses a temporary file and memory. On a web API under load, allocs, mutex and heap took up to 3% of the throughput while recording, and their stop took 0.6 to 1.1 s for a 10 s recording; the OS-sampled profiles are measured there too (see [benchmarks/](../benchmarks/README.md)).
+- Requires the diagnostics port (`DOTNET_EnableDiagnostics` not 0) and a writable temp directory. Two cases work without the port: the OS-sampled profiles under NativeAOT, and under JIT when the app starts with `DOTNET_PerfMapEnabled=1` (see [Permissions](native.md#permissions)). On macOS and Linux the runtime creates its diagnostics socket in `$TMPDIR` (or `/tmp`); the app and dotnet-pprof run in the same process, so they always agree on it.

@@ -26,7 +26,7 @@ $ go tool pprof -proto 'http://127.0.0.1:5000/debug/pprof/allocs?seconds=10'  > 
 $ go tool pprof -proto 'http://127.0.0.1:5000/debug/pprof/mutex?seconds=10'   > mutex.pb.gz
 ```
 
-The app must be busy with the work you want to measure while the profile records: start the load first (a loop of `curl`, a load tool, the test), then fetch. A profile of an idle app is all thread pool waits.
+The app must be busy with the work you want to measure while the profile records: start the load first (a loop of `curl`, a load tool, the test), then fetch. The CPU profile of an idle app is almost empty, and its wall profile is all thread pool waits.
 
 ## 2. Read it: top, then peek, then list
 
@@ -51,9 +51,11 @@ $ go tool pprof -top -hide='^(Microsoft|System\.Threading)\.' cpu.pb.gz
 | File | Sample types | Meaning |
 | --- | --- | --- |
 | `cpu` (`/profile`) | `samples`, `cpu` | Linux: every thread's CPU time sampled by the OS every 1 ms, native code and the kernel (`[kernel]`) included. Elsewhere threads running managed code (the comments say APPROXIMATE). |
+| `wall` | `samples`, `wall` | Elapsed time of the threads, running or waiting. Linux: from the OS, native threads too. Elsewhere managed threads only. |
 | `allocs` | `alloc_objects`, `alloc_space` | About one sample per 100 KB allocated during the recording. Where garbage comes from. |
 | `heap` | `inuse_space` (default), `inuse_objects`, `alloc_*` | Allocations of the recording **still alive after a full GC at its end**, with where they were allocated. Not the whole heap (unlike Go): what grows during the window. Record long enough for the leak to show (30 s). |
 | `mutex` | `contentions`, `delay` | Lock contention: how long threads waited, at the stack that waited. |
+| `block` | `contentions`, `delay` | Linux: every wait (locks, I/O, sleeps, idle threads), at the stack that left the CPU. Works under NativeAOT, where `mutex` does not. |
 
 ## 3. Things that look wrong but are not
 
@@ -62,7 +64,7 @@ $ go tool pprof -top -hide='^(Microsoft|System\.Threading)\.' cpu.pb.gz
 - **`?` or `Module!?`**: code without a name (native code, stubs). Usually small.
 - **`-list` prints no lines for a function, but it has time**: no PDB next to the DLL, or the time is in code the JIT did not map to a line (prolog, epilog, inlined code). The function's total is still right.
 - **`-list` says `could not find file`**: the profile has absolute paths from the machine that recorded it. Add `-source_path=<your checkout> -trim_path=<path prefix in the profile>`.
-- **`System.Threading.LowLevelLifoSemaphore.Wait`, `WaitHandle.Wait`** at the top of a web profile: idle thread pool threads. The app did not have enough load during the recording.
+- **`System.Threading.LowLevelLifoSemaphore.Wait`, `WaitHandle.Wait`** at the top of a `wall` or `block` profile: idle thread pool threads. They are normal there; hide them with `-ignore`. If little else shows, the app did not have enough load during the recording.
 
 ## 4. Check the fix
 
