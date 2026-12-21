@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -38,41 +39,83 @@ public static class PprofEndpoints
         }
 
         var response = ctx.Response;
-        ProfileBuilder profile;
+        var log = ctx.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("DotNetPprof");
+        // go tool pprof waits 1.5 x seconds + 5 s for the response headers, and then as long as the body takes. The
+        // headers wait for the profile, so a profile that cannot be made (refused at the start, or at the stop because
+        // records were lost) gets an error status with its reason, which go tool pprof prints. Only a stop that would
+        // run past that wait gets the headers first, as 200: a failure after that can only cut the connection.
+        var headersBy = Stopwatch.GetTimestamp() + (long)((seconds * 1.5 + 5 - HeaderMarginSeconds) * Stopwatch.Frequency);
+        var gate = new SemaphoreSlim(1, 1);
+        var answered = false;
+        using var early = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+        var earlyHeaders = SendHeadersAt(headersBy);
+
+        ProfileBuilder? profile = null;
+        Exception? error = null;
+        try { profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(seconds), ctx.RequestAborted); }
+        catch (Exception e) { error = e; }
+
+        await gate.WaitAsync(CancellationToken.None);
         try
         {
-            // Send the headers as soon as the recording runs, like Go's handler sends them before the body.
-            // go tool pprof gives up on the headers after 1.5 x seconds + 5 s; the stop and the conversion
-            // (slower on a small or busy machine) must not count against that.
-            profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(seconds), async () =>
+            answered = true;
+            early.Cancel();
+            if (profile is not null)
             {
-                response.ContentType = "application/octet-stream";
-                response.Headers.ContentDisposition = "attachment; filename=\"profile\"";
-                await response.StartAsync(ctx.RequestAborted);
-                await response.Body.FlushAsync(ctx.RequestAborted); // Kestrel holds the headers until a flush.
-            }, ctx.RequestAborted);
-        }
-        catch (ProfilerBusyException e)
-        {
-            await Error(ctx, StatusCodes.Status409Conflict, e.Message);
-            return;
-        }
-        catch (ProfilerUnavailableException e)
-        {
-            await Error(ctx, StatusCodes.Status503ServiceUnavailable, e.Message);
-            return;
-        }
-        catch (Exception e) when (response.HasStarted && !ctx.RequestAborted.IsCancellationRequested)
-        {
+                if (!response.HasStarted) SetProfileHeaders();
+                await response.Body.WriteAsync(profile.ToGzipBytes(), ctx.RequestAborted);
+                return;
+            }
+            if (error is OperationCanceledException && ctx.RequestAborted.IsCancellationRequested) return; // the client went away
+            var status = error switch
+            {
+                ProfilerBusyException => StatusCodes.Status409Conflict,
+                ProfilerUnavailableException => StatusCodes.Status503ServiceUnavailable,
+                _ => StatusCodes.Status500InternalServerError,
+            };
+            if (!response.HasStarted)
+            {
+                if (status == StatusCodes.Status500InternalServerError)
+                    log?.LogWarning("dotnet-pprof: the {Kind} profile failed: {Message}", kind, error!.Message);
+                await Error(ctx, status, error!.Message);
+                return;
+            }
             // The status is already 200: cut the connection so the client reports an error instead of reading a bad profile.
             // The client cannot be told why any more: the app's log says it.
-            ctx.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("DotNetPprof").LogError(e, "dotnet-pprof: the {Kind} profile failed: {Message}", kind, e.Message);
+            log?.LogError(error, "dotnet-pprof: the {Kind} profile failed: {Message}", kind, error!.Message);
             ctx.Abort();
-            throw;
+        }
+        finally
+        {
+            gate.Release();
+            try { await earlyHeaders; }
+            catch (Exception) { /* not needed any more, or the client went away */ }
         }
 
-        await response.Body.WriteAsync(profile.ToGzipBytes(), ctx.RequestAborted);
+        void SetProfileHeaders()
+        {
+            response.ContentType = "application/octet-stream";
+            response.Headers.ContentDisposition = "attachment; filename=\"profile\"";
+        }
+
+        async Task SendHeadersAt(long timestamp)
+        {
+            var wait = TimeSpan.FromSeconds((timestamp - Stopwatch.GetTimestamp()) / (double)Stopwatch.Frequency);
+            if (wait > TimeSpan.Zero) await Task.Delay(wait, early.Token);
+            await gate.WaitAsync(early.Token);
+            try
+            {
+                if (answered) return;
+                SetProfileHeaders();
+                await response.StartAsync(ctx.RequestAborted);
+                await response.Body.FlushAsync(ctx.RequestAborted); // Kestrel holds the headers until a flush.
+            }
+            finally { gate.Release(); }
+        }
     }
+
+    /// <summary>The headers go out this long before go tool pprof would stop waiting for them.</summary>
+    private const double HeaderMarginSeconds = 1;
 
     /// <summary>
     /// An error the way Go's net/http/pprof writes it: plain text with the X-Go-Pprof header,

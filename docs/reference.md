@@ -49,7 +49,7 @@ go tool pprof -http=: http://127.0.0.1:5199/debug/pprof/profile?seconds=30
 
 Only one profile runs at a time. A second request gets 409. When the diagnostics port is not available, the endpoints return 503 with the reason. Errors are plain text with the `X-Go-Pprof` header, like Go's, so `go tool pprof` prints the reason (`server response: 409 Conflict - profiling is already in use`).
 
-The response headers are sent as soon as the recording starts, like Go's handler. `go tool pprof` waits at most 1.5 x `seconds` + 5 s for the headers, so the stop and the conversion, slower on a small or busy machine, do not make it time out.
+The response headers wait for the profile. A profile that cannot be made then gets an error status with its reason, which `go tool pprof` prints. That covers a profile refused at the start (`409` busy, `503` unavailable) and one refused at the stop (`500`, for example a block profile whose records the kernel dropped). `go tool pprof` waits at most 1.5 x `seconds` + 5 s for the headers, and then as long as the body takes (measured with Go 1.24). Only a stop that would run past that wait gets the headers first, 1 s before the limit, as `200`. A failure after that can only cut the connection, and the reason is in the app's log.
 
 Sample: [samples/SampleApp](../samples/SampleApp/Program.cs)
 

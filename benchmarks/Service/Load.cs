@@ -20,6 +20,9 @@ internal static class Load
 {
     private sealed record Scenario(string Name, string? Endpoint);
 
+    private static string? _save;
+    private static int _saved;
+
     private sealed record Run(
         string Scenario, double Rps, double P50, double P99, double P999, double StopMs, double StopP99, double StopMax,
         double CpuUsPerRequest, double PeakRssMb, double TempMb, double ProfileKb, int Errors, double ExtraGcPauseMs);
@@ -32,6 +35,9 @@ internal static class Load
         var idleThreads = int.Parse(Arg(args, "--idle-threads") ?? "200");
         var clients = int.Parse(Arg(args, "--clients") ?? "32");
         var rateArg = Arg(args, "--rate") ?? "auto";
+        // --save <dir>: keep each profile, to read its header (go tool pprof -comments: samples, lost records).
+        _save = Arg(args, "--save");
+        if (_save is not null) Directory.CreateDirectory(_save);
         var aot = !server.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
         var all = new List<Scenario>
         {
@@ -133,10 +139,14 @@ internal static class Load
             marks.Done = Stopwatch.GetTimestamp();
             return;
         }
-        using var response = await http.GetAsync($"/debug/pprof/{scenario.Endpoint}?seconds={seconds}", HttpCompletionOption.ResponseHeadersRead);
-        // The endpoint sends its headers once the recording runs.
+        // The endpoint starts recording when the request arrives, and answers when the profile is made (its headers
+        // come early only for a stop that would outlast go tool pprof's wait for them).
         marks.Recording = Stopwatch.GetTimestamp();
         marks.Recorded = marks.Recording + seconds * Stopwatch.Frequency;
+        var request = http.GetAsync($"/debug/pprof/{scenario.Endpoint}?seconds={seconds}", HttpCompletionOption.ResponseHeadersRead);
+        var during = onRecording?.Invoke() ?? Task.CompletedTask;
+        using var response = await request;
+        await during;
         if (!response.IsSuccessStatusCode)
         {
             Console.Error.WriteLine($"  {scenario.Name}: {(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");
@@ -145,8 +155,12 @@ internal static class Load
             return;
         }
         var body = response.Content.ReadAsByteArrayAsync();
-        if (onRecording is not null) await onRecording();
-        try { marks.ProfileBytes = (await body).Length; }
+        try
+        {
+            var bytes = await body;
+            marks.ProfileBytes = bytes.Length;
+            if (_save is not null) await File.WriteAllBytesAsync(Path.Combine(_save, $"{scenario.Name}-{Interlocked.Increment(ref _saved)}.pb.gz"), bytes);
+        }
         catch (HttpRequestException e)
         {
             Console.Error.WriteLine($"  {scenario.Name} ({(onRecording is null ? "latency" : "throughput")} run): {e.Message} {e.InnerException?.GetType().Name}: {e.InnerException?.Message}");
