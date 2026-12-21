@@ -122,25 +122,19 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             logger.WriteLineError(error);
     }
 
-    // The benchmarks of this run whose file name is shared with another job's (several jobs or runtimes compared):
-    // their file names get the job, so one does not overwrite the other.
-    private readonly HashSet<BenchmarkCase> _withJob = [];
+    // The file name of each benchmark of this run, unique within the run (see BenchmarkFileNames).
+    private readonly Dictionary<BenchmarkCase, string> _names = [];
 
     public IEnumerable<ValidationError> Validate(ValidationParameters validationParameters)
     {
-        foreach (var group in validationParameters.Benchmarks.GroupBy(b => BaseName(b), StringComparer.OrdinalIgnoreCase))
-            if (group.Select(b => b.Job.ResolvedId).Distinct().Count() > 1)
-                foreach (var b in group) _withJob.Add(b);
+        var benchmarks = validationParameters.Benchmarks.ToArray();
+        var names = BenchmarkFileNames.Assign(benchmarks.Select(b => new BenchmarkFileNames.Case(BaseName(b), b.Job.ResolvedId, Identity(b))).ToArray());
+        for (var i = 0; i < benchmarks.Length; i++) _names[benchmarks[i]] = names[i];
         return [];
     }
 
-    private string FileName(BenchmarkCase benchmarkCase)
-    {
-        var name = BaseName(benchmarkCase);
-        if (_withJob.Contains(benchmarkCase)) name += "-" + benchmarkCase.Job.ResolvedId;
-        var invalid = Path.GetInvalidFileNameChars();
-        return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
-    }
+    private string FileName(BenchmarkCase benchmarkCase) =>
+        _names.TryGetValue(benchmarkCase, out var name) ? name : BenchmarkFileNames.Sanitize(BaseName(benchmarkCase));
 
     private static string BaseName(BenchmarkCase benchmarkCase)
     {
@@ -149,4 +143,8 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             name += "-" + benchmarkCase.Parameters.FolderInfo;
         return name;
     }
+
+    // What tells two benchmarks apart: the full type name (namespace, nesting), the method, the parameters, the job.
+    private static string Identity(BenchmarkCase benchmarkCase) =>
+        $"{benchmarkCase.Descriptor.Type.FullName}.{benchmarkCase.Descriptor.WorkloadMethod.Name}({benchmarkCase.Parameters.DisplayInfo})@{benchmarkCase.Job.ResolvedId}";
 }

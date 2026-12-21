@@ -94,7 +94,7 @@ internal sealed class EventPipeRecording
         }
     }
 
-    /// <summary>Tests only: replaces <see cref="ProfileConverter.Convert"/>, to make one kind fail.</summary>
+    /// <summary>Tests only: replaces ProfileConverter.Convert, to make one kind fail.</summary>
     internal static Func<ProfileKind, TraceLog, SourceLines, ProfileBuilder>? ConvertHook;
 
     /// <summary>The source lines of the JIT code seen in the trace, set by <see cref="StopAsync"/>.</summary>

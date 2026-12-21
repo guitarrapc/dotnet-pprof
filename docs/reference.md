@@ -77,7 +77,7 @@ go tool pprof -http=: BenchmarkDotNet.Artifacts/pprof/StringBuild.Concat-N-1000.
 go tool pprof -diff_base Concat.allocs.pb.gz Builder.allocs.pb.gz   # compare two benchmarks
 ```
 
-- The files go to `BenchmarkDotNet.Artifacts/pprof/{Type}.{Method}-{Params}.{kind}.pb.gz`. When the same benchmark runs in several jobs (runtimes, configurations), the job id is added: `{Type}.{Method}-{Params}-{Job}.{kind}.pb.gz`. At the end of the run, the `go tool pprof` command for each file is printed.
+- The files go to `BenchmarkDotNet.Artifacts/pprof/{Type}.{Method}-{Params}.{kind}.pb.gz`. When the same benchmark runs in several jobs (runtimes, configurations), the job id is added: `{Type}.{Method}-{Params}-{Job}.{kind}.pb.gz`. When two benchmarks would still share a name (the same class name in two namespaces, or names that differ only in case or in characters a file name cannot hold), the later one gets a short hash of its full name: `{Type}.{Method}-1767aa98.{kind}.pb.gz`. The hash is the same on every run, so `-diff_base` against an earlier run still finds it. At the end of the run, the `go tool pprof` command for each file is printed.
 - Only the actual workload iterations are recorded. JIT, pilot and warmup are not.
 - Profiling uses an extra run (`RunMode.ExtraRun`), so the measured results do not include the EventPipe overhead.
 - Values are totals over all actual iterations, not per operation (Go's `-memprofile` also gives totals).
