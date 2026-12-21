@@ -8,33 +8,100 @@ using Microsoft.Extensions.Logging;
 
 namespace DotNetPprof;
 
+/// <summary>The profiles <see cref="PprofEndpoints.MapPprof(IEndpointRouteBuilder, Action{PprofEndpointOptions}, string)"/> serves.</summary>
+[Flags]
+public enum PprofEndpointProfiles
+{
+    None = 0,
+    /// <summary><c>/profile</c> (also <c>?mode=wall</c> when <see cref="Wall"/> is on).</summary>
+    Cpu = 1,
+    /// <summary><c>/wall</c>.</summary>
+    Wall = 2,
+    /// <summary><c>/allocs</c>.</summary>
+    Allocs = 4,
+    /// <summary><c>/mutex</c>.</summary>
+    Mutex = 8,
+    /// <summary><c>/heap</c>. It ends with a full, blocking GC of the whole heap.</summary>
+    Heap = 16,
+    /// <summary><c>/block</c>.</summary>
+    Block = 32,
+    All = Cpu | Wall | Allocs | Mutex | Heap | Block,
+}
+
+/// <summary>What the pprof endpoints may cost the app: how long one recording may run, and which profiles they serve.</summary>
+public sealed class PprofEndpointOptions
+{
+    /// <summary>
+    /// The longest recording a request may ask for (<c>?seconds=</c>), from 1 s to 600 s (the default). A longer
+    /// request gets 400 with the limit. A profile's default length (30 s, 10 s) is cut to it.
+    /// </summary>
+    public TimeSpan MaxDuration { get; set; } = TimeSpan.FromSeconds(PprofEndpoints.MaxSeconds);
+
+    /// <summary>The profiles served (all by default). The others are not mapped (404) and not on the index page.</summary>
+    public PprofEndpointProfiles Profiles { get; set; } = PprofEndpointProfiles.All;
+}
+
 public static class PprofEndpoints
 {
+    internal const int MaxSeconds = 600;
+
     /// <summary>
     /// Maps Go-style pprof endpoints, so <c>go tool pprof http://host/debug/pprof/profile</c> works.
     /// These endpoints expose internals of the process: protect them (RequireAuthorization, a separate port, ...).
     /// </summary>
     public static RouteGroupBuilder MapPprof(this IEndpointRouteBuilder endpoints, string prefix = "/debug/pprof")
-    {
-        var group = endpoints.MapGroup(prefix);
+        => endpoints.MapPprof(_ => { }, prefix);
 
-        group.MapGet("/", () => Results.Content(IndexHtml, "text/html; charset=utf-8"));
-        group.MapGet("/profile", (HttpContext ctx, int? seconds, string? mode) =>
-            Collect(ctx, string.Equals(mode, "wall", StringComparison.OrdinalIgnoreCase) ? ProfileKind.Wall : ProfileKind.Cpu, seconds ?? 30));
-        group.MapGet("/wall", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Wall, seconds ?? 30));
-        group.MapGet("/allocs", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Allocs, seconds ?? 10));
-        group.MapGet("/mutex", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Mutex, seconds ?? 10));
-        group.MapGet("/heap", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Heap, seconds ?? 30));
-        group.MapGet("/block", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Block, seconds ?? 10));
+    /// <summary>
+    /// <see cref="MapPprof(IEndpointRouteBuilder, string)"/> with limits on what a request may cost the app:
+    /// <code>
+    /// app.MapPprof(o =>
+    /// {
+    ///     o.MaxDuration = TimeSpan.FromSeconds(30);
+    ///     o.Profiles = PprofEndpointProfiles.All &amp; ~PprofEndpointProfiles.Heap; // no full GC on request
+    /// });
+    /// </code>
+    /// </summary>
+    public static RouteGroupBuilder MapPprof(this IEndpointRouteBuilder endpoints, Action<PprofEndpointOptions> configure, string prefix = "/debug/pprof")
+    {
+        var options = new PprofEndpointOptions();
+        configure(options);
+        if (options.MaxDuration < TimeSpan.FromSeconds(1) || options.MaxDuration > TimeSpan.FromSeconds(MaxSeconds))
+            throw new ArgumentOutOfRangeException(nameof(configure), options.MaxDuration, $"MaxDuration must be between 1 s and {MaxSeconds} s.");
+        var max = (int)options.MaxDuration.TotalSeconds;
+        var on = options.Profiles;
+        int Default(int seconds) => Math.Min(seconds, max);
+
+        var group = endpoints.MapGroup(prefix);
+        var index = IndexHtml(on, max);
+        group.MapGet("/", () => Results.Content(index, "text/html; charset=utf-8"));
+        if (on.HasFlag(PprofEndpointProfiles.Cpu))
+            group.MapGet("/profile", (HttpContext ctx, int? seconds, string? mode) =>
+                string.Equals(mode, "wall", StringComparison.OrdinalIgnoreCase)
+                    ? on.HasFlag(PprofEndpointProfiles.Wall)
+                        ? Collect(ctx, ProfileKind.Wall, seconds ?? Default(30), max)
+                        : Error(ctx, StatusCodes.Status404NotFound, "the wall profile is not served here (PprofEndpointOptions.Profiles)")
+                    : Collect(ctx, ProfileKind.Cpu, seconds ?? Default(30), max));
+        if (on.HasFlag(PprofEndpointProfiles.Wall))
+            group.MapGet("/wall", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Wall, seconds ?? Default(30), max));
+        if (on.HasFlag(PprofEndpointProfiles.Allocs))
+            group.MapGet("/allocs", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Allocs, seconds ?? Default(10), max));
+        if (on.HasFlag(PprofEndpointProfiles.Mutex))
+            group.MapGet("/mutex", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Mutex, seconds ?? Default(10), max));
+        if (on.HasFlag(PprofEndpointProfiles.Heap))
+            group.MapGet("/heap", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Heap, seconds ?? Default(30), max));
+        if (on.HasFlag(PprofEndpointProfiles.Block))
+            group.MapGet("/block", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Block, seconds ?? Default(10), max));
 
         return group;
     }
 
-    private static async Task Collect(HttpContext ctx, ProfileKind kind, int seconds)
+    private static async Task Collect(HttpContext ctx, ProfileKind kind, int seconds, int maxSeconds)
     {
-        if (seconds is < 1 or > 600)
+        if (seconds < 1 || seconds > maxSeconds)
         {
-            await Error(ctx, StatusCodes.Status400BadRequest, "seconds must be between 1 and 600");
+            // Like Go's net/http/pprof for a duration over the server's WriteTimeout: 400 with the limit.
+            await Error(ctx, StatusCodes.Status400BadRequest, $"seconds must be between 1 and {maxSeconds}");
             return;
         }
 
@@ -154,19 +221,35 @@ public static class PprofEndpoints
         return ctx.Response.WriteAsync(message + "\n", ctx.RequestAborted);
     }
 
-    private const string IndexHtml = """
-        <!DOCTYPE html>
-        <html><head><title>/debug/pprof</title></head><body>
-        <h1>/debug/pprof (.NET)</h1>
-        <table>
-        <tr><td><a href="profile?seconds=30">profile</a></td><td>CPU (Linux: every thread, all code; elsewhere threads running managed code), seconds=30</td></tr>
-        <tr><td><a href="wall?seconds=30">wall</a></td><td>Wall clock (all managed threads, also waiting), seconds=30</td></tr>
-        <tr><td><a href="allocs?seconds=10">allocs</a></td><td>Allocations (randomized sampling, estimated objects and bytes), seconds=10</td></tr>
-        <tr><td><a href="mutex?seconds=10">mutex</a></td><td>Lock contention, seconds=10</td></tr>
-        <tr><td><a href="heap?seconds=30">heap</a></td><td>Live heap: sampled allocations of the last seconds still alive after a full GC, seconds=30</td></tr>
-        <tr><td><a href="block?seconds=10">block</a></td><td>Off-CPU: where threads block and for how long (Linux perf_event), seconds=10</td></tr>
-        </table>
-        <p>Use: <code>go tool pprof -http=: http://HOST/debug/pprof/profile?seconds=30</code></p>
-        </body></html>
-        """;
+    private static readonly (PprofEndpointProfiles Profile, string Path, int Seconds, string Description)[] IndexRows =
+    [
+        (PprofEndpointProfiles.Cpu, "profile", 30, "CPU (Linux: every thread, all code; elsewhere threads running managed code)"),
+        (PprofEndpointProfiles.Wall, "wall", 30, "Wall clock (all managed threads, also waiting)"),
+        (PprofEndpointProfiles.Allocs, "allocs", 10, "Allocations (randomized sampling, estimated objects and bytes)"),
+        (PprofEndpointProfiles.Mutex, "mutex", 10, "Lock contention"),
+        (PprofEndpointProfiles.Heap, "heap", 30, "Live heap: sampled allocations of the last seconds still alive after a full GC"),
+        (PprofEndpointProfiles.Block, "block", 10, "Off-CPU: where threads block and for how long (Linux perf_event)"),
+    ];
+
+    private static string IndexHtml(PprofEndpointProfiles on, int maxSeconds)
+    {
+        var rows = string.Concat(IndexRows.Where(r => on.HasFlag(r.Profile)).Select(r =>
+        {
+            var seconds = Math.Min(r.Seconds, maxSeconds);
+            return $"""<tr><td><a href="{r.Path}?seconds={seconds}">{r.Path}</a></td><td>{r.Description}, seconds={seconds}</td></tr>""" + "\n";
+        }));
+        var example = IndexRows.FirstOrDefault(r => on.HasFlag(r.Profile));
+        var use = example.Path is null ? "" :
+            $"<p>Use: <code>go tool pprof -http=: http://HOST/debug/pprof/{example.Path}?seconds={Math.Min(example.Seconds, maxSeconds)}</code></p>";
+        return $"""
+            <!DOCTYPE html>
+            <html><head><title>/debug/pprof</title></head><body>
+            <h1>/debug/pprof (.NET)</h1>
+            <table>
+            {rows}</table>
+            <p>At most seconds={maxSeconds}.</p>
+            {use}
+            </body></html>
+            """;
+    }
 }
