@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Tracing;
+using DotNetPprof.EventPipe;
 using DotNetPprof.Proto;
 using Microsoft.Diagnostics.NETCore.Client;
 using Microsoft.Diagnostics.Tracing.Etlx;
@@ -74,7 +75,7 @@ internal sealed class EventPipeRecording
             try
             {
                 session = new DiagnosticsClient(pid)
-                    .StartEventPipeSession(Providers(kinds), requestRundown: true, circularBufferMB: 256);
+                    .StartEventPipeSession(Providers(kinds), requestRundown: true, circularBufferMB: TestBufferMB ?? 256);
             }
             catch (ServerNotAvailableException e)
             {
@@ -96,6 +97,9 @@ internal sealed class EventPipeRecording
 
     /// <summary>Tests only: replaces ProfileConverter.Convert, to make one kind fail.</summary>
     internal static Func<ProfileKind, TraceLog, SourceLines, ProfileBuilder>? ConvertHook;
+
+    /// <summary>Tests only: the size of the runtime's event buffer, to make it drop events.</summary>
+    internal static int? TestBufferMB;
 
     /// <summary>The source lines of the JIT code seen in the trace, set by <see cref="StopAsync"/>.</summary>
     public SourceLines? Lines { get; private set; }
@@ -180,6 +184,7 @@ internal sealed class EventPipeRecording
                     try { result[kind] = (ConvertHook ?? ProfileConverter.Convert)(kind, log, lines); }
                     catch (Exception e) { errors[kind] = e; }
                 }
+                var loss = EventPipeLoss.Read(_nettrace);
                 var tConverted = _sw.Elapsed;
 
                 // Timings make the cost of a profile visible to whoever reads it (the pprof header).
@@ -187,8 +192,10 @@ internal sealed class EventPipeRecording
                     $"dotnet-pprof timings: start={_startCost.TotalMilliseconds:0}ms record={tRecorded.TotalMilliseconds:0}ms " +
                     $"(stop={(tRecorded - stopBegin).TotalMilliseconds:0}ms) etlx={(tEtlx - tRecorded).TotalMilliseconds:0}ms " +
                     $"convert={(tConverted - tEtlx).TotalMilliseconds:0}ms nettrace={nettraceBytes / 1024}KB events={log.EventCount}";
-                foreach (var b in result.Values)
+                foreach (var (kind, b) in result)
                 {
+                    loss.AddTo(b, kind);
+                    loss.AddNamesTo(b);
                     b.SetTime(_start, elapsed);
                     b.AddComment(timings);
                     if (degraded)

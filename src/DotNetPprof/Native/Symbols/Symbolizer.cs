@@ -24,8 +24,9 @@ internal sealed class CodeMapping
 /// in memory as it was: its code can be saved for <c>-disasm</c>. 0 otherwise.
 /// </param>
 /// <param name="CodeEnd">The end of that function (exclusive).</param>
+/// <param name="Unnamed">No symbol was found: <paramref name="Function"/> is the mapping's label or the address.</param>
 internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName, bool Osr = false,
-    string? SourceFile = null, int SourceLine = 0, ulong CodeStart = 0, ulong CodeEnd = 0);
+    string? SourceFile = null, int SourceLine = 0, ulong CodeStart = 0, ulong CodeEnd = 0, bool Unnamed = false);
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses

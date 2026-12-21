@@ -210,7 +210,8 @@ internal static class ProfileConverter
             var address = frame.CodeAddress;
             var module = address.ModuleName ?? "";
             var name = address.FullMethodName;
-            if (string.IsNullOrEmpty(name))
+            var unnamed = string.IsNullOrEmpty(name);
+            if (unnamed)
                 name = string.IsNullOrEmpty(module) ? "?" : $"{module}!?";
 
             // Drop the frames that only fire the event (e.g. NativeRuntimeEventSource.ContentionStart):
@@ -218,6 +219,7 @@ internal static class ProfileConverter
             if (atLeaf && name.StartsWith("System.Diagnostics.Tracing.NativeRuntimeEventSource.", StringComparison.Ordinal))
                 continue;
             atLeaf = false;
+            b.Names.Count(unnamed ? name : null);
 
             var shortName = ShortName(name);
             var f = lines.Get(address, caller: !first, callee);

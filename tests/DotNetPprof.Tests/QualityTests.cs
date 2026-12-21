@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using DotNetPprof.EventPipe;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
@@ -71,7 +72,7 @@ public sealed class QualityTests : IDisposable
     }
 
     [Fact]
-    public void RuntimeSamplerDoesNotMeasureLoss()
+    public void RuntimeSamplerMeasuresItsLoss()
     {
         var path = Path.Combine(_dir, "cpu.pb.gz");
         var session = Pprof.Start(new PprofOptions { Cpu = path, CpuSampler = CpuSampler.Runtime });
@@ -81,7 +82,7 @@ public sealed class QualityTests : IDisposable
         var quality = Assert.IsType<RecordingQuality>(output.Quality);
         Assert.Equal(ProfileSource.Runtime, quality.Source);
         Assert.True(quality.Samples > 0);
-        Assert.Null(quality.LossRatio); // not measured, which is not "nothing lost"
+        Assert.Equal(0, quality.LossRatio); // measured: nothing was dropped
         // Asked for: an approximation by choice, not a fallback.
         Assert.Equal(QualityLevel.Ok, quality.Level);
     }
@@ -268,6 +269,96 @@ public sealed class QualityTests : IDisposable
         var cpu = new SampleSet { PeriodNanos = 1_000_000, Records = 1 };
         cpu.Add(1, [SampleSet.KernelFrame]);
         Assert.Equal(QualityLevel.Ok, Converted((cpu, null)).Level);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DroppedEventsDegradeRuntimeProfiles(bool dropped)
+    {
+        PprofResult result;
+        EventPipeRecording.TestBufferMB = dropped ? 1 : null;
+        try
+        {
+            var session = Pprof.Start(new PprofOptions
+            {
+                Allocs = Path.Combine(_dir, "allocs.pb.gz"), Mutex = Path.Combine(_dir, "mutex.pb.gz"), Heap = Path.Combine(_dir, "heap.pb.gz"),
+            });
+            // Each writing thread needs a buffer of its own, and 1 MB holds only a few: the events of the others are dropped.
+            using var together = new Barrier(48);
+            var threads = Enumerable.Range(0, together.ParticipantCount).Select(_ => new Thread(() =>
+            {
+                together.SignalAndWait();
+                for (var i = 0; i < 100; i++) GC.KeepAlive(new byte[200_000]);
+                together.SignalAndWait();
+            })).ToArray();
+            foreach (var t in threads) t.Start();
+            foreach (var t in threads) t.Join();
+            result = session.Stop();
+        }
+        finally { EventPipeRecording.TestBufferMB = null; }
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(3, result.Outputs.Count);
+        foreach (var output in result.Outputs)
+        {
+            var quality = output.Quality!;
+            AssertCommentsHaveIssues(output);
+            if (!dropped)
+            {
+                Assert.Equal(0, quality.LossRatio);
+                Assert.Equal(QualityLevel.Ok, quality.Level);
+                Assert.True(quality.UnnamedRatio is null or < 0.01, $"{output.Kind}: {quality}");
+                continue;
+            }
+            Assert.Equal(QualityLevel.Degraded, quality.Level);
+            Assert.InRange(quality.LossRatio!.Value, 0.01, 0.999);
+            Assert.True(Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.RecordsLost).Degrades);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(500)]
+    public void MissingNamesDegradeOnlyWhenTheirEventsWereDropped(int droppedNames)
+    {
+        var b = new Proto.ProfileBuilder().WithQuality(ProfileSource.Runtime);
+        for (var i = 0; i < 3; i++) b.Names.Count(null);
+        b.Names.Count("?");
+        var loss = new EventPipeLoss(100, 0, droppedNames, Complete: true);
+        loss.AddTo(b, ProfileKind.Allocs);
+        loss.AddNamesTo(b);
+
+        var quality = b.Quality!;
+        Assert.Equal(0.25, quality.UnnamedRatio);
+        Assert.Equal(0, quality.LossRatio); // no sample is missing
+        Assert.Equal(droppedNames > 0, Assert.Single(quality.Issues).Degrades);
+        Assert.Equal(droppedNames > 0 ? QualityLevel.Degraded : QualityLevel.Ok, quality.Level);
+    }
+
+    [Fact]
+    public void FramesWithoutASymbolAreCountedNotDegrading()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "the OS sampler is Linux only");
+        var cpu = new SampleSet { PeriodNanos = 1_000_000, Records = 4 };
+        cpu.Add(1, [SampleSet.KernelFrame]); // a marker, no frame that could have a name
+        for (var i = 0; i < 3; i++) cpu.Add(1, [0x10, 0x20]); // in no mapping
+        var quality = Converted((cpu, null));
+        Assert.Equal(1, quality.UnnamedRatio);
+        Assert.Equal(QualityLevel.Ok, quality.Level);
+        Assert.Contains("unknown addresses", Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.NamesMissing).Message);
+
+        var marker = new SampleSet { PeriodNanos = 1_000_000, Records = 1 };
+        marker.Add(1, [SampleSet.KernelFrame]);
+        Assert.Null(Converted((marker, null)).UnnamedRatio);
+    }
+
+    [Fact]
+    public void LossIsUnknownWithoutTheEndOfTheTrace()
+    {
+        Assert.Equal(0, new EventPipeLoss(100, 0, 0, Complete: true).Ratio);
+        Assert.Null(new EventPipeLoss(100, 0, 0, Complete: false).Ratio);
+        Assert.Equal(0.2, new EventPipeLoss(80, 20, 0, Complete: false).Ratio);
     }
 
     [Fact]

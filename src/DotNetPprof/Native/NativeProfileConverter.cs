@@ -136,7 +136,13 @@ internal static class NativeProfileConverter
         {
             var ids = new ulong[stack.Length];
             for (var i = 0; i < stack.Length; i++)
+            {
                 ids[i] = LocationOf(stack[i], i > 0, i > 0 ? frames[(stack[i - 1], i > 1, epoch)].Function : null, epoch);
+                // Not the marker frames ([truncated], [kernel]): they say what is known, or have an issue of their own.
+                if (stack[i] is SampleSet.KernelFrame or SampleSet.TruncatedFrame or SampleSet.UnsampledKernelFrame) continue;
+                var frame = frames[(stack[i], i > 0, epoch)];
+                b.Names.Count(!frame.Unnamed ? null : frame.Mapping is null ? "unknown addresses" : frame.Function, count);
+            }
             var labels = new List<(string Key, string? Str, long Num)> { ("thread", null, tid) };
             if (ThreadName(tid) is { } name) labels.Add(("thread_name", name, 0));
             if (state is not null) labels.Add(("thread_state", state, 0));
@@ -178,6 +184,8 @@ internal static class NativeProfileConverter
                 $"this process may not read its own memory (process_vm_readv: {(errno == 1 ? "EPERM" : "errno " + errno)}; a seccomp profile or a sandbox " +
                 "refuses it): no machine code is saved for -disasm, and callers that the frame-pointer walk skips are not put back. " +
                 "Allow process_vm_readv for the app (Docker: a seccomp profile that permits it) to have them", degrades: false, Prefix);
+        b.Names.AddTo(b, "they show as their library or memory area, because it has no symbols for them (native libraries: install their debug symbols; " +
+            "generated code: name it with NativeCode.Register)", degrades: false, Prefix);
         foreach (var note in symbols.Notes) b.AddComment(Prefix + note);
         foreach (var note in parts.SelectMany(p => p.Samples.Notes).DistinctBy(n => n.Message).Take(10)) b.AddIssue(note, Prefix);
         return b;

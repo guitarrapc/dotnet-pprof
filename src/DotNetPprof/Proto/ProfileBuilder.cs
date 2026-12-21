@@ -64,6 +64,9 @@ public sealed class ProfileBuilder
     /// <summary>Stacks cut at the runtime's depth limit (EventPipe profiles).</summary>
     internal long TruncatedStacks { get; set; }
 
+    /// <summary>The frames of the profile's stacks, one per frame and sample, and which code had no name for them.</summary>
+    internal FrameNames Names { get; } = new();
+
     /// <summary>Starts the quality record of a profile dotnet-pprof makes.</summary>
     internal ProfileBuilder WithQuality(ProfileSource source)
     {

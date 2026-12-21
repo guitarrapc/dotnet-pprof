@@ -51,7 +51,7 @@ public class NettraceTests
         var ours = new List<(int EventId, long Thread, string Payload)>();
         var ourStacks = new List<(long Thread, string Stack)>();
         var reader = new NettraceReader();
-        reader.Read(bytes, (in TraceEventRecord e) =>
+        reader.Read(new MemoryStream(bytes), (in TraceEventRecord e) =>
         {
             ours.Add((e.Metadata.EventId, e.ThreadId, Convert.ToHexString(e.Payload)));
             if (e.Metadata.Provider == "Microsoft-DotNETCore-SampleProfiler" && !e.Stack.IsEmpty)
@@ -59,6 +59,8 @@ public class NettraceTests
         });
         Assert.Equal(Environment.ProcessId, reader.ProcessId);
         Assert.True(reader.QpcFrequency > 0);
+        Assert.True(reader.Complete);
+        Assert.Equal(0, reader.LostEvents);
 
         var path = Path.Combine(Path.GetTempPath(), $"dotnet-pprof-test-{Guid.NewGuid():N}.nettrace");
         File.WriteAllBytes(path, bytes);
@@ -95,10 +97,163 @@ public class NettraceTests
         finally { File.Delete(path); }
     }
 
+    [EventSource(Name = "DotNetPprof-Tests-Loss")]
+    private sealed class LossSource : EventSource
+    {
+        [Event(1)]
+        public void Numbered(int number, string padding) => WriteEvent(1, number, padding);
+    }
+
+    /// <summary>
+    /// The independent count: every event written by a thread is either in the trace or counted as lost.
+    /// A thread that never got a buffer is not in the trace at all, so its events are not counted.
+    /// </summary>
+    [Fact]
+    public async Task Lost_and_read_events_add_up_to_the_written_ones()
+    {
+        const int Threads = 32, PerThread = 2000;
+        using var source = new LossSource();
+        using var session = new DiagnosticsClient(Environment.ProcessId).StartEventPipeSession(
+            [new EventPipeProvider("DotNetPprof-Tests-Loss", EventLevel.Informational)], requestRundown: false, circularBufferMB: 1);
+        using var trace = new MemoryStream();
+        var copy = session.EventStream.CopyToAsync(trace, TestContext.Current.CancellationToken);
+        Assert.True(SpinWait.SpinUntil(source.IsEnabled, TimeSpan.FromSeconds(10)));
+        var padding = new string('x', 200);
+        var threads = Enumerable.Range(0, Threads).Select(_ => new Thread(() =>
+        {
+            for (var i = 0; i < PerThread; i++) source.Numbered(i, padding);
+        })).ToArray();
+        foreach (var t in threads) t.Start();
+        foreach (var t in threads) t.Join();
+        await session.StopAsync(TestContext.Current.CancellationToken);
+        await copy;
+
+        var read = 0;
+        var seen = new HashSet<long>();
+        var reader = new NettraceReader();
+        trace.Position = 0;
+        reader.Read(trace, (in TraceEventRecord e) => { if (e.Metadata is { Provider: "DotNetPprof-Tests-Loss", EventId: 1 }) { read++; seen.Add(e.ThreadId); } });
+        Assert.True(reader.LostEvents > 0, "nothing was dropped: the test says nothing");
+        // The source's manifest is an event too, and can be dropped like the others.
+        Assert.InRange(read + reader.LostEvents, seen.Count * PerThread, seen.Count * PerThread + 5);
+    }
+
+    [Fact]
+    public void Counts_gaps_in_the_sequence_numbers()
+    {
+        var reader = new NettraceReader();
+        reader.Read(new MemoryStream(Trace(end: true,
+            Events((1, 1, 1), (1, 1, 2), (1, 1, 5)), // 2 dropped
+            Events((1, 2, 4)),                       // a new thread counts from 1: 3 dropped
+            Events((1, 1, 1), (1, 1, 2)),            // the id of thread 1 given to a new one: nothing dropped
+            SequencePoint((1, 4), (2, 4), (3, 6)),   // 2 dropped at the end of thread 1, and all 6 of thread 3
+            Events((2, 1, 5), (2, 1, 8)),            // the rundown: 2 dropped
+            SequencePoint((1, 9)))), null);          // and 1 more
+        Assert.Equal(13, reader.LostEvents);
+        Assert.Equal(3, reader.LostRundownEvents);
+        Assert.Equal(8, reader.EventCount);
+        Assert.Equal(2, reader.RundownEventCount);
+        Assert.True(reader.Complete);
+    }
+
+    [Fact]
+    public void A_trace_cut_off_is_not_complete()
+    {
+        var bytes = Trace(end: false, Events((1, 1, 1), (1, 1, 3)));
+        var reader = new NettraceReader();
+        reader.Read(new MemoryStream(bytes), null);
+        Assert.False(reader.Complete);
+        Assert.Equal(1, reader.LostEvents);
+        // In the middle of a block.
+        Assert.Throws<InvalidDataException>(() => new NettraceReader().Read(new MemoryStream(bytes[..^10]), null));
+    }
+
+    /// <summary>A trace of the blocks given, with metadata 1 (a runtime event) and 2 (a rundown event).</summary>
+    private static byte[] Trace(bool end, params (string Name, byte[] Block)[] blocks)
+    {
+        var file = new MemoryStream();
+        var w = new BinaryWriter(file);
+        w.Write("Nettrace"u8);
+        w.Write(20);
+        w.Write("!FastSerialization.1"u8);
+        foreach (var (name, block) in blocks.Prepend(("MetadataBlock", Block(
+            (0, 0, 0, Metadata(1, "Microsoft-Windows-DotNETRuntime")), (0, 0, 0, Metadata(2, "Microsoft-Windows-DotNETRuntimeRundown"))))))
+        {
+            w.Write([5, 5, 1]);
+            w.Write(4);
+            w.Write(4);
+            w.Write(name.Length);
+            w.Write(System.Text.Encoding.UTF8.GetBytes(name));
+            w.Write((byte)6);
+            w.Write(block.Length);
+            while (file.Position % 4 != 0) w.Write((byte)0);
+            w.Write(block);
+            w.Write((byte)6);
+        }
+        if (end) w.Write((byte)1);
+        return file.ToArray();
+
+        static byte[] Metadata(int id, string provider)
+        {
+            var m = new MemoryStream();
+            var w = new BinaryWriter(m);
+            w.Write(id);
+            w.Write(System.Text.Encoding.Unicode.GetBytes(provider + "\0"));
+            w.Write(1); // event id
+            w.Write((short)0); // no name
+            w.Write(0L); // keywords
+            w.Write(0); // version
+            return m.ToArray();
+        }
+    }
+
+    private static (string, byte[]) Events(params (int Metadata, long Thread, int Sequence)[] events) =>
+        ("EventBlock", Block(events.Select(e => (e.Metadata, e.Thread, e.Sequence, Array.Empty<byte>())).ToArray()));
+
+    /// <summary>An event block with uncompressed headers.</summary>
+    private static byte[] Block(params (int Metadata, long Thread, int Sequence, byte[] Payload)[] events)
+    {
+        var m = new MemoryStream();
+        var w = new BinaryWriter(m);
+        w.Write((short)20);
+        w.Write((short)0);
+        w.Write(new byte[16]);
+        foreach (var (metadata, thread, sequence, payload) in events)
+        {
+            w.Write(0); // event size, not read
+            w.Write(metadata);
+            w.Write(sequence);
+            w.Write(thread);
+            w.Write(thread); // the thread that wrote it
+            w.Write(0); // processor
+            w.Write(0); // stack
+            w.Write(0L); // timestamp
+            w.Write(new byte[32]);
+            w.Write(payload.Length);
+            w.Write(payload);
+            while (m.Position % 4 != 0) w.Write((byte)0);
+        }
+        return m.ToArray();
+    }
+
+    private static (string, byte[]) SequencePoint(params (long Thread, int Sequence)[] threads)
+    {
+        var m = new MemoryStream();
+        var w = new BinaryWriter(m);
+        w.Write(0L);
+        w.Write(threads.Length);
+        foreach (var (thread, sequence) in threads)
+        {
+            w.Write(thread);
+            w.Write(sequence);
+        }
+        return ("SPBlock", m.ToArray());
+    }
+
     [Fact]
     public void Not_a_nettrace_file_throws()
     {
         var reader = new NettraceReader();
-        Assert.Throws<InvalidDataException>(() => reader.Read("NotATrace!!!!!!!"u8, (in TraceEventRecord _) => { }));
+        Assert.Throws<InvalidDataException>(() => reader.Read(new MemoryStream("NotATrace!!!!!!!"u8.ToArray()), (in TraceEventRecord _) => { }));
     }
 }

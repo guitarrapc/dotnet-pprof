@@ -16,9 +16,9 @@ public enum QualityLevel
 /// <summary>Who took the samples (or recorded the events) of a profile.</summary>
 public enum ProfileSource
 {
-    /// <summary>The operating system (Linux perf_event): its loss of records is measured (<see cref="RecordingQuality.LossRatio"/>).</summary>
+    /// <summary>The operating system (Linux perf_event): the records the kernel dropped are counted (<see cref="RecordingQuality.LossRatio"/>).</summary>
     Os,
-    /// <summary>The .NET runtime (EventPipe): a loss of its events is not measured.</summary>
+    /// <summary>The .NET runtime (EventPipe): the events it dropped are counted, over the whole session (<see cref="RecordingQuality.LossRatio"/>).</summary>
     Runtime,
 }
 
@@ -27,7 +27,10 @@ public enum QualityIssueKind
 {
     /// <summary>The OS sampler could not run, so the runtime's sampler made the profile (approximate cpu, managed-only wall).</summary>
     SamplerFallback,
-    /// <summary>The kernel dropped records because the reader could not keep up: the values are low by about <see cref="RecordingQuality.LossRatio"/>.</summary>
+    /// <summary>
+    /// The kernel dropped records because the reader could not keep up: the values are low by about <see cref="RecordingQuality.LossRatio"/>.
+    /// Or the runtime dropped events because its buffer was full: which ones is not known, so how far each profile of the recording is off is not either.
+    /// </summary>
     RecordsLost,
     /// <summary>
     /// The kernel throttled the sampling (kernel.perf_event_max_sample_rate): samples are missing, and how many is not known.
@@ -64,6 +67,12 @@ public enum QualityIssueKind
     /// the frame-pointer walk skips (a call in a function's prologue, a stub) are not put back. The values are right.
     /// </summary>
     CodeNotReadable,
+    /// <summary>
+    /// Some frames have no function name (<see cref="RecordingQuality.UnnamedRatio"/>): they show as their module, library or address.
+    /// The values are right, so it does not degrade the profile; native libraries without symbols are common.
+    /// Except when the runtime dropped the events that name the methods: different methods are one frame <c>?</c> then.
+    /// </summary>
+    NamesMissing,
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>
@@ -108,11 +117,21 @@ public sealed class RecordingQuality
     public long Samples { get; internal set; }
 
     /// <summary>
-    /// The share of the records the kernel dropped (0 to 1), and of the off-CPU intervals left out because of it.
-    /// Null when it is not measured (<see cref="ProfileSource.Runtime"/>), which does not mean that nothing was lost.
+    /// The share of what was recorded that was dropped (0 to 1).
+    /// <see cref="ProfileSource.Os"/>: the records the kernel dropped, and the off-CPU intervals left out because of it.
     /// A profile over 1 % is not written (<see cref="ProfileDataLostException"/>).
+    /// <see cref="ProfileSource.Runtime"/>: the events the runtime dropped, of all the events of the recording: the kinds
+    /// recorded together share it, because which events were dropped is not known. It is a lower bound: a thread whose events
+    /// were all dropped leaves no trace. The profile is written, and degraded by any loss.
+    /// Null when it is not known (the process exited before the runtime ended the recording), which does not mean that nothing was lost.
     /// </summary>
     public double? LossRatio { get; internal set; }
+
+    /// <summary>
+    /// The share of the frames that have no function name (0 to 1), each frame counted once per sample it is in.
+    /// Null when no profile was made or it has no frames.
+    /// </summary>
+    public double? UnnamedRatio { get; internal set; }
 
     public IReadOnlyList<QualityIssue> Issues => _issues;
 

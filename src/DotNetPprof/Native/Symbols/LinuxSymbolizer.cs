@@ -212,7 +212,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
                 : new ResolvedFrame(mapping, generatedName, generatedName, CodeStart: generatedStart, CodeEnd: generatedEnd);
 
         if (mapping is null)
-            return new ResolvedFrame(null, $"0x{address:x}", $"0x{address:x}");
+            return new ResolvedFrame(null, $"0x{address:x}", $"0x{address:x}", Unnamed: true);
 
         if (IsFile(mapping.File) && Elf(mapping.File) is { } elf)
         {
@@ -229,7 +229,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
             }
         }
         var label = MappingLabel(mapping.File);
-        return new ResolvedFrame(mapping, label, label);
+        return new ResolvedFrame(mapping, label, label, Unnamed: true);
     }
 
     public ulong? CallTarget(ulong returnAddress)
