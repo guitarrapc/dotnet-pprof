@@ -310,7 +310,11 @@ internal sealed class ProfileRecording
             IReadOnlyDictionary<ProfileKind, ProfileBuilder> eventPipeProfiles = new Dictionary<ProfileKind, ProfileBuilder>();
             if (_eventPipe is not null)
             {
-                try { eventPipeProfiles = await _eventPipe.StopAsync().ConfigureAwait(false); }
+                try
+                {
+                    (eventPipeProfiles, var failed) = await _eventPipe.StopAsync().ConfigureAwait(false);
+                    foreach (var (kind, e) in failed) errors.TryAdd(kind, e);
+                }
                 catch (Exception e) when (_eventPipe.LinesOnly) { _linesMissing = e.Message; } // only the source lines are missing then
                 catch (Exception e)
                 {

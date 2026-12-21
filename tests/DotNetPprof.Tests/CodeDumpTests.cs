@@ -28,7 +28,13 @@ public sealed unsafe class CodeDumpTests : IDisposable
         if (Directory.Exists(_dir)) Directory.Delete(_dir, true);
     }
 
-    private static void SkipOffLinux() => Assert.SkipUnless(OperatingSystem.IsLinux(), "reads memory with process_vm_readv (Linux)");
+    private static void SkipOffLinux()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "reads memory with process_vm_readv (Linux)");
+        // A sandbox or seccomp profile can refuse it (EPERM): what is tested cannot run there.
+        var errno = Native.Sampling.Linux.LinuxInterop.ReadMemoryErrno;
+        Assert.SkipWhen(errno != 0, $"process_vm_readv is refused here (errno {errno})");
+    }
 
     private (string Path, ulong Start, ulong Limit, ulong Offset) Write() =>
         CodeDump.Write(_dir, "memfd:test (deleted)", [new(Base + 0x100, Base + 0x10B, "hot_block"), new(Base + 0x1010, Base + 0x1020, "Ns.Type.Method")],

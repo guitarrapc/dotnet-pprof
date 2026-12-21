@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\DotNetPprof\DotNetPprof.csproj" />
+    <ProjectReference Include="..\..\src\DotNetPprof.BenchmarkDotNet\DotNetPprof.BenchmarkDotNet.csproj" />
   </ItemGroup>
 
 </Project>
