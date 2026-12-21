@@ -70,6 +70,9 @@ dotnet publish benchmarks/Service -c Release -o /tmp/svc-aot
 dotnet /tmp/svc-jit/Service.dll load --server /tmp/svc-jit/Service.dll    # JIT server
 dotnet /tmp/svc-jit/Service.dll load --server /tmp/svc-aot/Service        # NativeAOT server
 #   [--runs 3] [--seconds 10] [--rate auto|N] [--clients 32] [--idle-threads 200] [--scenario cpu,wall] [--no-pin]
+#   [--scenario no-pprof,...]   also a server without MapPprof: what the endpoints cost while nobody profiles
+dotnet /tmp/svc-jit/Service.dll load --soak --server /tmp/svc-jit/Service.dll --scenario cpu,wall --seconds 10,30,60,120 --rate 4000
+#   long recordings (one fresh server per length); --repeat 20 --seconds 10: twenty profiles one after another on one server
 ```
 
 ### Results (Linux x64, 4 vCPUs (Xeon 2.1 GHz, 3 for the server), .NET 10.0.16, 10 s recordings, median of 3 runs)
@@ -103,3 +106,56 @@ What this shows:
 - **Temporary files:** EventPipe writes up to 23 MB (heap) to the temp directory under JIT. The AOT profiles write none.
 - **Block under JIT was refused in 1 of these 3 runs.** At about 400,000 context switches per second, the kernel dropped 1.0 % of the switch records in bursts. That is just over the 1 % limit (`NativeRecording.MaxLoss`), so the profile was refused rather than written with wrong values. The fix makes the switch buffer 1 MB per CPU instead of 256 KB. Where the locked-memory limit refuses that, the buffer is halved down to 256 KB. With 5 s recordings, the old size was refused in 6 of 16 profiles and the new size in 0 of 16 (largest loss 0.33 %). Measured again with the new size (3 runs, 10 s): block 7387/s (-1.4 %), p99 17.0 ms, stop 1253 ms, peak RSS 216 MB, no profile refused.
 - **A refused profile now says why.** The endpoint holds back its headers until the profile is made, so a refusal gets an error status with its reason: `server response: 500 Internal Server Error - the block profile is not written: ...`. Before, the headers went out first, and the client saw only a connection reset. `--save <dir>` keeps the profiles, so their headers (`go tool pprof -comments`) show the lost records.
+
+### While nobody profiles, long recordings, repeated recordings
+
+Same machine, measured on 2026-12-21. Go's `net/http/pprof` is the model: the endpoints are always mapped, and a profile is recorded only while someone asks for it. So the cost when nobody asks, a long request (`seconds=120`), and many requests in a row matter more than continuous profiling, which is out of scope.
+
+**While nobody profiles, `MapPprof` costs nothing measurable.** `none` maps the endpoints and is never asked; `no-pprof` is the same server without `MapPprof` (5 runs, median):
+
+| server | throughput (range) | p99 | CPU per request | peak RSS |
+|---|---:|---:|---:|---:|
+| JIT, no-pprof | 8239/s (8174 to 8377) | 15.9 ms | 268 us | 146 MB |
+| JIT, MapPprof | 8216/s (8150 to 8407) | 15.9 ms | 272 us | 140 MB |
+| AOT, no-pprof | 7636/s (7291 to 7710) | 16.2 ms | 257 us | 75 MB |
+| AOT, MapPprof | 7578/s (7505 to 7725) | 16.1 ms | 257 us | 74 MB |
+
+The differences are smaller than the run-to-run range. `MapPprof` only adds routes: nothing is started, no thread, file or perf event exists until a request comes.
+
+**Long recordings:** the stop time and the peak RSS for one profile of each length, one fresh server per length (4000 requests/s JIT, 3400/s AOT, one run each). Before the profile, the peak RSS was 127 to 148 MB (JIT) and 70 to 85 MB (AOT).
+
+| profile | stop 10 / 30 / 60 / 120 s | peak RSS 10 / 30 / 60 / 120 s | profile size 10 / 120 s |
+|---|---:|---:|---:|
+| JIT cpu | 1.0 / 1.2 / 1.3 / 1.6 s | 229 / 220 / 241 / 261 MB | 111 / 403 KB |
+| JIT wall | 1.1 / 1.4 / 1.8 / 1.9 s | 213 / 243 / 262 / 253 MB | 137 / 532 KB |
+| JIT block | 0.8 / 0.8 / 0.9 / 0.9 s | 197 / 203 / 230 / 200 MB | 24 / 39 KB |
+| JIT allocs | 0.8 / 1.2 / 1.7 / 2.6 s | 183 / 188 / 187 / 177 MB | 8 / 12 KB |
+| JIT heap | 0.9 / 1.6 / 2.2 / 2.5 s | 182 / 207 / 223 / 259 MB | 10 / 13 KB |
+| AOT cpu | 0.3 / 0.3 / 0.4 / 0.6 s | 128 / 151 / 175 / 188 MB | 121 / 544 KB |
+| AOT wall | 0.4 / 0.6 / 0.6 / 0.6 s | 144 / 162 / 174 / 198 MB | 166 / 660 KB |
+| AOT block | 0.3 / 0.2 / 0.3 / 0.3 s | 127 / 128 / 127 / 131 MB | 21 / 43 KB |
+
+- A recording 12 times as long costs 1.5 to 2 times the stop and more peak memory with the OS samplers (cpu and wall: 14 to 19 % under JIT, 37 to 47 % under AOT): their samples are aggregated while recording, so what grows is the number of distinct stacks, not of samples. Block barely grows.
+- The EventPipe profiles (allocs, heap) grow the most: their stop parses the whole recording, so it takes about 1 s more per minute recorded.
+- During the stop, the worst request was 20 to 48 ms (JIT wall 60 s once had 72 ms, p99 43 ms; one run only).
+
+**What is left after a profile.** 3 s after the response, and then after a forced full compacting GC (`/stats?gc=true`):
+
+- The GC heap is back to what it was before the profile (JIT 7 to 18 MB, before 10 to 16 MB; AOT 12 to 14 MB, before 6 to 7 MB). Without the forced GC it is 20 to 100 MB: the conversion's garbage, which the GC collects when it next needs to.
+- RSS after the full GC stays 23 to 38 MB (JIT) and 7 to 10 MB (AOT) above where it was. Under JIT most of that is code loaded on first use: the assemblies of the recording (TraceEvent and the runtime's diagnostics client) and the JIT code of the converter. It does not grow with more profiles (below).
+- No thread, perf event or file is left open. The JIT server has 22 to 26 more non-socket file descriptors after its first profile: these are the assemblies loaded for it, each mapped once, and the count stays the same after that.
+
+**Twenty profiles in a row** (10 s each, one server, with load), looking for anything that grows:
+
+| | stop: 1st, then range | peak RSS after 1st / 5th / 20th | RSS after the 20th | threads | non-socket fds |
+|---|---:|---:|---:|---:|---:|
+| JIT cpu | 1208 ms, then 497 to 703 ms | 217 / 255 / 255 MB | 248 MB | 225 to 229 | 214 to 216 |
+| JIT wall | 1358 ms, then 519 to 920 ms | 222 / 251 / 260 MB | 246 MB | 225 to 227 | 212 to 216 |
+| AOT cpu | 326 ms, then 215 to 346 ms | 131 / 239 / 249 MB | 174 MB | 221 to 222 | - |
+| AOT wall | 320 ms, then 248 to 378 ms | 158 / 194 / 217 MB | 192 MB | 220 to 221 | - |
+
+(The AOT runs counted sockets in the file descriptors, which come and go with the driver's connections; the column is left out. The long AOT runs above, with sockets left out, had 11 before and 11 after every profile.)
+
+- Nothing grows without bound: threads and file descriptors stay the same, the stop time is stable after the first profile (which also runs the converter's code for the first time), and the peak RSS levels off after a few profiles.
+- Under AOT the peak RSS keeps rising for 5 to 15 profiles before it levels off (cpu 131 → 249 MB): each conversion leaves garbage that the GC has not collected yet when the next one starts. A forced full GC takes it back (above). A container with a memory limit makes the GC collect sooner (its heap limit follows the container's); that case was not measured here.
+

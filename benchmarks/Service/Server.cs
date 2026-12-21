@@ -15,7 +15,7 @@ namespace Service;
 /// <item><c>/stats</c>: memory, GC and thread counts of the process, for the driver.</item>
 /// </list>
 /// <c>--idle-threads N</c> adds N threads that only wait, like the pools of a large service: the OS samplers
-/// open one perf event per thread and CPU.
+/// open one perf event per thread and CPU. <c>--no-pprof</c> leaves out <c>MapPprof</c>.
 /// </summary>
 internal static class Server
 {
@@ -23,6 +23,8 @@ internal static class Server
     {
         var port = int.Parse(Arg(args, "--port") ?? "5099");
         var idleThreads = int.Parse(Arg(args, "--idle-threads") ?? "0");
+        // --no-pprof: the same API without the pprof endpoints, the baseline of what MapPprof costs while nobody profiles.
+        var pprof = !args.Contains("--no-pprof");
 
         var builder = WebApplication.CreateSlimBuilder();
         // Only warnings and errors (a profile that failed), on stderr.
@@ -31,7 +33,7 @@ internal static class Server
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResolverChain.Insert(0, ServiceJson.Default));
         var app = builder.Build();
-        app.MapPprof();
+        if (pprof) app.MapPprof();
 
         var catalog = Catalog.Create(20_000);
         var cache = new Dictionary<int, Quote>();
@@ -53,7 +55,16 @@ internal static class Server
                 return quote with { Price = quote.Price + Catalog.Price(key) % 7 };
             }
         });
-        app.MapGet("/stats", () => Stats.Read());
+        // ?gc=true: after a full, compacting collection, so what is left is what is still referenced.
+        app.MapGet("/stats", (bool? gc) =>
+        {
+            if (gc == true)
+            {
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            }
+            return Stats.Read();
+        });
 
         var idle = new ManualResetEventSlim();
         for (var i = 0; i < idleThreads; i++)
@@ -74,7 +85,8 @@ internal sealed record Product(int Id, string Name, string Category, decimal Pri
 internal sealed record OrderLine(int ProductId, string Name, int Quantity, decimal Total);
 internal sealed record Order(int Id, string Customer, OrderLine[] Lines, decimal Total);
 internal sealed record Quote(int Key, decimal Price);
-internal sealed record ProcessStats(long PeakRssKb, long RssKb, int Threads, int Gen0, int Gen1, int Gen2, long AllocatedBytes, double CpuMs, double PauseMs);
+internal sealed record ProcessStats(long PeakRssKb, long RssKb, int Threads, int Gen0, int Gen1, int Gen2, long AllocatedBytes, double CpuMs, double PauseMs,
+    int Fds, long GcHeapKb, long GcCommittedKb);
 
 internal sealed class Catalog(Product[] products)
 {
@@ -128,8 +140,18 @@ internal static class Stats
             (peak, rss) = (p.PeakWorkingSet64 / 1024, p.WorkingSet64 / 1024);
         }
         using var self = Process.GetCurrentProcess();
+        // File descriptors other than sockets (the driver's connections come and go): what a recording could leave open.
+        var fds = OperatingSystem.IsLinux() ? Directory.EnumerateFileSystemEntries("/proc/self/fd").Count(fd => !IsSocket(fd)) : self.HandleCount;
+        var gc = GC.GetGCMemoryInfo();
         return new ProcessStats(peak, rss, self.Threads.Count, GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2),
-            GC.GetTotalAllocatedBytes(), self.TotalProcessorTime.TotalMilliseconds, GC.GetTotalPauseDuration().TotalMilliseconds);
+            GC.GetTotalAllocatedBytes(), self.TotalProcessorTime.TotalMilliseconds, GC.GetTotalPauseDuration().TotalMilliseconds,
+            fds, gc.HeapSizeBytes / 1024, gc.TotalCommittedBytes / 1024);
+    }
+
+    private static bool IsSocket(string fd)
+    {
+        try { return new FileInfo(fd).LinkTarget?.StartsWith("socket:", StringComparison.Ordinal) == true; }
+        catch (IOException) { return true; } // closed meanwhile
     }
 
     private static long Kb(string line) => long.Parse(line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]);
