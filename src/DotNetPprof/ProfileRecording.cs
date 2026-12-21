@@ -35,12 +35,12 @@ internal sealed class ProfileRecording
     private readonly string? _cpuFallback;
     private readonly string? _wallFallback;
     private string? _linesMissing;
-    private readonly SemaphoreSlim? _gate;
-    private readonly DateTimeOffset _start;
-    private readonly Stopwatch _sw;
+    private SemaphoreSlim? _gate; // null once released
+    private readonly DateTimeOffset _startTime;
+    private readonly long _start;
     private int _stopped;
 
-    private ProfileRecording(Parts parts, SemaphoreSlim? gate, DateTimeOffset start, Stopwatch sw)
+    private ProfileRecording(Parts parts, SemaphoreSlim? gate)
     {
         _native = parts.Native;
         _nativeKinds = parts.NativeKinds;
@@ -50,8 +50,10 @@ internal sealed class ProfileRecording
         _wallFallback = parts.WallFallback;
         _linesMissing = parts.LinesMissing;
         _gate = gate;
-        _start = start;
-        _sw = sw;
+        // Every part runs now: the recording begins here. What the samplers saw before is the start of the others.
+        _startTime = DateTimeOffset.UtcNow;
+        _start = Stopwatch.GetTimestamp();
+        _native?.OpenWindow(_start);
     }
 
     /// <summary>What a recording is made of; filled as each part starts, so a failure can stop the started ones.</summary>
@@ -163,8 +165,6 @@ internal sealed class ProfileRecording
         var parts = new Parts();
         try
         {
-            var sw = Stopwatch.StartNew();
-            var startTime = DateTimeOffset.UtcNow;
             parts.CpuFallback = cpuFallback;
             if (osCpu || block || osWall || perfEvent is not null)
             {
@@ -222,7 +222,7 @@ internal sealed class ProfileRecording
                 }
             }
             startRuntimePart(parts);
-            return new ProfileRecording(parts, gate, startTime, sw);
+            return new ProfileRecording(parts, gate);
         }
         catch
         {
@@ -261,9 +261,12 @@ internal sealed class ProfileRecording
         }
         finally
         {
-            _gate?.Release();
+            Release();
         }
     }
+
+    /// <summary>Lets the next recording start. Once per recording: more calls do nothing.</summary>
+    public void Release() => Interlocked.Exchange(ref _gate, null)?.Release();
 
     /// <summary><see cref="AbortAsync"/>, waited for. Safe on a UI thread: nothing in it resumes on the caller's context.</summary>
     public void Abort() => AbortAsync().GetAwaiter().GetResult();
@@ -272,10 +275,16 @@ internal sealed class ProfileRecording
     /// Stops every part and converts what was recorded: the profiles that could be made, and the error of each
     /// kind that could not (it is missing from the profiles). Every part is stopped and released, also when one fails.
     /// </summary>
-    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors)> StopPartialAsync()
+    /// <param name="release">
+    /// False when the caller still has to put the profiles in their place (files): the next recording cannot start
+    /// before the caller's <see cref="Release"/>, which it must call however this ends.
+    /// </param>
+    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors)> StopPartialAsync(bool release = true)
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
+        // The recording ends when the stop is asked for: what the samplers record while they stop is left out.
+        var window = new RecordingWindow(_startTime, _start, Stopwatch.GetTimestamp());
         try
         {
             var result = new Dictionary<ProfileKind, ProfileBuilder>();
@@ -286,7 +295,7 @@ internal sealed class ProfileRecording
             {
                 try
                 {
-                    _native.StopSampling();
+                    _native.StopSampling(window.Stop);
                     nativeStopped = true;
                 }
                 catch (Exception e)
@@ -295,15 +304,10 @@ internal sealed class ProfileRecording
                     _native.Dispose();
                 }
             }
-            var nativeElapsed = _sw.Elapsed;
-            // Every sampler stops before any conversion: a conversion must not be recorded in another profile,
-            // nor count in its duration.
+            // Every sampler stops before any conversion: a conversion must not slow the end of another part.
             Exception? aotWallError = null;
-            var aotWallElapsed = TimeSpan.Zero;
             if (_aotWall is not null)
             {
-                // Its end is when the stop is asked for: the samples the session takes after that are left out.
-                aotWallElapsed = _sw.Elapsed;
                 try { await _aotWall.StopRecordingAsync().ConfigureAwait(false); }
                 catch (Exception e) { aotWallError = e; }
             }
@@ -312,7 +316,7 @@ internal sealed class ProfileRecording
             {
                 try
                 {
-                    (eventPipeProfiles, var failed) = await _eventPipe.StopAsync().ConfigureAwait(false);
+                    (eventPipeProfiles, var failed) = await _eventPipe.StopAsync(window).ConfigureAwait(false);
                     foreach (var (kind, e) in failed) errors.TryAdd(kind, e);
                 }
                 catch (Exception e) when (_eventPipe.LinesOnly) { _linesMissing = e.Message; } // only the source lines are missing then
@@ -330,14 +334,14 @@ internal sealed class ProfileRecording
                         try
                         {
                             var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines, CodeDirectory)).ConfigureAwait(false);
-                            profile.SetTime(_start, nativeElapsed);
+                            profile.SetTime(window.StartTime, window.Duration);
                             if (_linesMissing is not null)
                                 profile.AddIssue(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + _linesMissing, degrades: false);
                             result[kind] = profile;
                         }
                         catch (ProfileDataLostException e)
                         {
-                            if (e.Quality is not null) e.Quality.Duration = nativeElapsed;
+                            if (e.Quality is not null) e.Quality.Duration = window.Duration;
                             errors.TryAdd(kind, e);
                         }
                         catch (Exception e) { errors.TryAdd(kind, e); }
@@ -362,8 +366,8 @@ internal sealed class ProfileRecording
                 {
                     try
                     {
-                        var wall = await Task.Run(() => _aotWall.Convert(CodeDirectory)).ConfigureAwait(false);
-                        wall.SetTime(_start, aotWallElapsed);
+                        var wall = await Task.Run(() => _aotWall.Convert(window, CodeDirectory)).ConfigureAwait(false);
+                        wall.SetTime(window.StartTime, window.Duration);
                         if (_wallFallback is not null) wall.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
                         result[ProfileKind.Wall] = wall;
                     }
@@ -374,7 +378,7 @@ internal sealed class ProfileRecording
         }
         finally
         {
-            _gate?.Release();
+            if (release) Release();
         }
     }
 

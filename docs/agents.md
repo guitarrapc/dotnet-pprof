@@ -53,7 +53,7 @@ $ go tool pprof -top -hide='^(Microsoft|System\.Threading)\.' cpu.pb.gz
 | `cpu` (`/profile`) | `samples`, `cpu` | Linux: every thread's CPU time sampled by the OS every 1 ms, native code and the kernel (`[kernel]`) included. Elsewhere threads running managed code (the comments say APPROXIMATE). |
 | `allocs` | `alloc_objects`, `alloc_space` | About one sample per 100 KB allocated during the recording. Where garbage comes from. |
 | `heap` | `inuse_space` (default), `inuse_objects`, `alloc_*` | Allocations of the recording **still alive after a full GC at its end**, with where they were allocated. Not the whole heap (unlike Go): what grows during the window. Record long enough for the leak to show (30 s). |
-| `mutex` | `contentions`, `delay` | Lock contention: how long threads waited, at the stack that waited. |
+| `mutex` | `contentions`, `delay` | Lock contention: how long threads waited, at the stack that waited. A wait still going on at the stop counts until then (label `contention=unfinished`); one that began before the recording is not seen. |
 
 ## 3. Things that look wrong but are not
 

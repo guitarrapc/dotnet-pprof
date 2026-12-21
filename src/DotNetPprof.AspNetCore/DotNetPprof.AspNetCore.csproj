@@ -17,4 +17,8 @@
     <ProjectReference Include="..\DotNetPprof\DotNetPprof.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="DotNetPprof.Tests" />
+  </ItemGroup>
+
 </Project>

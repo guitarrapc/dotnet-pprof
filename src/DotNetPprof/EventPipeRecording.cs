@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Tracing;
+using DotNetPprof.EventPipe;
 using DotNetPprof.Proto;
 using Microsoft.Diagnostics.NETCore.Client;
 using Microsoft.Diagnostics.Tracing.Etlx;
@@ -32,22 +33,18 @@ internal sealed class EventPipeRecording
     private readonly FileStream _file;
     private readonly Task _copy;
     private readonly string _nettrace;
-    private readonly DateTimeOffset _start;
-    private readonly Stopwatch _sw;
     private readonly TimeSpan _startCost;
     private readonly bool _inProcess;
     private int _stopped;
 
-    private EventPipeRecording(ProfileKind[] kinds, EventPipeSession session, FileStream file, string nettrace, DateTimeOffset start, Stopwatch sw, bool inProcess)
+    private EventPipeRecording(ProfileKind[] kinds, EventPipeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess)
     {
         _inProcess = inProcess;
         _kinds = kinds;
         _session = session;
         _file = file;
         _nettrace = nettrace;
-        _start = start;
-        _sw = sw;
-        _startCost = sw.Elapsed;
+        _startCost = startCost;
         _copy = session.EventStream.CopyToAsync(file, CancellationToken.None);
     }
 
@@ -66,7 +63,6 @@ internal sealed class EventPipeRecording
             throw new NotSupportedException("The heap profile needs a full GC at the end of the recording, so it works only in-process.");
 
         var sw = Stopwatch.StartNew();
-        var start = DateTimeOffset.UtcNow;
         var nettrace = Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{pid}-{Guid.NewGuid():N}.nettrace");
         EventPipeSession? session = null;
         try
@@ -84,7 +80,7 @@ internal sealed class EventPipeRecording
                     $"({Path.GetTempPath()}) is writable (for a read-only root filesystem, mount a writable /tmp).", e);
             }
             var file = File.Create(nettrace);
-            return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, start, sw, inProcess);
+            return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, sw.Elapsed, inProcess);
         }
         catch
         {
@@ -95,7 +91,7 @@ internal sealed class EventPipeRecording
     }
 
     /// <summary>Tests only: replaces ProfileConverter.Convert, to make one kind fail.</summary>
-    internal static Func<ProfileKind, TraceLog, SourceLines, ProfileBuilder>? ConvertHook;
+    internal static Func<ProfileKind, TraceLog, SourceLines, RecordingWindow, ProfileBuilder>? ConvertHook;
 
     /// <summary>The source lines of the JIT code seen in the trace, set by <see cref="StopAsync"/>.</summary>
     public SourceLines? Lines { get; private set; }
@@ -111,7 +107,11 @@ internal sealed class EventPipeRecording
     /// conversion failed (it is missing from the profiles; the others are still made). It throws only when the trace
     /// itself cannot be read, which every kind needs.
     /// </summary>
-    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors)> StopAsync()
+    /// <param name="window">
+    /// The time the profiles cover. The session records past its end (the runtime needs a moment to stop, and the heap
+    /// profile's full GC comes after it), and those events are left out of the values.
+    /// </param>
+    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors)> StopAsync(RecordingWindow window)
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
@@ -119,7 +119,7 @@ internal sealed class EventPipeRecording
         string? etlx = null;
         try
         {
-            var stopBegin = _sw.Elapsed;
+            var sw = Stopwatch.StartNew();
             var degraded = false;
             // The file and the session are released however the stop ends: a file left open could not be deleted
             // on Windows, and a session left running keeps the runtime writing events.
@@ -155,8 +155,7 @@ internal sealed class EventPipeRecording
                 if (!_copy.IsCompleted) await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
                 await _file.DisposeAsync().ConfigureAwait(false);
             }
-            var tRecorded = _sw.Elapsed;
-            var elapsed = DateTimeOffset.UtcNow - _start;
+            var tStopped = sw.Elapsed;
 
             return await Task.Run(() =>
             {
@@ -168,8 +167,10 @@ internal sealed class EventPipeRecording
                 }
                 var nettraceBytes = new FileInfo(_nettrace).Length;
                 etlx = TraceLog.CreateFromEventPipeDataFile(_nettrace);
-                var tEtlx = _sw.Elapsed;
+                var tEtlx = sw.Elapsed;
                 using var log = new TraceLog(etlx);
+                // The trace has its times in the ticks of its own clock, which is Stopwatch's on every OS (its header says the frequency).
+                var counted = NettraceReader.ReadQpcFrequency(_nettrace) == Stopwatch.Frequency ? window : RecordingWindow.All;
 
                 var result = new Dictionary<ProfileKind, ProfileBuilder>();
                 var errors = new Dictionary<ProfileKind, Exception>();
@@ -177,19 +178,19 @@ internal sealed class EventPipeRecording
                 // One failed conversion must not take the other profiles of the same trace with it.
                 foreach (var kind in _kinds)
                 {
-                    try { result[kind] = (ConvertHook ?? ProfileConverter.Convert)(kind, log, lines); }
+                    try { result[kind] = (ConvertHook ?? ProfileConverter.Convert)(kind, log, lines, counted); }
                     catch (Exception e) { errors[kind] = e; }
                 }
-                var tConverted = _sw.Elapsed;
+                var tConverted = sw.Elapsed;
 
                 // Timings make the cost of a profile visible to whoever reads it (the pprof header).
                 var timings =
-                    $"dotnet-pprof timings: start={_startCost.TotalMilliseconds:0}ms record={tRecorded.TotalMilliseconds:0}ms " +
-                    $"(stop={(tRecorded - stopBegin).TotalMilliseconds:0}ms) etlx={(tEtlx - tRecorded).TotalMilliseconds:0}ms " +
+                    $"dotnet-pprof timings: start={_startCost.TotalMilliseconds:0}ms record={window.Duration.TotalMilliseconds:0}ms " +
+                    $"stop={tStopped.TotalMilliseconds:0}ms etlx={(tEtlx - tStopped).TotalMilliseconds:0}ms " +
                     $"convert={(tConverted - tEtlx).TotalMilliseconds:0}ms nettrace={nettraceBytes / 1024}KB events={log.EventCount}";
                 foreach (var b in result.Values)
                 {
-                    b.SetTime(_start, elapsed);
+                    b.SetTime(window.StartTime, window.Duration);
                     b.AddComment(timings);
                     if (degraded)
                         b.AddIssue(QualityIssueKind.NoRundown, "stopped at process exit without rundown; the end may be cut and some methods unnamed",

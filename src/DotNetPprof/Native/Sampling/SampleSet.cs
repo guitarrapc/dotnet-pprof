@@ -42,8 +42,16 @@ internal sealed class SampleSet
     /// <summary>Off-CPU intervals left out because their end may be among the lost records.</summary>
     public long Discarded { get; set; }
 
-    /// <summary>Samples whose stack the kernel cut at its depth limit.</summary>
-    public long Truncated { get; set; }
+    /// <summary>
+    /// Samples in this set whose stack was cut at the depth limit (<see cref="TruncatedFrame"/> is their root). Counted
+    /// where a sample is added, so a sample that is left out does not count, and one in two sets counts in both.
+    /// </summary>
+    public long Truncated { get; private set; }
+
+    // The link register, where there is one, comes after the root.
+    private static bool IsTruncated(ReadOnlySpan<ulong> stack) =>
+        stack.Length > 0 && (stack[^1] == TruncatedFrame ||
+            (stack.Length > 1 && stack[^2] == TruncatedFrame && (stack[^1] & LinkRegisterTag) != 0));
 
     /// <summary>The share of the records that the kernel dropped.</summary>
     public double LossRatio => Lost + Records == 0 ? 0 : (double)Lost / (Lost + Records);
@@ -76,6 +84,7 @@ internal sealed class SampleSet
         // The sampler calls this for every sample (1000 per second and thread): a stack seen before costs
         // one hash and one compare, and no allocation. Only a new stack is copied.
         Samples++;
+        if (IsTruncated(stack)) Truncated++;
         ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, epoch, stack), out _);
         entry = (entry.Count + 1, entry.Value + value);
     }

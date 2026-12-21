@@ -68,7 +68,7 @@ internal sealed class NativeRecording
     /// <summary>Starts the on-CPU sampler. Throws <see cref="ProfilerUnavailableException"/> with the fix when the OS refuses.</summary>
     public void StartCpu()
     {
-        var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu);
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true };
         source.Start();
         _cpu = source;
     }
@@ -76,7 +76,7 @@ internal sealed class NativeRecording
     /// <summary>Starts the context-switch sampler; <paramref name="wall"/> also keeps the preempted intervals, for the wall profile.</summary>
     public void StartSwitches(bool wall)
     {
-        var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall, minDataPages: MinSwitchBufferPages);
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall, minDataPages: MinSwitchBufferPages) { WaitForWindow = true };
         source.Start();
         _switches = source;
         _wall = wall;
@@ -85,7 +85,7 @@ internal sealed class NativeRecording
     /// <summary>Starts sampling a CPU or kernel event (<see cref="PprofOptions.Event"/>).</summary>
     public void StartEvent(PerfEventSpec perfEvent)
     {
-        var source = new PerfEventSource(0, BufferPages, Snapshot, PerfMode.Cpu, perfEvent: perfEvent);
+        var source = new PerfEventSource(0, BufferPages, Snapshot, PerfMode.Cpu, perfEvent: perfEvent) { WaitForWindow = true };
         source.Start();
         _event = source;
     }
@@ -95,11 +95,28 @@ internal sealed class NativeRecording
     /// <summary>Whether this recording makes the wall profile (both samplers run, with the preempted intervals).</summary>
     public bool HasWall => _wall && _cpu is not null;
 
-    /// <summary>Stops sampling; <see cref="Convert"/> makes the profiles.</summary>
-    public void StopSampling()
+    /// <summary>
+    /// Every sampler runs: the samples count from here (a <see cref="System.Diagnostics.Stopwatch"/> timestamp). The
+    /// ones before are of the start itself (the other samplers, the runtime's session).
+    /// </summary>
+    public void OpenWindow(long start)
+    {
+        _cpu?.OpenWindow(start);
+        _switches?.OpenWindow(start);
+        _event?.OpenWindow(start);
+    }
+
+    /// <summary>
+    /// Stops sampling; <see cref="Convert"/> makes the profiles. The samples count up to <paramref name="end"/>, the
+    /// same for every sampler, although they stop one after the other.
+    /// </summary>
+    public void StopSampling(long end)
     {
         try
         {
+            _cpu?.CloseWindow(end);
+            _switches?.CloseWindow(end);
+            _event?.CloseWindow(end);
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
             _eventSamples = _event?.Stop();
@@ -120,7 +137,7 @@ internal sealed class NativeRecording
     private void AddUnsampledKernelTime(SampleSet samples)
     {
         var (process, reader) = _cpu!.SystemTime;
-        var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0);
+        var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0) - (_event?.SystemTime.Reader ?? 0);
         if (nanos <= 0) return;
         samples.AddMeasured(0, [SampleSet.UnsampledKernelFrame], Math.Max(1, nanos / samples.PeriodNanos), nanos);
         samples.Note(QualityIssueKind.KernelNotSampled, $"{nanos / 1_000_000} ms in the kernel measured, not sampled (kernel.perf_event_paranoid is above 1): " +

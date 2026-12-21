@@ -239,7 +239,7 @@ Sample types: `delay` (wait time, the default) and `contentions` (count). The fr
 ```console
 $ go tool pprof -top -nodecount=3 out/mutex.pb.gz
 File: [dotnet]
-dotnet-pprof: Contention Start/Stop, every contention, stack at Start
+dotnet-pprof: Contention Start/Stop, every contention, stack at Start; a wait counts for its time inside the recording; one that began before it is not seen (the runtime writes no events for it)
 Type: delay
 Duration: 4.11s, Total samples = 5365.49ms (130.40%)
       flat  flat%   sum%        cum   cum%

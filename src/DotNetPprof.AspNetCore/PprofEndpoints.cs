@@ -181,6 +181,8 @@ public static class PprofEndpoints
             {
                 if (answered) return;
                 SetProfileHeaders();
+                // Not known yet, and a header cannot follow later. Said, not left out, so a client does not take it for ok.
+                response.Headers[QualityHeader] = QualityNotKnown;
                 await response.StartAsync(ctx.RequestAborted);
                 await response.Body.FlushAsync(ctx.RequestAborted); // Kestrel holds the headers until a flush.
             }
@@ -188,15 +190,18 @@ public static class PprofEndpoints
         }
     }
 
-    /// <summary>The headers go out this long before go tool pprof would stop waiting for them.</summary>
-    private const double HeaderMarginSeconds = 1;
+    /// <summary>The headers go out this long before go tool pprof would stop waiting for them (tests change it).</summary>
+    internal static double HeaderMarginSeconds = 1;
 
     /// <summary>
     /// The profile's quality, for a client that checks it (curl -D -): <c>ok</c> or <c>degraded</c>, the kinds of the
     /// issues that degrade it, and the share of records lost where it is measured. go tool pprof ignores it; the app's
-    /// log has the messages.
+    /// log has the messages. Every 200 has it: <see cref="QualityNotKnown"/> when the headers went out before the
+    /// profile was made. The profile's own comments have the issues in every case.
     /// </summary>
     internal const string QualityHeader = "X-Dotnet-Pprof-Quality";
+
+    internal const string QualityNotKnown = "unknown; reason=headers-sent-first";
 
     internal static string QualityHeaderValue(RecordingQuality quality)
     {
