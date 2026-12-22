@@ -119,7 +119,7 @@ public class AtStop
     public long NettraceRead()
     {
         long n = 0;
-        new NettraceReader().Read(_nettrace, (in TraceEventRecord e) => n += e.Stack.Length);
+        new NettraceReader().Read(new MemoryStream(_nettrace), (in TraceEventRecord e) => n += e.Stack.Length);
         return n;
     }
 

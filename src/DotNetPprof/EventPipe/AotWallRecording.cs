@@ -88,7 +88,8 @@ internal sealed class AotWallRecording
         _symbolizer.CodeDirectory = codeDirectory;
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack)>>();
         var reader = new NettraceReader();
-        reader.Read(_trace.GetBuffer().AsSpan(0, (int)_trace.Length), (in TraceEventRecord e) =>
+        _trace.Position = 0;
+        reader.Read(_trace, (in TraceEventRecord e) =>
         {
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
             // On Linux the trace's timestamps are CLOCK_MONOTONIC ticks, Stopwatch's clock (its header says the frequency).
@@ -116,6 +117,7 @@ internal sealed class AotWallRecording
         var b = NativeProfileConverter.Convert(samples, _symbolizer, "wall",
             "dotnet-pprof: wall clock, all managed threads incl. waiting ones (NativeAOT SampleProfiler, names from ELF symbols)",
             source: ProfileSource.Runtime);
+        EventPipeLoss.Of(reader).AddTo(b, ProfileKind.Wall);
         b.AddComment($"dotnet-pprof nettrace: {_trace.Length / 1024}KB events={reader.EventCount}");
         return b;
     }

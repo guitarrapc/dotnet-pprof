@@ -128,7 +128,7 @@ public sealed class EndpointTests
             var response = await client.GetAsync("/debug/pprof/allocs?seconds=1", Token);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             var quality = Assert.Single(response.Headers.GetValues("X-Dotnet-Pprof-Quality"));
-            Assert.Equal(headersFirst ? "unknown; reason=headers-sent-first" : "ok; source=runtime", quality);
+            Assert.Equal(headersFirst ? "unknown; reason=headers-sent-first" : "ok; source=runtime; lost=0%", quality);
             var body = await response.Content.ReadAsByteArrayAsync(Token);
             Assert.True(body.Length > 2 && body[0] == 0x1f && body[1] == 0x8b);
         }

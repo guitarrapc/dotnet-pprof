@@ -22,10 +22,14 @@ internal readonly ref struct TraceEventRecord
 /// Reads the nettrace format of EventPipe (version 5, what .NET 5 to 10 write) without TraceEvent, so it runs
 /// under NativeAOT. It gives raw events: metadata, thread, timestamp, the stack as addresses and the payload bytes.
 /// Decoding a payload is up to the caller, by provider, event id and version.
+/// It also counts the events the runtime dropped (<see cref="LostEvents"/>), for the traces of JIT apps too:
+/// TraceEvent's own count (EventsLost) jumps to int.MaxValue when the OS gives a new thread the id of an ended one.
 /// Format: https://github.com/microsoft/perfview/blob/main/src/TraceEvent/EventPipe/EventPipeFormat.md
 /// </summary>
 internal sealed class NettraceReader
 {
+    private const string RundownProvider = "Microsoft-Windows-DotNETRuntimeRundown";
+
     private const byte TagNullReference = 1;
     private const byte TagBeginPrivateObject = 5;
     private const byte TagEndObject = 6;
@@ -43,39 +47,61 @@ internal sealed class NettraceReader
 
     private readonly Dictionary<int, EventMetadata> _metadata = new();
     private readonly Dictionary<int, ulong[]> _stacks = new();
+    // The last event of each writing thread: the runtime numbers a thread's events from 1, the dropped ones included.
+    private readonly Dictionary<long, (int Sequence, bool Rundown)> _threads = new();
 
     public long QpcFrequency { get; private set; } = 1;
     public long SyncTimeQpc { get; private set; }
     public int PointerSize { get; private set; } = 8;
     public int ProcessId { get; private set; }
+    /// <summary>The events read, the rundown's included.</summary>
     public long EventCount { get; private set; }
+    /// <summary>The events of the runtime's rundown (method and module names, written at the stop) among <see cref="EventCount"/>.</summary>
+    public long RundownEventCount { get; private set; }
+
+    /// <summary>
+    /// The events the runtime dropped because its buffer was full, the rundown's aside: the gaps in the threads'
+    /// sequence numbers. Which events they were is not in the trace. Exact for each thread in the trace, and a lower bound for the
+    /// recording: a thread whose events were all dropped leaves nothing in it.
+    /// </summary>
+    public long LostEvents { get; private set; }
+
+    /// <summary>The dropped events of the rundown: names are missing for them, no samples.</summary>
+    public long LostRundownEvents { get; private set; }
+
+    /// <summary>True when the trace has its end: a session cut off (process exit) has none.</summary>
+    public bool Complete { get; private set; }
 
     /// <summary>The ticks per second of the timestamps of a trace file, from its header; 0 when it has none.</summary>
     public static long ReadQpcFrequency(string nettrace)
     {
         using var file = File.OpenRead(nettrace);
-        var header = new byte[256]; // the Trace object is the first one, right after the magic
-        var length = file.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
         var reader = new NettraceReader { _headerOnly = true, QpcFrequency = 0 };
-        try { reader.Read(header.AsSpan(0, length), (in TraceEventRecord _) => { }); }
+        try { reader.Read(file, onEvent: null); }
         catch (Exception) { return 0; }
         return reader.QpcFrequency;
     }
 
     private bool _headerOnly;
 
-    /// <summary>Reads the whole trace and calls <paramref name="onEvent"/> for every event, in file order.</summary>
-    public void Read(ReadOnlySpan<byte> data, EventHandler onEvent)
+    /// <summary>Reads the whole trace, one block in memory at a time, and calls <paramref name="onEvent"/> for every event, in file order.</summary>
+    /// <param name="data">The trace, from its start.</param>
+    /// <param name="onEvent">Null to only count the events; the stacks are not read then.</param>
+    public void Read(Stream data, EventHandler? onEvent)
     {
-        var r = new SpanReader(data);
+        var r = new BlockReader(data);
         if (!r.Bytes(8).SequenceEqual("Nettrace"u8)) throw new InvalidDataException("not a nettrace file");
         var serializerLength = r.Int32();
-        r.Skip(serializerLength); // "!FastSerialization.1"
+        r.Bytes(serializerLength); // "!FastSerialization.1"
 
-        while (r.Remaining > 0)
+        while (!r.AtEnd)
         {
             var tag = r.Byte();
-            if (tag == TagNullReference) break; // end of the stream
+            if (tag == TagNullReference) // end of the stream
+            {
+                Complete = true;
+                break;
+            }
             Expect(tag, TagBeginPrivateObject);
             Expect(r.Byte(), TagBeginPrivateObject);
             Expect(r.Byte(), TagNullReference);
@@ -86,7 +112,7 @@ internal sealed class NettraceReader
 
             if (name == "Trace")
             {
-                r.Skip(16); // SYSTEMTIME of the sync point
+                r.Bytes(16); // SYSTEMTIME of the sync point
                 SyncTimeQpc = r.Int64();
                 QpcFrequency = Math.Max(1, r.Int64());
                 PointerSize = r.Int32();
@@ -104,8 +130,8 @@ internal sealed class NettraceReader
                 {
                     case "MetadataBlock": ReadEventBlock(block, metadata: true, onEvent); break;
                     case "EventBlock": ReadEventBlock(block, metadata: false, onEvent); break;
-                    case "StackBlock": ReadStackBlock(block); break;
-                    case "SPBlock": _stacks.Clear(); break; // a sequence point: the stack ids start over
+                    case "StackBlock" when onEvent is not null: ReadStackBlock(block); break;
+                    case "SPBlock": ReadSequencePoint(block); break;
                 }
             }
             Expect(r.Byte(), TagEndObject);
@@ -130,7 +156,42 @@ internal sealed class NettraceReader
         }
     }
 
-    private void ReadEventBlock(ReadOnlySpan<byte> block, bool metadata, EventHandler onEvent)
+    /// <summary>A sequence point: how far each thread had counted, so events dropped after its last written one show too.</summary>
+    private void ReadSequencePoint(ReadOnlySpan<byte> block)
+    {
+        _stacks.Clear(); // the stack ids start over
+        var r = new SpanReader(block);
+        r.Int64(); // timestamp
+        var count = r.Int32();
+        for (var i = 0; i < count; i++)
+        {
+            var thread = r.Int64();
+            var sequence = r.Int32();
+            CountLost(thread, sequence, rundown: null);
+        }
+    }
+
+    /// <summary>Moves <paramref name="thread"/> to <paramref name="sequence"/>; the numbers skipped are dropped events.</summary>
+    /// <param name="thread">The thread that wrote the events.</param>
+    /// <param name="sequence">The number of the event read, or the thread's last number at a sequence point.</param>
+    /// <param name="rundown">Whether the event read is one of the rundown; null at a sequence point.</param>
+    private void CountLost(long thread, int sequence, bool? rundown)
+    {
+        _threads.TryGetValue(thread, out var last); // a new thread: nothing written yet, 0
+        var expected = rundown is null ? last.Sequence : last.Sequence + 1;
+        var lost = unchecked(sequence - expected);
+        // Going back: the id was given to a new thread, which counts from 1 again.
+        if (lost < 0) lost = rundown is null ? 0 : Math.Max(0, sequence - 1);
+        if (lost > 0)
+        {
+            // The rundown's own thread wrote nothing before: what it misses at its start is rundown too.
+            if (last.Rundown || (rundown == true && last.Sequence == 0)) LostRundownEvents += lost;
+            else LostEvents += lost;
+        }
+        _threads[thread] = (sequence, rundown ?? last.Rundown);
+    }
+
+    private void ReadEventBlock(ReadOnlySpan<byte> block, bool metadata, EventHandler? onEvent)
     {
         var r = new SpanReader(block);
         var headerSize = r.Int16();
@@ -139,8 +200,8 @@ internal sealed class NettraceReader
         var compressed = (flags & 1) != 0;
 
         // The compressed header carries only what changed since the previous event of the block.
-        int metadataId = 0, stackId = 0;
-        long threadId = 0, timestamp = 0;
+        int metadataId = 0, stackId = 0, sequence = 0;
+        long threadId = 0, captureThreadId = 0, timestamp = 0;
         var payloadSize = 0;
         while (r.Remaining > 0)
         {
@@ -150,10 +211,11 @@ internal sealed class NettraceReader
                 if ((f & FlagMetadataId) != 0) metadataId = (int)r.VarUInt32();
                 if ((f & FlagCaptureThreadAndSequence) != 0)
                 {
-                    r.VarUInt32(); // sequence number delta
-                    r.VarUInt64(); // capture thread
+                    sequence = unchecked(sequence + (int)r.VarUInt32() + 1);
+                    captureThreadId = (long)r.VarUInt64();
                     r.VarUInt32(); // processor
                 }
+                else if (metadataId != 0) sequence++;
                 if ((f & FlagThreadId) != 0) threadId = (long)r.VarUInt64();
                 if ((f & FlagStackId) != 0) stackId = (int)r.VarUInt32();
                 timestamp += (long)r.VarUInt64();
@@ -165,9 +227,9 @@ internal sealed class NettraceReader
             {
                 r.Int32(); // event size
                 metadataId = r.Int32() & 0x7FFFFFFF; // the high bit says "sorted"
-                r.Int32(); // sequence number
+                sequence = r.Int32();
                 threadId = r.Int64();
-                r.Int64(); // capture thread
+                captureThreadId = r.Int64();
                 r.Int32(); // processor
                 stackId = r.Int32();
                 timestamp = r.Int64();
@@ -182,11 +244,15 @@ internal sealed class NettraceReader
                 ReadMetadata(payload);
                 continue;
             }
-            if (!_metadata.TryGetValue(metadataId, out var meta)) continue;
+            var known = _metadata.TryGetValue(metadataId, out var meta);
+            var rundown = known && meta!.Provider == RundownProvider;
+            CountLost(captureThreadId, sequence, rundown);
+            if (!known) continue;
             EventCount++;
-            onEvent(new TraceEventRecord
+            if (rundown) RundownEventCount++;
+            onEvent?.Invoke(new TraceEventRecord
             {
-                Metadata = meta,
+                Metadata = meta!,
                 ThreadId = threadId,
                 Timestamp = timestamp,
                 Stack = stackId != 0 && _stacks.TryGetValue(stackId, out var stack) ? stack : [],
@@ -210,6 +276,30 @@ internal sealed class NettraceReader
     private static void Expect(byte actual, byte expected)
     {
         if (actual != expected) throw new InvalidDataException($"nettrace: expected tag {expected}, found {actual}");
+    }
+
+    /// <summary>Little-endian reads over the file, up to the size of a block. A span is valid until the next read.</summary>
+    private sealed class BlockReader(Stream stream)
+    {
+        private byte[] _buffer = new byte[256];
+        private long _pos;
+
+        public bool AtEnd => stream.Position >= stream.Length;
+
+        public ReadOnlySpan<byte> Bytes(int count)
+        {
+            if (count < 0 || count > stream.Length - stream.Position) throw new InvalidDataException("nettrace: unexpected end of data");
+            if (_buffer.Length < count) _buffer = new byte[Math.Max(count, _buffer.Length * 2)];
+            var bytes = _buffer.AsSpan(0, count);
+            stream.ReadExactly(bytes);
+            _pos += count;
+            return bytes;
+        }
+
+        public void AlignTo4() => Bytes((int)(-_pos & 3));
+        public byte Byte() => Bytes(1)[0];
+        public int Int32() => BinaryPrimitives.ReadInt32LittleEndian(Bytes(4));
+        public long Int64() => BinaryPrimitives.ReadInt64LittleEndian(Bytes(8));
     }
 }
 
