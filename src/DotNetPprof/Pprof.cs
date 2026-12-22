@@ -156,13 +156,15 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private readonly (ProfileKind Kind, string Path)[] _targets;
     private readonly EventHandler _onProcessExit;
     private int _signalled;
-    private Task<PprofResult>? _stopping;
-    private Task<PprofResult>? _stoppingForCaller;
+    private int _stopping;
     private StrongBox<int>? _exitCode; // at the start of the exit
     private volatile int _exitThread; // the thread that ends the process, once it waits for the files
     // Set when the files are in place (or failed), before the messages about them.
     private readonly TaskCompletionSource<PprofResult> _files = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly Lock _lock = new();
+    // Set after those messages.
+    private readonly TaskCompletionSource<PprofResult> _reported = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Set last: what the callers of Stop wait for.
+    private readonly TaskCompletionSource<PprofResult> _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal PprofSession(ProfileRecording recording, (ProfileKind Kind, string Path)[] targets)
     {
@@ -194,53 +196,28 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Writes the files before the process ends (<paramref name="signal"/>, or ProcessExit when null). Nothing here may
-    /// keep it from ending: not a stderr that blocks (a full pipe nobody reads), not a thread pool whose threads are all
-    /// blocked, which the stop needs. So the messages have their own thread, and both waits have an end.
+    /// Writes the files before the process ends (<paramref name="signal"/>, or ProcessExit when null). The stop needs no
+    /// thread pool, which may be blocked, and a stderr that blocks (a full pipe nobody reads) must not keep the process
+    /// from ending: the messages have their own thread, and the wait for them has an end.
     /// </summary>
     private void StopBeforeExit(PosixSignal? signal)
     {
-        var done = new ManualResetEventSlim();
-        var stopped = false;
-        var messages = new Thread(() =>
+        StartStop();
+        var messages = signal is null ? null : ProfilerThreads.Run("dotnet-pprof exit", () =>
         {
             // Windows delivers a second signal only after the handler of the first returned.
-            if (signal is not null)
-                Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles" + (OperatingSystem.IsWindows() ? "" : " (send it again to quit without them)"));
-            done.Wait();
-            if (!stopped)
-                Report($"dotnet-pprof: the profiles are not written: the thread pool ran nothing for {PoolTimeout.TotalSeconds:0} s (all its threads are blocked), and the process is ending");
-            else if (signal is not null)
-                foreach (var output in _files.Task.Result.Outputs.Where(o => o.Written)) Report($"dotnet-pprof: wrote {output.Path}");
-        }) { IsBackground = true, Name = "dotnet-pprof exit" };
-        messages.Start();
-
-        stopped = WaitForFiles();
-        done.Set();
+            Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles" + (OperatingSystem.IsWindows() ? "" : " (send it again to quit without them)"));
+            foreach (var output in _files.Task.GetAwaiter().GetResult().Outputs.Where(o => o.Written)) Report($"dotnet-pprof: wrote {output.Path}");
+            return true;
+        });
+        _files.Task.Wait();
         var clock = Stopwatch.StartNew();
-        messages.Join(MessageTimeout);
+        messages?.Wait(MessageTimeout);
         // The stop itself reports the failed and degraded profiles.
-        if (stopped && MessageTimeout - clock.Elapsed is var left && left > TimeSpan.Zero) _stopping!.Wait(left);
+        if (MessageTimeout - clock.Elapsed is var left && left > TimeSpan.Zero) _reported.Task.Wait(left);
     }
 
-    private static readonly TimeSpan PoolTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan MessageTimeout = TimeSpan.FromSeconds(1);
-
-    /// <summary>
-    /// Stops and waits for the files, as long as it takes while the thread pool works. False when it ran nothing for
-    /// <see cref="PoolTimeout"/>: the stop would not go on either.
-    /// </summary>
-    private bool WaitForFiles()
-    {
-        _ = StopOnce();
-        while (!_files.Task.IsCompleted)
-        {
-            var alive = Task.Run(static () => { });
-            if (Task.WaitAny([_files.Task, alive], PoolTimeout) < 0) return false;
-            _files.Task.Wait(TimeSpan.FromMilliseconds(500));
-        }
-        return true;
-    }
 
     /// <summary>The files this session writes, as full paths (fixed at the start).</summary>
     public IReadOnlyList<string> Paths => _targets.Select(t => t.Path).ToArray();
@@ -248,26 +225,16 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     /// <summary>Stops recording and writes the files. Never throws; the result tells which files were written.</summary>
     public Task<PprofResult> StopAsync()
     {
-        var stopping = StopOnce();
+        StartStop();
         // A ProcessExit handler of the app, after ours: the exit waits for it.
-        if (_exitThread == Environment.CurrentManagedThreadId) return stopping;
-        lock (_lock) return _stoppingForCaller ??= ReturnAfterExitAsync(stopping);
+        return _exitThread == Environment.CurrentManagedThreadId ? _reported.Task : _stopped.Task;
     }
 
-    private Task<PprofResult> StopOnce()
+    private void StartStop()
     {
-        lock (_lock) return _stopping ??= StopCoreAsync();
-    }
-
-    /// <summary>
-    /// When the process is ending, the caller waited for the same files as the exit, and is often Main: it would return at
-    /// the same moment as the exit goes on, and its result could become the exit code. So the exit goes first.
-    /// </summary>
-    private async Task<PprofResult> ReturnAfterExitAsync(Task<PprofResult> stopping)
-    {
-        var result = await stopping.ConfigureAwait(false);
-        if (_exitThread != 0) await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-        return result;
+        if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
+        var stop = Stopwatch.GetTimestamp();
+        ProfilerThreads.Run("dotnet-pprof stop", () => { StopCore(stop); return true; });
     }
 
     /// <inheritdoc cref="StopAsync"/>
@@ -277,12 +244,12 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
 
     public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
 
-    private async Task<PprofResult> StopCoreAsync()
+    private void StopCore(long stop)
     {
         // The recording stays the only one until its files are in place: a later one could otherwise write the same
         // path first, and have its profile replaced (or deleted as stale) by this older one.
         PprofResult result;
-        try { result = await StopAndWriteAsync().ConfigureAwait(false); }
+        try { result = StopAndWrite(stop); }
         catch (Exception e)
         {
             // Not expected; the contract holds anyway.
@@ -298,16 +265,20 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         _files.SetResult(result);
         // After the release: a stderr that blocks (a full pipe) does not keep the profiler busy.
         foreach (var output in result.Outputs) Report(output);
-        return result;
+        _reported.SetResult(result);
+        // When the process is ending, the caller waited for the same files as the exit, and is often Main: it would return
+        // at the same moment as the exit goes on, and its result could become the exit code. So the exit goes first.
+        if (_exitThread != 0) Thread.Sleep(TimeSpan.FromSeconds(1));
+        _stopped.SetResult(result);
     }
 
-    private async Task<PprofResult> StopAndWriteAsync()
+    private PprofResult StopAndWrite(long stop)
     {
         IReadOnlyDictionary<ProfileKind, Proto.ProfileBuilder> profiles;
         IReadOnlyDictionary<ProfileKind, Exception> errors;
         try
         {
-            (profiles, errors) = await _recording.StopPartialAsync(release: false).ConfigureAwait(false);
+            (profiles, errors) = _recording.StopPartial(stop, release: false);
         }
         catch (Exception e)
         {

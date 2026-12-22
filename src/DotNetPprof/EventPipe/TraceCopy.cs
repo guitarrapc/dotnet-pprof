@@ -41,6 +41,13 @@ internal sealed class TraceCopy : IDisposable
     /// <summary>Ends with the stream; fails with the write error, if there was one.</summary>
     public Task Completion => _completion.Task;
 
+    /// <summary>Waits for the end without failing. False when it did not come in time.</summary>
+    public bool WaitForEnd(TimeSpan timeout)
+    {
+        try { return Completion.Wait(timeout); }
+        catch (AggregateException) { return true; }
+    }
+
     /// <summary>Why the trace is not whole: the file could not be written. Null as long as it could.</summary>
     public Exception? WriteError { get; private set; }
 

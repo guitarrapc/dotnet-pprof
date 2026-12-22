@@ -74,17 +74,17 @@ internal sealed class AotWallRecording
     /// Stops the recording only. The conversion (<see cref="Convert"/>) runs after every sampler has stopped, so
     /// it is not in this profile, and the conversion of the others is not either.
     /// </summary>
-    public async Task StopRecordingAsync()
+    public void StopRecording()
     {
         _symbolizer.Snapshot();
         try
         {
-            await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
-            await _copy.Completion.ConfigureAwait(false);
+            _session.Stop();
+            _copy.Completion.GetAwaiter().GetResult();
         }
         catch
         {
-            await ReleaseAsync().ConfigureAwait(false); // no profile will be made
+            Release(); // no profile will be made
             throw;
         }
         finally
@@ -96,23 +96,23 @@ internal sealed class AotWallRecording
     }
 
     /// <summary>Ends the session and drops what it recorded: no profile is made from it.</summary>
-    public async Task AbortAsync()
+    public void Abort()
     {
-        try { await _session.StopAsync(CancellationToken.None).ConfigureAwait(false); }
-        finally { await ReleaseAsync().ConfigureAwait(false); }
+        try { _session.Stop(); }
+        finally { Release(); }
     }
 
     // Ending the session ends its stream, and the copy with it; closing the trace deletes it.
-    private async Task ReleaseAsync()
+    private void Release()
     {
         _session.Dispose();
-        if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+        _copy.WaitForEnd(TimeSpan.FromSeconds(2));
         _copy.Dispose();
-        await _trace.DisposeAsync().ConfigureAwait(false);
+        _trace.Dispose();
     }
 
     /// <summary>
-    /// The wall profile of what <see cref="StopRecordingAsync"/> recorded, inside <paramref name="window"/>: the session
+    /// The wall profile of what <see cref="StopRecording"/> recorded, inside <paramref name="window"/>: the session
     /// takes a while to end, and its samples after the stop was asked for are left out.
     /// </summary>
     public ProfileBuilder Convert(RecordingWindow window, string? codeDirectory = null)

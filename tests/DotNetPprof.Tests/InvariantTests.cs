@@ -156,7 +156,7 @@ public sealed class OutputInvariantTests : IDisposable
     }
 
     [Fact]
-    public async Task EventReaderNeedsNoThreadPoolAndIsInNoProfile()
+    public void EventReaderNeedsNoThreadPoolAndIsInNoProfile()
     {
         // The runtime's sampler sees every managed thread, on every OS: the reader too, unless it is left out by its id.
         var all = "";
@@ -174,7 +174,7 @@ public sealed class OutputInvariantTests : IDisposable
         var recording = EventPipeRecording.Start([ProfileKind.Wall], Environment.ProcessId);
         var start = Stopwatch.GetTimestamp();
         Thread.Sleep(300);
-        await recording.StopAsync(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
+        recording.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
         Assert.Contains(nameof(BlockedStream), all);
         Assert.DoesNotContain(nameof(BlockedStream), withoutOwn);
         Assert.Contains(nameof(EventReaderNeedsNoThreadPoolAndIsInNoProfile), withoutOwn);
@@ -184,7 +184,7 @@ public sealed class OutputInvariantTests : IDisposable
         recording = EventPipeRecording.Start([ProfileKind.Wall], Environment.ProcessId);
         start = Stopwatch.GetTimestamp();
         Thread.Sleep(300);
-        var (profiles, _) = await recording.StopAsync(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
+        var (profiles, _) = recording.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
         var own = Text(profiles[ProfileKind.Wall]);
         Assert.Contains(nameof(EventReaderNeedsNoThreadPoolAndIsInNoProfile), own);
         Assert.DoesNotContain(nameof(TraceCopy), own);

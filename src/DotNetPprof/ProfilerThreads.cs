@@ -44,6 +44,24 @@ internal static partial class ProfilerThreads
 
     public static void AddCopySystemTime(long nanos) => Interlocked.Add(ref s_copySystemNanos, nanos);
 
+    /// <summary>
+    /// Runs the work on a thread of its own and not on the thread pool, whose threads can all be blocked: that is often
+    /// what is being profiled, and the work would never start. So the work must not wait for the pool either. A caller
+    /// that waits for the task synchronously needs no pool thread. Where the OS gives no thread, the caller does the work.
+    /// </summary>
+    public static Task<T> Run<T>(string name, Func<T> work)
+    {
+        var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Work()
+        {
+            try { done.SetResult(work()); }
+            catch (Exception e) { done.SetException(e); }
+        }
+        try { new Thread(Work) { IsBackground = true, Name = name }.UnsafeStart(); }
+        catch (OutOfMemoryException) { Work(); } // what the runtime throws at a limit of threads (ulimit -u, a container's pids)
+        return done.Task;
+    }
+
     private static int CurrentId()
     {
         try

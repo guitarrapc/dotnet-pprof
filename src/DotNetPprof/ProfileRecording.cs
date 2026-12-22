@@ -233,18 +233,22 @@ internal sealed class ProfileRecording
     }
 
     /// <summary>Stops every part and converts what was recorded. Returns one profile per requested kind.</summary>
-    public async Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
+    public Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
     {
-        var (profiles, errors) = await StopPartialAsync().ConfigureAwait(false);
-        if (errors.Count > 0) ExceptionDispatchInfo.Throw(errors.Values.First());
-        return profiles;
+        var stop = Stopwatch.GetTimestamp();
+        return ProfilerThreads.Run("dotnet-pprof stop", () =>
+        {
+            var (profiles, errors) = StopPartial(stop);
+            if (errors.Count > 0) ExceptionDispatchInfo.Throw(errors.Values.First());
+            return profiles;
+        });
     }
 
     /// <summary>
     /// Stops every part and releases it without making any profile: no full GC (heap), no symbols, no conversion.
     /// For a recording whose result nobody reads (the request was cancelled, the start failed). Never throws.
     /// </summary>
-    public async Task AbortAsync()
+    public void Abort()
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
         try
@@ -252,11 +256,11 @@ internal sealed class ProfileRecording
             try { _native?.Dispose(); } catch { /* released as far as it goes */ }
             if (_aotWall is not null)
             {
-                try { await _aotWall.AbortAsync().ConfigureAwait(false); } catch { }
+                try { _aotWall.Abort(); } catch { }
             }
             if (_eventPipe is not null)
             {
-                try { await _eventPipe.AbortAsync().ConfigureAwait(false); } catch { }
+                try { _eventPipe.Abort(); } catch { }
             }
         }
         finally
@@ -268,23 +272,25 @@ internal sealed class ProfileRecording
     /// <summary>Lets the next recording start. Once per recording: more calls do nothing.</summary>
     public void Release() => Interlocked.Exchange(ref _gate, null)?.Release();
 
-    /// <summary><see cref="AbortAsync"/>, waited for. Safe on a UI thread: nothing in it resumes on the caller's context.</summary>
-    public void Abort() => AbortAsync().GetAwaiter().GetResult();
+    /// <summary><see cref="Abort"/> on a thread of its own.</summary>
+    public Task AbortAsync() => ProfilerThreads.Run("dotnet-pprof stop", () => { Abort(); return true; });
 
     /// <summary>
     /// Stops every part and converts what was recorded: the profiles that could be made, and the error of each
     /// kind that could not (it is missing from the profiles). Every part is stopped and released, also when one fails.
     /// </summary>
+    /// <remarks>It uses no thread pool thread, and neither may what it calls (<see cref="ProfilerThreads.Run"/>).</remarks>
+    /// <param name="stop">When the stop was asked for (a <see cref="Stopwatch"/> timestamp): the recording ends there.</param>
     /// <param name="release">
     /// False when the caller still has to put the profiles in their place (files): the next recording cannot start
     /// before the caller's <see cref="Release"/>, which it must call however this ends.
     /// </param>
-    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors)> StopPartialAsync(bool release = true)
+    public (IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors) StopPartial(long stop, bool release = true)
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
         // The recording ends when the stop is asked for: what the samplers record while they stop is left out.
-        var window = new RecordingWindow(_startTime, _start, Stopwatch.GetTimestamp());
+        var window = new RecordingWindow(_startTime, _start, stop);
         try
         {
             var result = new Dictionary<ProfileKind, ProfileBuilder>();
@@ -308,7 +314,7 @@ internal sealed class ProfileRecording
             Exception? aotWallError = null;
             if (_aotWall is not null)
             {
-                try { await _aotWall.StopRecordingAsync().ConfigureAwait(false); }
+                try { _aotWall.StopRecording(); }
                 catch (Exception e) { aotWallError = e; }
             }
             IReadOnlyDictionary<ProfileKind, ProfileBuilder> eventPipeProfiles = new Dictionary<ProfileKind, ProfileBuilder>();
@@ -316,7 +322,7 @@ internal sealed class ProfileRecording
             {
                 try
                 {
-                    (eventPipeProfiles, var failed) = await _eventPipe.StopAsync(window).ConfigureAwait(false);
+                    (eventPipeProfiles, var failed) = _eventPipe.Stop(window);
                     foreach (var (kind, e) in failed) errors.TryAdd(kind, e);
                 }
                 catch (Exception e) when (_eventPipe.LinesOnly) { _linesMissing = e.Message; } // only the source lines are missing then
@@ -333,7 +339,7 @@ internal sealed class ProfileRecording
                     {
                         try
                         {
-                            var profile = await Task.Run(() => _native!.Convert(kind, _eventPipe?.Lines, CodeDirectory)).ConfigureAwait(false);
+                            var profile = _native!.Convert(kind, _eventPipe?.Lines, CodeDirectory);
                             profile.SetTime(window.StartTime, window.Duration);
                             if (_linesMissing is not null)
                                 profile.AddIssue(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + _linesMissing, degrades: false);
@@ -366,7 +372,7 @@ internal sealed class ProfileRecording
                 {
                     try
                     {
-                        var wall = await Task.Run(() => _aotWall.Convert(window, CodeDirectory)).ConfigureAwait(false);
+                        var wall = _aotWall.Convert(window, CodeDirectory);
                         wall.SetTime(window.StartTime, window.Duration);
                         if (_wallFallback is not null) wall.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
                         result[ProfileKind.Wall] = wall;
