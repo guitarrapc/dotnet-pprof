@@ -31,7 +31,7 @@ internal sealed class EventPipeRecording
     private readonly ProfileKind[] _kinds;
     private readonly EventPipeSession _session;
     private readonly FileStream _file;
-    private readonly Task _copy;
+    private readonly TraceCopy _copy;
     private readonly string _nettrace;
     private readonly TimeSpan _startCost;
     private readonly bool _inProcess;
@@ -45,7 +45,7 @@ internal sealed class EventPipeRecording
         _file = file;
         _nettrace = nettrace;
         _startCost = startCost;
-        _copy = session.EventStream.CopyToAsync(file, CancellationToken.None);
+        _copy = new TraceCopy(session.EventStream, file);
     }
 
     /// <summary>
@@ -79,7 +79,8 @@ internal sealed class EventPipeRecording
                     "Check that DOTNET_EnableDiagnostics is not 0 and that the temp directory " +
                     $"({Path.GetTempPath()}) is writable (for a read-only root filesystem, mount a writable /tmp).", e);
             }
-            var file = File.Create(nettrace);
+            // No buffer: a full disk shows at the write, not when the file is closed.
+            var file = new FileStream(nettrace, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, bufferSize: 0);
             return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, sw.Elapsed, inProcess);
         }
         catch
@@ -139,7 +140,7 @@ internal sealed class EventPipeRecording
                     // ConfigureAwait(false) throughout: Stop and Dispose wait for this synchronously, so a continuation
                     // posted to the caller's SynchronizationContext (a UI thread) would never run.
                     await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
-                    await _copy.ConfigureAwait(false);
+                    await _copy.Completion.ConfigureAwait(false);
                 }
                 catch (ServerNotAvailableException)
                 {
@@ -147,7 +148,8 @@ internal sealed class EventPipeRecording
                     // closed its diagnostics port: the session cannot be stopped, so no rundown happens.
                     // Keep what was recorded so far; methods compiled before the start may stay unnamed.
                     degraded = true;
-                    await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                    await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                    if (_copy.WriteError is { } error) throw error;
                 }
                 await _file.FlushAsync().ConfigureAwait(false);
             }
@@ -155,7 +157,7 @@ internal sealed class EventPipeRecording
             {
                 // After a failed stop the copy may still run: ending the session ends its stream, and the copy with it.
                 _session.Dispose();
-                if (!_copy.IsCompleted) await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
                 await _file.DisposeAsync().ConfigureAwait(false);
             }
             var tStopped = sw.Elapsed;
@@ -229,7 +231,7 @@ internal sealed class EventPipeRecording
         finally
         {
             _session.Dispose();
-            if (!_copy.IsCompleted) await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+            if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
             await _file.DisposeAsync().ConfigureAwait(false);
             TryDelete(_nettrace);
         }

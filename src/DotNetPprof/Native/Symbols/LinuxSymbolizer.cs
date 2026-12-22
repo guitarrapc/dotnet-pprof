@@ -125,6 +125,10 @@ internal sealed class LinuxSymbolizer : ISymbolizer
 
     private List<(ulong Start, ulong Limit, ulong Offset, string File)>? _current;
 
+    // Code without a registration (the jitdump, the perf map) is not known to change.
+    public bool StillRegistered(ulong start) =>
+        _registered is null || !_registered.TryFind(start, NativeCode.LatestEpoch, out NativeCode.Region region) || NativeCode.IsLive(region);
+
     private static bool SamePath(CodeMapping m, ReadOnlySpan<byte> path)
     {
         if (path.IsEmpty) return m.File == "[anon]";

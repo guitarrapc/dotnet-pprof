@@ -6,6 +6,7 @@ using BenchmarkDotNet.Configs;
 using BenchmarkDotNet.Running;
 using BenchmarkDotNet.Validators;
 using DotNetPprof.BenchmarkDotNet;
+using DotNetPprof.EventPipe;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
@@ -94,6 +95,64 @@ public sealed class OutputInvariantTests : IDisposable
     }
 
     [Fact]
+    public void ProfileOfThisRecordingIsNotDeletedAsAnOlderOne()
+    {
+        // One file by two paths that only the file system knows (here a hard link, as a mount), and no way to ask it.
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "makes a hard link with ln");
+        using var stale = File.Create(At("old"));
+        ProfileFile.WriteHook = path =>
+        {
+            if (!path.EndsWith("mutex", StringComparison.Ordinal)) return;
+            using var ln = Process.Start("ln", ["-f", At("allocs"), At("mutex")]);
+            ln.WaitForExit();
+            throw new IOException("no space for a temporary file (test)");
+        };
+        var result = Pprof.Start(new() { Allocs = At("allocs"), Mutex = At("mutex") }).Stop();
+        Assert.Contains("(test)", result.Outputs.Single(o => o.Kind == ProfileKind.Mutex).Error!.Message);
+        Assert.True(File.Exists(At("mutex")));
+        // An older file still goes.
+        ProfileFile.WriteHook = path => { if (path == At("old")) throw new IOException("(test)"); };
+        Assert.False(Pprof.Start(new() { Allocs = At("allocs"), Mutex = At("old") }).Stop().Succeeded);
+        Assert.False(File.Exists(At("old")));
+    }
+
+    [Fact]
+    public void DeviceIsWrittenToAndNotReplaced()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "/dev/fd");
+        using var file = File.Open(At("file"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+        var device = $"/dev/fd/{file.SafeFileHandle.DangerousGetHandle()}";
+        var output = Assert.Single(Pprof.Start(new() { Allocs = device }).Stop().Outputs);
+        Assert.Null(output.Error);
+        Assert.Equal("alloc_space", ValueType(At("file")));
+        // Nor deleted, when there is no profile.
+        Assert.Null(ProfileFile.DeleteStale(device));
+        Assert.True(File.Exists(device));
+    }
+
+    private sealed class FullDisk(int room) : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Length + buffer.Length > room ? throw new IOException("No space left on device (test)") : base.WriteAsync(buffer, cancellationToken);
+    }
+
+    [Fact]
+    public async Task TraceThatCannotBeSavedIsReadToItsEnd()
+    {
+        // The runtime ends a session only when all its events are read.
+        var events = new MemoryStream(new byte[1 << 20]);
+        var copy = new TraceCopy(events, new FullDisk(200_000));
+        var e = await Assert.ThrowsAsync<IOException>(() => copy.Completion);
+        Assert.Contains("No space left", e.Message);
+        Assert.Same(e, copy.WriteError);
+        Assert.Equal(events.Length, events.Position);
+
+        var whole = new MemoryStream();
+        await new TraceCopy(new MemoryStream([1, 2, 3]), whole).Completion;
+        Assert.Equal([1, 2, 3], whole.ToArray());
+    }
+
+    [Fact]
     public void ResolvesLinksAsTheOsDoes()
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "symbolic links need a privilege");
@@ -147,18 +206,79 @@ public sealed class OutputInvariantTests : IDisposable
         Assert.Equal(names, Names()); // for -diff_base
     }
 
+    public sealed class Throwing : IFormattable
+    {
+        public string ToString(string? format, IFormatProvider? provider) => throw new InvalidOperationException("no text (test)");
+        public override string ToString() => "throwing";
+    }
+
+    public class ThrowingParameters
+    {
+        public static IEnumerable<Throwing> Values => [new(), new()];
+        [Benchmark, ArgumentsSource(nameof(Values))] public int Read(Throwing t) => t.GetHashCode();
+    }
+
+    public static class First
+    {
+        public class Same { [Benchmark] public int Run() => 1; }
+    }
+
+    public static class Second
+    {
+        public class Same { [Benchmark] public int Run() => 2; }
+        public class Alone { [Benchmark] public int Run() => 3; }
+    }
+
+    public class Generic<T> { [Benchmark] public int Run() => 4; }
+
+    // As in a process of its own (a filter): no other benchmark ran.
+    private static string[] AloneNames(Type type)
+    {
+        var run = BenchmarkConverter.TypeToBenchmarks(type, ManualConfig.CreateEmpty());
+        return BenchmarkFileNames.Assign([.. run.BenchmarksCases.Select(PprofDiagnoser.NameCase)], []);
+    }
+
+    [Fact]
+    public void ParameterWithoutTextDoesNotEndTheRun() => Assert.Equal(2, AloneNames(typeof(ThrowingParameters)).Distinct().Count());
+
+    [Fact]
+    public void NamesDoNotDependOnWhatElseRuns()
+    {
+        Assert.Equal(["Alone.Run"], AloneNames(typeof(Second.Alone)));
+        // Written out: another name would lose the files of the runs before it (-diff_base).
+        Assert.Equal(["Same.Run-d9519e66"], AloneNames(typeof(First.Same)));
+        Assert.Equal(["Same.Run-61afc6d2"], AloneNames(typeof(Second.Same)));
+        Assert.NotEqual(AloneNames(typeof(Generic<int>)), AloneNames(typeof(Generic<string>)));
+    }
+
+    [Theory]
+    [InlineData("x", 1)]
+    [InlineData("\u3042", 3)]
+    [InlineData("\U0001F600", 4)]
+    [InlineData("\ud800", 3)] // half a character
+    public void LongNameStaysAFileName(string character, int size)
+    {
+        string Name(string end) => BenchmarkFileNames.Assign([new("B.Run-" + string.Concat(Enumerable.Repeat(character, 300)) + end, "Job", end)], [])[0];
+        Assert.NotEqual(Name("a"), Name("b"));
+        Assert.Equal(Name("a"), Name("a"));
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(Name("a")), 209 - size, 209);
+        var path = At(Name("a") + ".allocs.pb.gz");
+        var (error, _) = ProfileFile.Write(new ProfileBuilder().AddSampleType("samples", "count"), path);
+        Assert.Null(error);
+    }
+
     [Fact]
     public void NamesStayApartWhateverTheIdentitiesAre()
     {
-        BenchmarkFileNames.Case Case(string identity, string name = "B.Run", bool shortened = false) => new(name, "Job", identity, shortened);
+        BenchmarkFileNames.Case Case(string identity, string name = "B.Run", bool ambiguous = false) => new(name, "Job", identity, ambiguous);
         // The same identity twice, and a benchmark whose own name is the hashed name of another.
         var hashed = BenchmarkFileNames.Assign([Case("x"), Case("y")], [])[0];
         BenchmarkFileNames.Case[] cases = [Case("other", hashed), Case("x"), Case("x"), Case("y")];
         var names = BenchmarkFileNames.Assign(cases, []);
         Assert.Equal(4, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
         Assert.Equal(names, BenchmarkFileNames.Assign(cases, []));
-        // Shortened names, each alone in its process (a filter), in one artifacts folder.
-        Assert.NotEqual(BenchmarkFileNames.Assign([Case("x", shortened: true)], []), BenchmarkFileNames.Assign([Case("y", shortened: true)], []));
+        // Ambiguous names, each alone in its process (a filter), in one artifacts folder.
+        Assert.NotEqual(BenchmarkFileNames.Assign([Case("x", ambiguous: true)], []), BenchmarkFileNames.Assign([Case("y", ambiguous: true)], []));
         // The two forms of one accented letter are one name on macOS.
         Assert.NotEqual(names[0], BenchmarkFileNames.Assign([Case("1", "B.\u00e9"), Case("2", "B.e\u0301")], [])[1]);
         Assert.All(BenchmarkFileNames.Assign([Case("1", "B.\u00e9"), Case("2", "B.e\u0301")], []), n => Assert.Matches("-[0-9a-f]{8}$", n));
@@ -384,6 +504,60 @@ public sealed unsafe class SharedStateInvariantTests : IDisposable
         Assert.Equal([("f1", "f1", (byte?)0x77), ("f2", "f2", (byte?)0x51)], Disassembled(Convert("cpu", (code, NativeCode.LatestEpoch), (code + Page, NativeCode.LatestEpoch))));
         Assert.Equal(both, Disassembled(cpu));
         Assert.DoesNotContain(Directory.EnumerateFiles(_dir), f => f.EndsWith(".tmp", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CodeThatCannotBeSavedCostsNoProfile()
+    {
+        var code = Executable(1);
+        NativeCode.Clear();
+        NativeCode.Register((nint)code, 64, "f1");
+        var file = Path.Combine(_dir, "file");
+        File.WriteAllText(file, "");
+        var symbols = new LinuxSymbolizer(perfMapPath: "/nonexistent/perf.map") { CodeDirectory = file }; // a directory cannot be made there
+        symbols.Snapshot();
+        var set = new SampleSet { PeriodNanos = 1_000_000, Records = 1 };
+        set.Add(1, [code], 1_000_000, NativeCode.LatestEpoch);
+        var b = NativeProfileConverter.Convert(set, symbols, "cpu");
+        Assert.Equal(1, b.SampleCount);
+        var issue = Assert.Single(b.Quality!.Issues, i => i.Kind == QualityIssueKind.CodeNotSaved);
+        Assert.False(issue.Degrades);
+        Assert.Contains(file, issue.Message);
+    }
+
+    [Fact]
+    public void CodeReplacedDuringTheConversionIsNotSavedUnderTheOldName()
+    {
+        var code = Executable(2);
+        NativeCode.Clear();
+        NativeCode.Retain();
+        try
+        {
+            NativeCode.Register((nint)code, 64, "old");
+            NativeCode.Register((nint)(code + Page), 64, "kept");
+            var symbols = new LinuxSymbolizer(perfMapPath: "/nonexistent/perf.map");
+            symbols.Snapshot();
+            Assert.Equal("old", symbols.Resolve(code, false).Function); // the names are read
+            Assert.True(symbols.StillRegistered(code));
+            new Span<byte>((void*)code, Page).Fill(0x77);
+            NativeCode.Register((nint)code, 64, "old");
+            Assert.False(symbols.StillRegistered(code));
+            CodeDump.Function[] functions = [new(code, code + 64, "old"), new(code + Page, code + Page + 64, "kept")];
+            var saved = CodeDump.Write(_dir, "x", functions, (code, code + 2 * Page), symbols.StillRegistered)!.Value;
+            Assert.Equal(["kept"], saved.Functions.Select(f => f.Name));
+            Assert.False(ElfFile.TryRead(saved.Path)!.Symbols.TryFind(code, out _, out _));
+            NativeCode.Clear();
+            Assert.Null(CodeDump.Write(_dir, "x", functions, (code, code + 2 * Page), symbols.StillRegistered));
+        }
+        finally { NativeCode.Release(); }
+    }
+
+    [Fact]
+    public void LongMappingNameStaysAFileName()
+    {
+        var code = Executable(1);
+        var saved = CodeDump.Write(_dir, "/" + new string('m', 1000), [new(code, code + 64, "f")], (code, code + Page))!.Value;
+        Assert.True(File.Exists(saved.Path));
     }
 
     [Theory]

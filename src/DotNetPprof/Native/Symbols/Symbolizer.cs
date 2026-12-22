@@ -59,6 +59,12 @@ internal interface ISymbolizer
     /// <summary>True when the range of the mapping is still mapped as it was: its code can be read now.</summary>
     bool StillMapped(CodeMapping mapping, ulong start, ulong end, bool refresh = false);
 
+    /// <summary>
+    /// False when the generated function at <paramref name="start"/> was replaced since its name was read
+    /// (<see cref="NativeCode"/>): the app runs on during the conversion. Asked after its code was read.
+    /// </summary>
+    bool StillRegistered(ulong start);
+
     /// <summary>The mappings that resolved frames point to.</summary>
     IReadOnlyCollection<CodeMapping> Mappings { get; }
 

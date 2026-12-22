@@ -87,6 +87,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong FlagExcludeCallchainKernel = 1UL << 21;
     private const nuint PERF_FLAG_FD_CLOEXEC = 8;
     private const ulong FlagInherit = 1UL << 1;
+    // Linux 6.0: read() of an event also gives how many of its records were dropped.
+    private const ulong PERF_FORMAT_LOST = 1UL << 4;
     // Linux 5.13: only the threads of the process inherit the event, not its child processes.
     private const ulong FlagInheritThread = 1UL << 35;
     private const nuint PERF_EVENT_IOC_SET_OUTPUT = 0x2405;
@@ -107,7 +109,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private readonly int _minDataPages;
     private readonly Action? _onRescan;
     private readonly Dictionary<int, RingBuffer> _buffers = new(); // by CPU
-    private readonly List<int> _redirected = []; // events that write into another event's buffer
+    private readonly List<(int Cpu, int Fd)> _redirected = []; // events that write into another event's buffer (the CPU's)
     private int _threadsOpened;
     private readonly ManualResetEventSlim _started = new();
     private Exception? _startError;
@@ -120,6 +122,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     // inherit_thread until the kernel refuses it (before 5.13); then the records of child processes are left out by their pid.
     internal bool InheritThread { get => _inheritThread; set => _inheritThread = value; }
     private bool _inheritThread = true;
+    // PERF_FORMAT_LOST until the kernel refuses it (before 6.0): see CountUnreportedLoss.
+    internal bool ReadLost { get => _readLost; set => _readLost = value; }
+    private bool _readLost = true;
     private long _otherProcessRecords;
 
     /// <param name="periodNanos">CPU time between two samples of a thread.</param>
@@ -398,7 +403,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             }
             else
             {
-                _redirected.Add(fd);
+                _redirected.Add((cpu, fd));
             }
         }
         return true;
@@ -455,12 +460,19 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         // A child process (Process.Start forks) would inherit the events too, and its samples would be named from
         // the mappings of this process.
         if (_inheritThread) *(ulong*)(attr + 40) |= FlagInheritThread;
+        if (_readLost) *(ulong*)(attr + 32) = PERF_FORMAT_LOST; // read_format
         *(uint*)(attr + 48) = (uint)(_dataPages * Environment.SystemPageSize / 2);
         if (SampleLinkRegister) *(ulong*)(attr + 80) = Arm64LinkRegister; // sample_regs_user
 
         var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
         if (fd >= 0) return fd;
         if (errno == ESRCH) return -1; // the thread ended meanwhile
+        if (_readLost && _buffers.Count == 0 && errno == EINVAL)
+        {
+            // The first event: a kernel before 6.0 does not know PERF_FORMAT_LOST.
+            _readLost = false;
+            return OpenEvent(tid, cpu, throwOnRefusal);
+        }
         if (_inheritThread && _buffers.Count == 0 && errno is EINVAL or E2BIG)
         {
             // The first event: a kernel before 5.13 does not know inherit_thread. The pid of each record tells
@@ -544,6 +556,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         // Everything written before this point is in some buffer once all are read: process those in time order.
         var safe = (ulong)System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (var buffer in _buffers.Values) Drain(buffer);
+        if (final) CountUnreportedLoss();
         if (_mode == PerfMode.OffCpu) ProcessSwitches(final ? ulong.MaxValue : safe);
     }
 
@@ -555,13 +568,60 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     // in the buffer is known then.
     private void Drain(RingBuffer buffer)
     {
-        _bufferTime = buffer.LastTime;
+        _clock = buffer.Clock;
         buffer.Read(_onRecord ??= OnRecord, _onHead ??= () => NativeCode.EpochStarts(_epochStarts));
-        buffer.LastTime = _bufferTime;
+        _clock.Published = (ulong)System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
-    // The time of the last record of the buffer being read: the records lost after it are younger.
-    private ulong _bufferTime;
+    /// <summary>What tells when the records of a buffer were lost.</summary>
+    private sealed class BufferClock
+    {
+        /// <summary>The time of the last record read: the records lost after it are younger.</summary>
+        public ulong LastTime;
+        /// <summary>When the last read gave its space back (just after): a buffer full until then takes records again.</summary>
+        public ulong Published;
+        /// <summary>The records that the kernel reported as lost, in or out of the recording.</summary>
+        public long Lost;
+    }
+
+    // Of the buffer being read.
+    private BufferClock _clock = new();
+
+    /// <summary>
+    /// The kernel reports lost records only together with the next record that fits: when none follows (the process went
+    /// quiet after a burst, or the recording ended in it), no record says so. The events themselves have the count.
+    /// </summary>
+    private void CountUnreportedLoss()
+    {
+        foreach (var (cpu, buffer) in _buffers)
+        {
+            _clock = buffer.Clock;
+            long lost;
+            if (_readLost)
+            {
+                lost = LostRecords(buffer.Fd) - _clock.Lost;
+                foreach (var (redirectedCpu, fd) in _redirected)
+                    if (redirectedCpu == cpu) lost += LostRecords(fd);
+            }
+            else
+            {
+                // An older kernel has no count. A buffer without room for one more sample has most likely refused some.
+                lost = buffer.WasFull ? 1 : 0;
+            }
+            if (lost <= 0) continue;
+            UnreportedLoss += lost;
+            OnLost(_clock.LastTime, (ulong)System.Diagnostics.Stopwatch.GetTimestamp(), lost);
+        }
+    }
+
+    /// <summary>The records lost that no record of the buffers told of (at least that many, on a kernel without a count).</summary>
+    internal long UnreportedLoss { get; private set; }
+
+    private static long LostRecords(int fd)
+    {
+        var values = stackalloc ulong[2]; // value, lost
+        return LinuxInterop.Read(fd, values, 16) == 16 ? (long)values[1] : 0;
+    }
 
     private readonly List<long> _epochStarts = [];
 
@@ -571,8 +631,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private void OnRecord(uint type, ushort misc, ReadOnlySpan<byte> record)
     {
         var time = RecordTime(type, record);
-        var previous = _bufferTime;
-        _bufferTime = Math.Max(previous, time);
+        var previous = _clock.LastTime;
+        _clock.LastTime = Math.Max(previous, time);
         // A sample has the pid after the ip; a switch record has it first (sample_id). Records of child processes
         // (a kernel without inherit_thread) are left out.
         var pidOffset = type == PERF_RECORD_SAMPLE ? 8 : type == PERF_RECORD_SWITCH ? 0 : -1;
@@ -602,7 +662,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 ParseSwitch(misc, record);
                 break;
             case PERF_RECORD_LOST when record.Length >= 16:
-                OnLost(previous, time, (long)MemoryMarshal.Read<ulong>(record[8..])); // u64 id, lost
+                var lost = (long)MemoryMarshal.Read<ulong>(record[8..]); // u64 id, lost
+                _clock.Lost += lost;
+                OnLost(previous, LostUntil(previous, time), lost);
                 break;
             case PERF_RECORD_THROTTLE:
                 if (InWindow(time)) _set.Throttled++;
@@ -621,8 +683,18 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     }
 
     /// <summary>
-    /// The kernel dropped <paramref name="count"/> records of one buffer, between the record before (<paramref name="after"/>)
-    /// and the one that says so (<paramref name="time"/>). They count when they can be of the recording.
+    /// The latest time of the records lost between two records of the buffer. The report comes with the next record that
+    /// fits, which can be much later: the buffer was full until its last read gave the space back, and no longer.
+    /// </summary>
+    private ulong LostUntil(ulong after, ulong reported)
+    {
+        var until = _clock.Published != 0 && after <= _clock.Published ? Math.Min(reported, _clock.Published) : reported;
+        return Math.Max(after + 1, until);
+    }
+
+    /// <summary>
+    /// The kernel dropped <paramref name="count"/> records of one buffer, after the record before (<paramref name="after"/>)
+    /// and up to <paramref name="time"/>. They count when they can be of the recording.
     /// </summary>
     private void OnLost(ulong after, ulong time, long count)
     {
@@ -691,15 +763,17 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _set.Add(tid, _stackScratch.AsSpan(0, n), _set.PeriodNanos, Epoch(time));
     }
 
-    internal enum SwitchKind { OutSample, OutPreempted, Out, In, Lost }
+    // At equal times: the records lost are older than the record that came with the report, and the sample of a switch
+    // comes just before its switch-out record.
+    internal enum SwitchKind { Lost, OutSample, OutPreempted, Out, In }
 
     /// <summary>Tests: pairs these switch records as the reader would (no perf_event); <see cref="Stop"/> then returns the sets.</summary>
     internal void TestReplay(IEnumerable<(ulong Time, SwitchKind Kind, int Tid, ulong[]? Stack)> switches)
     {
         foreach (var s in switches)
         {
-            var previous = _bufferTime;
-            _bufferTime = s.Time;
+            var previous = _clock.LastTime;
+            _clock.LastTime = s.Time;
             if (s.Kind == SwitchKind.Lost)
             {
                 OnLost(previous, s.Time, 1);
@@ -711,6 +785,25 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         ProcessSwitches(ulong.MaxValue);
         FlushOffCpu();
     }
+
+    /// <summary>Tests: one drain of these buffers, with the records as the kernel writes them (type, misc, body).</summary>
+    /// <param name="safe">When the drain began; <see cref="ulong.MaxValue"/> for the last one.</param>
+    /// <param name="published">When it gave the space of the buffers back.</param>
+    /// <param name="buffers">What was read, per buffer.</param>
+    internal void TestDrain(ulong safe, ulong published, params (int Buffer, (uint Type, ushort Misc, byte[] Body)[] Records)[] buffers)
+    {
+        foreach (var (buffer, records) in buffers)
+        {
+            if (!_testClocks.TryGetValue(buffer, out var clock)) _testClocks[buffer] = clock = new();
+            _clock = clock;
+            foreach (var (type, misc, body) in records) OnRecord(type, misc, body);
+            _clock.Published = published;
+        }
+        if (_mode == PerfMode.OffCpu) ProcessSwitches(safe);
+        if (safe == ulong.MaxValue) FlushOffCpu();
+    }
+
+    private readonly Dictionary<int, BufferClock> _testClocks = [];
 
     // A thread blocks at the same few places again and again: each distinct stack is one array, kept until the end.
     private readonly HashSet<ulong[]>.AlternateLookup<ReadOnlySpan<ulong>> _interned = new HashSet<ulong[]>(StackComparer.Instance).GetAlternateLookup<ReadOnlySpan<ulong>>();
@@ -770,7 +863,6 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <summary>Pairs each switch-out with the next switch-in of the same thread, for the records older than <paramref name="upTo"/>.</summary>
     private void ProcessSwitches(ulong upTo)
     {
-        // The sample of a switch comes just before its switch-out record, at the same time: keep them in that order.
         _switches.Sort((a, b) => a.Time != b.Time ? a.Time.CompareTo(b.Time) : a.Kind.CompareTo(b.Kind));
         var done = 0;
         foreach (var (time, kind, tid, stack) in _switches)
@@ -808,8 +900,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 case SwitchKind.In:
                     if (_offCpu.Remove(tid, out var off) && time >= off.Time)
                         AddInterval(_set, tid, off, time);
-                    if (_unknownOff.Remove(tid) && InWindow(time)) _set.Discarded++;
-                    if (_unknownOffAll.Remove(tid) && InWindow(time)) _offAllSet!.Discarded++;
+                    if (_unknownOff.Remove(tid) && time >= Volatile.Read(ref _from)) _set.Discarded++;
+                    if (_unknownOffAll.Remove(tid) && time >= Volatile.Read(ref _from)) _offAllSet!.Discarded++;
                     if (_offAll is not null && _offAll.Remove(tid, out var all) && time >= all.Time)
                         AddInterval(_offAllSet!, tid, all, time);
                     break;
@@ -819,8 +911,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     }
 
     // The threads off the CPU when records were lost before the window. Their wait is of the recording only if it goes on
-    // into it, which their next switch-in tells; then it is one left out, because where or since when it waits is not
-    // known. (A thread that never comes back is not seen, as one that waits since before the sampler started.)
+    // into it, which their next switch-in tells, or that they never came back; then it is one left out, because where or
+    // since when it waits is not known.
     private readonly HashSet<int> _unknownOff = [];
     private readonly HashSet<int> _unknownOffAll = [];
 
@@ -836,6 +928,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         off.Clear();
     }
 
+    /// <summary>Whether the thread still exists (tests replace it: their threads do not).</summary>
+    internal Func<int, bool> IsAlive { get; init; } = tid => Directory.Exists($"/proc/self/task/{tid}");
+
     private ulong _lastTime;
 
     /// <summary>
@@ -847,15 +942,20 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         foreach (var (tid, off) in _offCpu)
             if (end > off.Time) AddInterval(_set, tid, off, end);
         _offCpu.Clear();
+        // Off the CPU at a loss before the window, and not seen since: a wait over the whole recording, unless the thread ended.
+        _set.Discarded += _unknownOff.Count(IsAlive);
+        _unknownOff.Clear();
         if (_offAll is null) return;
         foreach (var (tid, off) in _offAll)
             if (end > off.Time) AddInterval(_offAllSet!, tid, off, end);
         _offAll.Clear();
+        _offAllSet!.Discarded += _unknownOffAll.Count(IsAlive);
+        _unknownOffAll.Clear();
     }
 
     private void CloseAll()
     {
-        foreach (var fd in _redirected) Close(fd);
+        foreach (var (_, fd) in _redirected) Close(fd);
         _redirected.Clear();
         foreach (var buffer in _buffers.Values) buffer.Dispose();
         _buffers.Clear();
@@ -875,8 +975,10 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     {
         public int Fd => fd;
 
-        /// <summary>The time of the last record read.</summary>
-        public ulong LastTime { get; set; }
+        public BufferClock Clock { get; } = new();
+
+        /// <summary>At the last read, one more sample of the deepest stack may not have fitted.</summary>
+        public bool WasFull { get; private set; }
 
         private byte[] _record = new byte[4096]; // a record that wraps around the end of the buffer
 
@@ -895,6 +997,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             var head = Volatile.Read(ref headRef); // the kernel's write position (acquire)
             afterHead?.Invoke();
             var tail = tailRef;
+            // struct perf_event_header, ip, pid, tid, time, nr, the chain with its context marks, abi, x30.
+            var largest = (ulong)(8 + 32 + (MaxStack + 8) * 8 + 16);
+            WasFull = dataSize - (head - tail) < Math.Min(largest, dataSize / 2);
             while (tail + 8 <= head)
             {
                 // Records are 8-byte aligned and the data size is a power of two: a header never wraps.

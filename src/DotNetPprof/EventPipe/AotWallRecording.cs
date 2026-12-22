@@ -22,7 +22,7 @@ internal sealed class AotWallRecording
     private readonly EventPipeSession _session;
     // On disk, as the traces of JIT apps: a long recording of many threads would take gigabytes of the app's memory.
     private readonly FileStream _trace;
-    private readonly Task _copy;
+    private readonly TraceCopy _copy;
     private readonly LinuxSymbolizer _symbolizer;
 
     private AotWallRecording(EventPipeSession session, FileStream trace, LinuxSymbolizer symbolizer)
@@ -30,7 +30,7 @@ internal sealed class AotWallRecording
         _trace = trace;
         _session = session;
         _symbolizer = symbolizer;
-        _copy = session.EventStream.CopyToAsync(_trace);
+        _copy = new TraceCopy(session.EventStream, _trace);
     }
 
     public static AotWallRecording Start()
@@ -55,7 +55,7 @@ internal sealed class AotWallRecording
         try
         {
             var trace = new FileStream(Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{Environment.ProcessId}-{Guid.NewGuid():N}.nettrace"),
-                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 64 * 1024, FileOptions.DeleteOnClose);
+                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 0, FileOptions.DeleteOnClose);
             return new AotWallRecording(session, trace, symbolizer);
         }
         catch
@@ -75,7 +75,7 @@ internal sealed class AotWallRecording
         try
         {
             await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
-            await _copy.ConfigureAwait(false);
+            await _copy.Completion.ConfigureAwait(false);
         }
         catch
         {
@@ -100,7 +100,7 @@ internal sealed class AotWallRecording
     private async Task ReleaseAsync()
     {
         _session.Dispose();
-        if (!_copy.IsCompleted) await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+        if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
         await _trace.DisposeAsync().ConfigureAwait(false);
     }
 

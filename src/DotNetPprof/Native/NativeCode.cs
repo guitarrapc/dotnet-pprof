@@ -153,6 +153,12 @@ public static class NativeCode
         }
     }
 
+    /// <summary>True when nothing has replaced or cleared <paramref name="region"/> (as <see cref="Snapshot"/> gave it) until now.</summary>
+    internal static bool IsLive(Region region)
+    {
+        lock (Gate) return region.Live && _pages.TryGetValue(region.Start >> PageShift, out var list) && list.Exists(i => _regions[i] == region);
+    }
+
     internal static List<Region> Snapshot()
     {
         lock (Gate) return [.. _regions];

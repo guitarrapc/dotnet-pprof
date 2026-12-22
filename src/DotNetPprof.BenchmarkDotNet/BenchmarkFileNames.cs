@@ -10,17 +10,21 @@ namespace DotNetPprof.BenchmarkDotNet;
 /// cannot hold, or only in case), a short hash of the full identity. One profile never overwrites another's.
 /// BenchmarkDotNet runs each class as a run of its own (BenchmarkRunner.Run with several types, BenchmarkSwitcher), all
 /// into one artifacts folder, so the names already taken in this process count too: the first benchmark keeps the
-/// short name, a later one with another identity gets the hash. A name that does not show its parameters whole
-/// (BenchmarkDotNet shortens long ones) always has the hash: two runs of one benchmark each, in two processes, would
-/// otherwise share it.
+/// short name, a later one with another identity gets the hash. A name that can be another benchmark's too always has
+/// the hash, whichever of them run: two runs of one benchmark each, in two processes, would otherwise share it. That is
+/// a name without the whole parameters (BenchmarkDotNet shortens long ones), one of a class whose name another
+/// benchmark class has, and one cut because it is longer than a file name can be.
 /// </summary>
 internal static class BenchmarkFileNames
 {
     /// <param name="BaseName"><c>Type.Method[-params]</c>, before the characters a file name cannot hold are replaced.</param>
     /// <param name="Job">The job's id.</param>
     /// <param name="Identity">What tells this benchmark apart from every other one of the run (full type name, whole parameters, ...).</param>
-    /// <param name="Shortened">The base name does not have the whole parameters.</param>
-    internal readonly record struct Case(string BaseName, string Job, string Identity, bool Shortened = false);
+    /// <param name="Ambiguous">The base name alone does not tell the benchmark, whatever else runs.</param>
+    internal readonly record struct Case(string BaseName, string Job, string Identity, bool Ambiguous = false);
+
+    // A file name has at most 255 bytes: the rest is for the hash, the kind and the suffix of the temporary file.
+    private const int MaxBytes = 200;
 
     // The names taken in this process, by any run, and the benchmark that has each.
     private static readonly Dictionary<string, string> Taken = new(StringComparer.OrdinalIgnoreCase);
@@ -50,9 +54,9 @@ internal static class BenchmarkFileNames
             var identity = cases[i].Identity;
             var count = seen[identity] = seen.GetValueOrDefault(identity) + 1;
             if (count > 1) identity += "#" + count;
-            var name = names[i];
+            var name = Cut(names[i]);
             // The name is checked with its hash too, and the hash made longer: nothing is left to chance.
-            for (var bytes = cases[i].Shortened || shared.Contains(name) ? 4 : 0; ; bytes = bytes == 0 ? 4 : bytes * 2)
+            for (var bytes = cases[i].Ambiguous || name.Length < names[i].Length || shared.Contains(name) ? 4 : 0; ; bytes = bytes == 0 ? 4 : bytes * 2)
             {
                 var candidate = bytes == 0 ? name : name + "-" + Hash(identity, bytes);
                 if (taken.TryAdd(candidate, identity) || taken[candidate] == identity)
@@ -69,7 +73,19 @@ internal static class BenchmarkFileNames
     {
         var invalid = Path.GetInvalidFileNameChars();
         // One form for equal text: macOS takes the two forms of an accented letter for one name.
-        return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Normalize();
+        // By rune: half of a surrogate pair, which Normalize refuses, becomes U+FFFD.
+        return string.Concat(name.EnumerateRunes().Select(r => r.IsBmp && invalid.Contains((char)r.Value) ? "_" : r.ToString())).Normalize();
+    }
+
+    private static string Cut(string name)
+    {
+        var (bytes, length) = (0, 0);
+        foreach (var rune in name.EnumerateRunes())
+        {
+            if ((bytes += rune.Utf8SequenceLength) > MaxBytes) return name[..length];
+            length += rune.Utf16SequenceLength;
+        }
+        return name;
     }
 
     // Stable across runs and machines, so the same benchmark gets the same file name each time (-diff_base).

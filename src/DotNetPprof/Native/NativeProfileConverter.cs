@@ -26,6 +26,7 @@ internal static class NativeProfileConverter
         string comment, string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds",
         ProfileSource source = ProfileSource.Os)
     {
+        const string Prefix = "dotnet-pprof native: ";
         var samples = parts[0].Samples;
         var b = new ProfileBuilder()
             .WithQuality(source)
@@ -86,10 +87,21 @@ internal static class NativeProfileConverter
                 refresh = false;
                 return still;
             }).ToList();
-            foreach (var group in candidates.GroupBy(f => f.Mapping!))
+            try
+            {
+                foreach (var group in candidates.GroupBy(f => f.Mapping!)) Save(group.Key, group);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Only -disasm goes without: the values and names need no file.
+                b.AddIssue(QualityIssueKind.CodeNotSaved, $"the machine code of generated functions could not be saved in {codeDirectory} for -disasm: {e.Message}",
+                    degrades: false, Prefix);
+            }
+
+            void Save(CodeMapping mapping, IEnumerable<ResolvedFrame> sampled)
             {
                 // Named as pprof shows the function, so the -disasm regexp is the one that -list takes.
-                var list = group.Select(f => new CodeDump.Function(f.CodeStart, f.CodeEnd, f.Function)).DistinctBy(f => f.Start).OrderBy(f => f.Start).ToList();
+                var list = sampled.Select(f => new CodeDump.Function(f.CodeStart, f.CodeEnd, f.Function)).DistinctBy(f => f.Start).OrderBy(f => f.Start).ToList();
                 // Functions far apart go to separate files: the bytes between them would be saved too.
                 var clusters = new List<List<CodeDump.Function>>();
                 foreach (var f in list)
@@ -99,9 +111,10 @@ internal static class NativeProfileConverter
                 }
                 foreach (var cluster in clusters)
                 {
-                    if (CodeDump.Write(codeDirectory, LinuxSymbolizer.MappingLabel(group.Key.File).Trim('[', ']'), cluster, (group.Key.Start, group.Key.Limit)) is not { } file) continue;
+                    if (CodeDump.Write(codeDirectory, LinuxSymbolizer.MappingLabel(mapping.File).Trim('[', ']'), cluster, (mapping.Start, mapping.Limit),
+                            symbols.StillRegistered) is not { } file) continue;
                     var id = b.AddMapping(file.Start, file.Limit, file.Offset, file.Path, null);
-                    foreach (var f in file.Functions) saved[(group.Key, f.Start)] = id;
+                    foreach (var f in file.Functions) saved[(mapping, f.Start)] = id;
                 }
             }
             if (saved.Count > 0)
@@ -160,7 +173,6 @@ internal static class NativeProfileConverter
         if (repaired > 0)
             b.AddComment($"dotnet-pprof native: {repaired} stacks fixed where the frame-pointer walk skips or doubles a .NET frame (OSR or frameless methods)");
 
-        const string Prefix = "dotnet-pprof native: ";
         var quality = b.Quality!;
         quality.Samples = parts.Sum(p => p.Samples.Samples);
         b.AddComment($"{Prefix}samples={quality.Samples} lost={parts.Sum(p => p.Samples.Lost)} " +

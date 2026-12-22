@@ -56,17 +56,19 @@ elif [ "$(uname -s)" = Linux ]; then
   echo "ok: -disasm shows the JIT code of Work.Hash"
 fi
 
-echo "== Console sample with Environment.Exit (files written on ProcessExit, exit code kept)"
-rm -rf "$console/out"
-set +e
-(cd "$console" && dotnet run -c "$config" --no-build -- --exit)
-code=$?
-set -e
-[ "$code" = 3 ] || fail "exit code was $code, expected 3"
-for k in cpu allocs mutex; do
-  go tool pprof -top "$console/out/$k.pb.gz" >/dev/null || fail "$k.pb.gz written at exit does not open"
+for exit in --exit --exit-while-stopping; do
+  echo "== Console sample with Environment.Exit, $exit (files written on ProcessExit, exit code kept)"
+  rm -rf "$console/out"
+  set +e
+  (cd "$console" && dotnet run -c "$config" --no-build -- "$exit")
+  code=$?
+  set -e
+  [ "$code" = 3 ] || fail "exit code was $code, expected 3"
+  for k in cpu allocs mutex; do
+    go tool pprof -top "$console/out/$k.pb.gz" >/dev/null || fail "$k.pb.gz written at exit does not open"
+  done
+  echo "ok: exit code 3 and the files open"
 done
-echo "ok: exit code 3 and the files open"
 
 echo "== Heap profile: a leak shows as live bytes, its fix does not"
 # inuse_mb <profile>: the live bytes of a heap profile, in MB (integer).

@@ -177,7 +177,6 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
 
     private async Task<PprofResult> StopCoreAsync()
     {
-        AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
         // The recording stays the only one until its files are in place: a later one could otherwise write the same
         // path first, and have its profile replaced (or deleted as stale) by this older one.
         PprofResult result;
@@ -191,6 +190,8 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         {
             Pprof.Clear(this);
             _recording.Release();
+            // Only now: a process that exits while this stop runs waits for it, and has its files.
+            AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
         }
         // After the release: a stderr that blocks (a full pipe) does not keep the profiler busy.
         foreach (var output in result.Outputs) Report(output);

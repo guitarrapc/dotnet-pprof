@@ -34,8 +34,9 @@ internal static class CodeDump
     /// <param name="label">The mapping's name, for the file name.</param>
     /// <param name="functions">The functions to save, with the names the ELF symbols get.</param>
     /// <param name="bounds">The memory mapping the functions are in: the saved range is widened to whole pages inside it.</param>
+    /// <param name="stillThere">Asked for each function (by its start) after its code was read: false when other code may have come there meanwhile.</param>
     public static Saved? Write(string directory, string label, IReadOnlyCollection<Function> functions,
-        (ulong Start, ulong Limit) bounds)
+        (ulong Start, ulong Limit) bounds, Func<ulong, bool>? stillThere = null)
     {
         var sorted = functions.Where(f => f.End > f.Start).OrderBy(f => f.Start).ToList();
         if (sorted.Count == 0) return null;
@@ -55,6 +56,7 @@ internal static class CodeDump
         var code = new byte[end - start];
         // A function on a page that cannot be read (freed meanwhile) is left out: its bytes would be zeros, which are instructions too.
         foreach (var page in ReadCode(start, code)) sorted.RemoveAll(f => f.Start < page + PageSize && f.End > page);
+        if (stillThere is not null) sorted.RemoveAll(f => !stillThere(f.Start));
         if (sorted.Count == 0) return null;
 
         var machine = RuntimeInformation.ProcessArchitecture switch
@@ -67,11 +69,14 @@ internal static class CodeDump
 
         Directory.CreateDirectory(directory);
         var name = new StringBuilder();
-        foreach (var c in label) name.Append(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_');
+        // The label can be a path: cut, so that the name stays one that a file can have.
+        foreach (var c in label.Length > MaxLabel ? label[..MaxLabel] : label) name.Append(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_');
         var offset = 0x1000UL + (start & 0xFFF); // file offset and address agree modulo the page, as a loader wants
         var elf = Elf(machine, start, offset, code, sorted);
         var hash = Convert.ToHexStringLower(SHA256.HashData(elf).AsSpan(0, 8));
         var path = System.IO.Path.GetFullPath(System.IO.Path.Combine(directory, $"{name.ToString().Trim('_')}-{start:x}-{hash}.elf"));
+        // Its name says what is in it.
+        if (new FileInfo(path) is { Exists: true } known && known.Length == elf.Length) return new Saved(path, start, end, offset, sorted);
         // Moved there whole: a pprof that reads the same file of an earlier profile sees no part of it.
         var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
         try
@@ -88,6 +93,7 @@ internal static class CodeDump
     }
 
     private const int PageSize = 4096;
+    private const int MaxLabel = 100;
 
     /// <summary>Copies the readable pages and returns the addresses of the others.</summary>
     private static List<ulong> ReadCode(ulong start, byte[] code)
