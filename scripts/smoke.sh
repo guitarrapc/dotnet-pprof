@@ -98,11 +98,51 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
     if go tool pprof -comments "$console/out/allocs.pb.gz" | grep -q 'without rundown'; then fail "the recording was not stopped before the exit"; fi
     echo "ok: the files open and the exit code is $code"
   done
-  echo "== Console sample that handles SIGTERM itself (the recording goes on to its end)"
-  signalled TERM --handle-signal
-  [ "$code" = 0 ] || { cat "$work/signal.log"; fail "exit code was $code, expected 0"; }
-  expect "$console/out/cpu.pb.gz" 'Work\.AfterSignal'
+  # The app's handler comes before the profiler's, registered before Pprof.Start or after: it does not wait for the files.
+  for handler in --handle-signal --handle-signal-first; do
+    echo "== Console sample that handles SIGTERM itself, $handler (the recording goes on to its end)"
+    signalled TERM "$handler"
+    [ "$code" = 0 ] || { cat "$work/signal.log"; fail "exit code was $code, expected 0"; }
+    if grep -q 'the recording ends here' "$work/signal.log"; then cat "$work/signal.log"; fail "the profiler did not leave the signal to the app"; fi
+    expect "$console/out/cpu.pb.gz" 'Work\.AfterSignal'
+  done
 fi
+echo "== Ctrl+C typed in a terminal (on Windows a console event, which kill cannot send)"
+# scenetake runs the sample in a pseudo-terminal (ConPTY on Windows), waits for its output and presses the key.
+dotnet tool install scenetake --version 1.5.1 --tool-path "$work/tools" >/dev/null
+case "$(uname -s)" in
+  Linux | Darwin) terminal_shell=bash; terminal_dir="$console" ;;
+  *) terminal_shell=pwsh; terminal_dir="$(cygpath -m "$console")" ;;
+esac
+# ctrl_c <args> <text>: runs the console sample, presses Ctrl+C once it is ready and waits for the text.
+ctrl_c() {
+  rm -rf "$console/out"
+  cat >"$work/ctrl-c.yaml" <<EOF
+width: 200
+shell: $terminal_shell
+cwd: "$terminal_dir"
+settings: { typing-speed: 0, pre-delay: 0, post-delay: 0 }
+steps:
+  - run: dotnet bin/$config/net10.0/ConsoleSample.dll $1
+    pty: true
+    timeout: 60
+    keys:
+      - wait: "ready"
+      - key: ctrl+c
+      - wait: "$2"
+EOF
+  (cd "$work" && tools/scenetake ctrl-c.yaml) >"$work/ctrl-c.log" 2>&1 </dev/null || { cat "$work/ctrl-c.log"; fail "scenetake failed"; }
+  grep -Fq "$2" "$work/ctrl-c.cast" \
+    || { cat "$work/ctrl-c.log"; tail -n 20 "$work/ctrl-c.cast"; fail "Ctrl+C ($1): no '$2' in the terminal"; }
+  for k in cpu allocs mutex; do
+    go tool pprof -top "$console/out/$k.pb.gz" >/dev/null || { tail -n 20 "$work/ctrl-c.cast"; fail "$k.pb.gz after Ctrl+C ($1) does not open"; }
+  done
+}
+ctrl_c --until-signal "mutex.pb.gz"
+echo "ok: Ctrl+C writes the files"
+ctrl_c --handle-signal-first "stopped by the app"
+expect "$console/out/cpu.pb.gz" 'Work\.AfterSignal'
+
 if [ "$(uname -s)" = Linux ]; then
   # The runs above ended by Dispose, Environment.Exit and signals: none leaves its temporary files.
   left="$(find "${TMPDIR:-/tmp}" /tmp -maxdepth 1 \( -name 'jit-*.dump' -o -name 'dotnet-pprof-*.nettrace*' \) -newer "$work/started" 2>/dev/null || true)"

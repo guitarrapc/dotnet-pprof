@@ -1,3 +1,5 @@
+using System.Collections;
+using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace DotNetPprof;
@@ -141,8 +143,8 @@ public static class Pprof
 /// reported on stderr and in the <see cref="PprofResult"/> that Stop and StopAsync return: check it, not whether the
 /// file exists. Relative paths are made absolute at the start.
 /// <para>Ctrl+C (SIGINT) and SIGTERM end the recording and write the files too, and then end the process as they do
-/// without the profiler. A handler of the app (Console.CancelKeyPress, the generic host) registered after the start and
-/// that cancels the signal comes first: the recording goes on until the app stops it or exits.</para>
+/// without the profiler. An app that handles the signal itself (Console.CancelKeyPress, the generic host) and cancels it
+/// comes first: nothing is written then, and the recording goes on until the app stops it or exits.</para>
 /// </remarks>
 public sealed class PprofSession : IDisposable, IAsyncDisposable
 {
@@ -168,14 +170,44 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
 
     private void Watch(PosixSignal signal)
     {
-        try { _signals.Add(PosixSignalRegistration.Create(signal, OnSignal)); }
-        catch (Exception) { /* a platform without it: the signal ends the process as before, without the files */ }
+        PosixSignalRegistration registration;
+        try { registration = PosixSignalRegistration.Create(signal, OnSignal); }
+        catch (Exception) { return; } // a platform without it: the signal ends the process as before, without the files
+        _signals.Add(registration);
+        CallLast(registration);
     }
 
     /// <summary>
-    /// Writes the files before a signal ends the process. The runtime calls the handlers one after the other, the last
-    /// registered first, and ends the process after them unless one cancelled the signal. This one never cancels it, so
-    /// the process ends as it does without the profiler (exit code included).
+    /// Makes the runtime call this handler after every other one. It calls the last registered first, so the app's
+    /// handlers from before the start would come after this one: they would wait for the files, and whether they cancel
+    /// the signal (a graceful shutdown) would not be known yet. .NET has no API for the order, so this moves the handler
+    /// in the runtime's own list. Where the list is not as expected (another runtime version), the order stays: the files
+    /// are written before those handlers run. smoke.sh checks that it works.
+    /// </summary>
+    private static void CallLast(PosixSignalRegistration registration)
+    {
+        try
+        {
+            var token = typeof(PosixSignalRegistration).GetField("_token", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(registration);
+            var registrations = typeof(PosixSignalRegistration).GetField("s_registrations", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
+            if (token is null || registrations is not IDictionary bySignal) return;
+            lock (registrations) // the runtime's own lock for it
+            {
+                foreach (var value in bySignal.Values)
+                {
+                    if (value is not IList handlers || handlers.IndexOf(token) is var i && i <= 0) continue;
+                    handlers.RemoveAt(i);
+                    handlers.Insert(0, token);
+                }
+            }
+        }
+        catch (Exception) { /* the order stays */ }
+    }
+
+    /// <summary>
+    /// Writes the files before a signal ends the process. The runtime calls the handlers one after the other, this one
+    /// last (<see cref="CallLast"/>), and ends the process after them unless one cancelled the signal. This one never
+    /// cancels it, so the process ends as it does without the profiler (exit code included).
     /// </summary>
     private void OnSignal(PosixSignalContext context)
     {
@@ -183,8 +215,6 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         if (context.Cancel) return;
         // The second signal does not wait for the files: Ctrl+C twice always ends the process.
         if (Interlocked.Exchange(ref _signalled, 1) != 0) return;
-        // A handler registered before the start runs after this one and may still cancel the signal, which cannot be
-        // known here. The recording has ended then, so say it.
         var signal = context.Signal;
         // Not on this thread: a stderr that blocks (a full pipe) must not keep the process from ending.
         var said = Task.Run(() => Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles (send it again to quit without them)"));

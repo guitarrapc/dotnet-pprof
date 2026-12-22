@@ -3,6 +3,12 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using DotNetPprof;
 
+// An app that handles the signal itself, before the profiler starts (--handle-signal-first) or after (--handle-signal).
+using var stop = new CancellationTokenSource();
+PosixSignalRegistration[] HandleSignal() =>
+    [.. new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM }.Select(s => PosixSignalRegistration.Create(s, c => { c.Cancel = true; stop.Cancel(); }))];
+var handlers = args.Contains("--handle-signal-first") ? HandleSignal() : [];
+
 // Go:
 //   f, _ := os.Create("cpu.prof")
 //   pprof.StartCPUProfile(f)
@@ -37,14 +43,15 @@ if (args.Contains("--until-signal"))
     Console.WriteLine("ready");
     while (true) Work.Hash(100);
 }
-// An app that handles the signal itself: the recording goes on until its own end.
-if (args.Contains("--handle-signal"))
+// The app handles the signal: the recording goes on until its own end.
+if (args.Contains("--handle-signal") || handlers.Length > 0)
 {
-    using var stop = new CancellationTokenSource();
-    using var handler = PosixSignalRegistration.Create(PosixSignal.SIGTERM, c => { c.Cancel = true; stop.Cancel(); });
+    if (handlers.Length == 0) handlers = HandleSignal();
     Console.WriteLine("ready");
     while (!stop.IsCancellationRequested) Work.Hash(100);
     Work.AfterSignal(500);
+    Console.WriteLine("stopped by the app");
+    foreach (var handler in handlers) handler.Dispose();
 }
 
 static class Work
