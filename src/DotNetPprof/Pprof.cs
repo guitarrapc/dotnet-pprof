@@ -1,5 +1,3 @@
-using System.Collections;
-using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace DotNetPprof;
@@ -116,6 +114,7 @@ public static class Pprof
             recording.CodeDirectory = codeDirectory;
             var session = new PprofSession(recording, targets);
             _current = session;
+            TerminationSignals.Watch();
             return session;
         }
         catch
@@ -131,6 +130,9 @@ public static class Pprof
     /// Never throws: see <see cref="PprofSession.Stop"/>.
     /// </summary>
     public static PprofResult? Stop() => _current?.Stop();
+
+    /// <summary>The session that records or writes its files, null when there is none.</summary>
+    internal static PprofSession? Current => _current;
 
     internal static void Clear(PprofSession session) => Interlocked.CompareExchange(ref _current, null, session);
 }
@@ -151,7 +153,6 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private readonly ProfileRecording _recording;
     private readonly (ProfileKind Kind, string Path)[] _targets;
     private readonly EventHandler _onProcessExit;
-    private readonly List<PosixSignalRegistration> _signals = [];
     private int _signalled;
     private Task<PprofResult>? _stopping;
     private readonly Lock _lock = new();
@@ -163,61 +164,20 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         // Safety net that Go does not have: an Environment.Exit or a return without Dispose still writes the files.
         _onProcessExit = (_, _) => Stop();
         AppDomain.CurrentDomain.ProcessExit += _onProcessExit;
-        // A signal that ends the process raises no ProcessExit (since .NET 10 SIGTERM does not either).
-        Watch(PosixSignal.SIGINT);
-        Watch(PosixSignal.SIGTERM);
-    }
-
-    private void Watch(PosixSignal signal)
-    {
-        PosixSignalRegistration registration;
-        try { registration = PosixSignalRegistration.Create(signal, OnSignal); }
-        catch (Exception) { return; } // a platform without it: the signal ends the process as before, without the files
-        _signals.Add(registration);
-        CallLast(registration);
     }
 
     /// <summary>
-    /// Makes the runtime call this handler after every other one. It calls the last registered first, so the app's
-    /// handlers from before the start would come after this one: they would wait for the files, and whether they cancel
-    /// the signal (a graceful shutdown) would not be known yet. .NET has no API for the order, so this moves the handler
-    /// in the runtime's own list. Where the list is not as expected (another runtime version), the order stays: the files
-    /// are written before those handlers run. smoke.sh checks that it works.
+    /// A signal is about to end the process, and no handler of the app cancelled it (<see cref="TerminationSignals"/>):
+    /// writes the files first.
     /// </summary>
-    private static void CallLast(PosixSignalRegistration registration)
+    internal void OnSignal(PosixSignal signal)
     {
-        try
-        {
-            var token = typeof(PosixSignalRegistration).GetField("_token", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(registration);
-            var registrations = typeof(PosixSignalRegistration).GetField("s_registrations", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
-            if (token is null || registrations is not IDictionary bySignal) return;
-            lock (registrations) // the runtime's own lock for it
-            {
-                foreach (var value in bySignal.Values)
-                {
-                    if (value is not IList handlers || handlers.IndexOf(token) is var i && i <= 0) continue;
-                    handlers.RemoveAt(i);
-                    handlers.Insert(0, token);
-                }
-            }
-        }
-        catch (Exception) { /* the order stays */ }
-    }
-
-    /// <summary>
-    /// Writes the files before a signal ends the process. The runtime calls the handlers one after the other, this one
-    /// last (<see cref="CallLast"/>), and ends the process after them unless one cancelled the signal. This one never
-    /// cancels it, so the process ends as it does without the profiler (exit code included).
-    /// </summary>
-    private void OnSignal(PosixSignalContext context)
-    {
-        // The app handles the signal itself (a graceful shutdown): Dispose or ProcessExit writes the files.
-        if (context.Cancel) return;
         // The second signal does not wait for the files: Ctrl+C twice always ends the process.
         if (Interlocked.Exchange(ref _signalled, 1) != 0) return;
-        var signal = context.Signal;
+        // Windows delivers the second one only after this handler returned.
+        var again = OperatingSystem.IsWindows() ? "" : " (send it again to quit without them)";
         // Not on this thread: a stderr that blocks (a full pipe) must not keep the process from ending.
-        var said = Task.Run(() => Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles (send it again to quit without them)"));
+        var said = Task.Run(() => Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles{again}"));
         var written = Stop().Outputs.Where(o => o.Written).Select(o => o.Path).ToArray();
         said.ContinueWith(_ => { foreach (var path in written) Report($"dotnet-pprof: wrote {path}"); }, TaskScheduler.Default)
             .Wait(TimeSpan.FromSeconds(1));
@@ -259,7 +219,6 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
             _recording.Release();
             // Only now: a process that exits while this stop runs waits for it, and has its files.
             AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
-            foreach (var signal in _signals) signal.Dispose();
         }
         // After the release: a stderr that blocks (a full pipe) does not keep the profiler busy.
         foreach (var output in result.Outputs) Report(output);
