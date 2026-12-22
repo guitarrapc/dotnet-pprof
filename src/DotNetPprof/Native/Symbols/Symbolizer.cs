@@ -65,6 +65,9 @@ internal interface ISymbolizer
     /// </summary>
     bool StillRegistered(ulong start);
 
+    /// <summary>The executable of the process, also when no frame is in it; null when it is not known.</summary>
+    CodeMapping? MainMapping { get; }
+
     /// <summary>The mappings that resolved frames point to.</summary>
     IReadOnlyCollection<CodeMapping> Mappings { get; }
 

@@ -9,6 +9,7 @@
     <Project Path="samples/ConsoleSample/ConsoleSample.csproj" />
     <Project Path="samples/NativeAotSample/NativeAotSample.csproj" />
     <Project Path="samples/ProfileCheck/ProfileCheck.csproj" />
+    <Project Path="samples/ExitCheck/ExitCheck.csproj" />
     <Project Path="samples/SampleApp/SampleApp.csproj" />
     <Project Path="samples/TuningConsole/TuningConsole.csproj" />
     <Project Path="samples/TuningWeb/TuningWeb.csproj" />

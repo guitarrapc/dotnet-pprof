@@ -61,11 +61,12 @@ internal static class ClrCodeMap
         {
             if (--s_users > 0 || !s_enabledByUs) return;
             s_enabledByUs = false;
-            try
-            {
-                new DiagnosticsClient(Environment.ProcessId).DisablePerfMap();
-                File.Delete(JitDumpPath);
-            }
+            try { new DiagnosticsClient(Environment.ProcessId).DisablePerfMap(); }
+            // At process exit the runtime has closed its diagnostics port: the file is still ours to delete.
+            catch (ServerNotAvailableException) { }
+            // Still on: the runtime goes on writing the file, and the next recording needs it.
+            catch (Exception) { return; }
+            try { File.Delete(JitDumpPath); }
             catch (Exception) { }
         }
     }

@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
 namespace DotNetPprof;
 
 /// <summary>Where to write each profile. Leave a kind null to skip it.</summary>
@@ -112,6 +115,7 @@ public static class Pprof
             recording.CodeDirectory = codeDirectory;
             var session = new PprofSession(recording, targets);
             _current = session;
+            TerminationSignals.Watch();
             return session;
         }
         catch
@@ -128,6 +132,9 @@ public static class Pprof
     /// </summary>
     public static PprofResult? Stop() => _current?.Stop();
 
+    /// <summary>The session that records or writes its files, null when there is none.</summary>
+    internal static PprofSession? Current => _current;
+
     internal static void Clear(PprofSession session) => Interlocked.CompareExchange(ref _current, null, session);
 }
 
@@ -138,13 +145,19 @@ public static class Pprof
 /// refuses that too, <see cref="PprofOutput.StaleFileError"/> says so. The others are still written. Each failure is
 /// reported on stderr and in the <see cref="PprofResult"/> that Stop and StopAsync return: check it, not whether the
 /// file exists. Relative paths are made absolute at the start.
+/// <para>Ctrl+C (SIGINT) and SIGTERM end the recording and write the files too, and then end the process as they do
+/// without the profiler. An app that handles the signal itself (Console.CancelKeyPress, the generic host) and cancels it
+/// comes first: nothing is written then, and the recording goes on until the app stops it or exits.</para>
 /// </remarks>
 public sealed class PprofSession : IDisposable, IAsyncDisposable
 {
     private readonly ProfileRecording _recording;
     private readonly (ProfileKind Kind, string Path)[] _targets;
     private readonly EventHandler _onProcessExit;
+    private int _signalled;
     private Task<PprofResult>? _stopping;
+    // Set when the files are in place (or failed), before the messages about them.
+    private readonly TaskCompletionSource<PprofResult> _files = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lock = new();
 
     internal PprofSession(ProfileRecording recording, (ProfileKind Kind, string Path)[] targets)
@@ -152,8 +165,69 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         _recording = recording;
         _targets = targets;
         // Safety net that Go does not have: an Environment.Exit or a return without Dispose still writes the files.
-        _onProcessExit = (_, _) => Stop();
+        _onProcessExit = (_, _) => StopBeforeExit(null);
         AppDomain.CurrentDomain.ProcessExit += _onProcessExit;
+    }
+
+    /// <summary>
+    /// A signal is about to end the process, and no handler of the app cancelled it (<see cref="TerminationSignals"/>):
+    /// writes the files first.
+    /// </summary>
+    internal void OnSignal(PosixSignal signal)
+    {
+        // The second signal does not wait for the files: Ctrl+C twice always ends the process.
+        if (Interlocked.Exchange(ref _signalled, 1) != 0) return;
+        StopBeforeExit(signal);
+    }
+
+    /// <summary>
+    /// Writes the files before the process ends (<paramref name="signal"/>, or ProcessExit when null). Nothing here may
+    /// keep it from ending: not a stderr that blocks (a full pipe nobody reads), not a thread pool whose threads are all
+    /// blocked, which the stop needs. So the messages have their own thread, and both waits have an end. (At an
+    /// Environment.Exit with such a pool the runtime can hang before it comes here, sending events that nobody reads.)
+    /// </summary>
+    private void StopBeforeExit(PosixSignal? signal)
+    {
+        var done = new ManualResetEventSlim();
+        var stopped = false;
+        var messages = new Thread(() =>
+        {
+            // Windows delivers a second signal only after the handler of the first returned.
+            if (signal is not null)
+                Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles" + (OperatingSystem.IsWindows() ? "" : " (send it again to quit without them)"));
+            done.Wait();
+            if (!stopped)
+                Report($"dotnet-pprof: the profiles are not written: the thread pool ran nothing for {PoolTimeout.TotalSeconds:0} s (all its threads are blocked), and the process is ending");
+            else if (signal is not null)
+                foreach (var output in _files.Task.Result.Outputs.Where(o => o.Written)) Report($"dotnet-pprof: wrote {output.Path}");
+        }) { IsBackground = true, Name = "dotnet-pprof exit" };
+        messages.Start();
+
+        stopped = WaitForFiles();
+        done.Set();
+        var clock = Stopwatch.StartNew();
+        messages.Join(MessageTimeout);
+        // The stop itself reports the failed and degraded profiles.
+        if (stopped && MessageTimeout - clock.Elapsed is var left && left > TimeSpan.Zero) _stopping!.Wait(left);
+    }
+
+    private static readonly TimeSpan PoolTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MessageTimeout = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Stops and waits for the files, as long as it takes while the thread pool works. False when it ran nothing for
+    /// <see cref="PoolTimeout"/>: the stop would not go on either.
+    /// </summary>
+    private bool WaitForFiles()
+    {
+        _ = StopAsync();
+        while (!_files.Task.IsCompleted)
+        {
+            var alive = Task.Run(static () => { });
+            if (Task.WaitAny([_files.Task, alive], PoolTimeout) < 0) return false;
+            _files.Task.Wait(TimeSpan.FromMilliseconds(500));
+        }
+        return true;
     }
 
     /// <summary>The files this session writes, as full paths (fixed at the start).</summary>
@@ -193,6 +267,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
             // Only now: a process that exits while this stop runs waits for it, and has its files.
             AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
         }
+        _files.SetResult(result);
         // After the release: a stderr that blocks (a full pipe) does not keep the profiler busy.
         foreach (var output in result.Outputs) Report(output);
         return result;

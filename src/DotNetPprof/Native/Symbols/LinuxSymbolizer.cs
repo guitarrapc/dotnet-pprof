@@ -42,6 +42,17 @@ internal sealed class LinuxSymbolizer : ISymbolizer
     }
 
     public IReadOnlyCollection<CodeMapping> Mappings => _used;
+
+    public CodeMapping? MainMapping
+    {
+        get
+        {
+            // One that frames point to first: the executable can have several code mappings.
+            var main = _used.Where(m => m.File == _exe).MinBy(m => m.Start) ?? _ordered.Where(m => m.File == _exe).MinBy(m => m.Start);
+            if (main is not null) main.BuildId ??= Elf(main.File)?.BuildId;
+            return main;
+        }
+    }
     public string? CodeDirectory { get; set; }
     public IEnumerable<string> Notes => _notes;
 

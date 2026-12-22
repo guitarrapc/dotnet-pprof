@@ -65,10 +65,12 @@ internal static class NativeProfileConverter
             }
         }
 
-        // pprof takes the first mapping as the main binary: the executable, then by address.
-        var exe = LinuxSymbolizer.MainExecutable();
+        // pprof takes the first mapping as the main binary, for "File:" and the name it saves a fetched profile under:
+        // the executable, also when no sample is in it (a web app's main thread only waits), then by address.
         var mappingIds = new Dictionary<CodeMapping, ulong>();
-        foreach (var m in symbols.Mappings.OrderBy(m => m.File == exe ? 0 : 1).ThenBy(m => m.Start))
+        var main = symbols.MainMapping;
+        if (main is not null) mappingIds[main] = b.AddMapping(main.Start, main.Limit, main.FileOffset, main.File, main.BuildId);
+        foreach (var m in symbols.Mappings.Where(m => m != main).OrderBy(m => m.File == main?.File ? 0 : 1).ThenBy(m => m.Start))
             mappingIds[m] = b.AddMapping(m.Start, m.Limit, m.FileOffset, m.File, m.BuildId);
 
         // Generated code has no file for -disasm to read: save the code of its sampled functions, one ELF file per
