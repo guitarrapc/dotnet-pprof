@@ -27,6 +27,20 @@ internal sealed class RegisteredCode
 
     public bool TryFind(ulong address, int epoch, out string name, out ulong start, out ulong end)
     {
+        var found = TryFind(address, epoch, out var region);
+        (name, start, end) = found ? (region.Name, region.Start, region.End) : ("", 0, 0);
+        return found;
+    }
+
+    /// <summary>
+    /// True when the memory at <paramref name="address"/> still holds the code of <paramref name="region"/>: no later
+    /// registration took it, also not one of the same name (a block that was generated again).
+    /// </summary>
+    public bool IsCurrent(ulong address, NativeCode.Region region) =>
+        TryFind(address, NativeCode.LatestEpoch, out var latest) && latest == region;
+
+    public bool TryFind(ulong address, int epoch, out NativeCode.Region region)
+    {
         var i = Array.BinarySearch(_starts, address);
         if (i < 0) i = ~i - 1;
         else while (i + 1 < _starts.Length && _starts[i + 1] == address) i++;
@@ -36,14 +50,11 @@ internal sealed class RegisteredCode
             var r = _regions[j];
             if (address < r.End && r.From <= epoch && epoch < r.Until)
             {
-                name = r.Name;
-                start = r.Start;
-                end = r.End;
+                region = r;
                 return true;
             }
         }
-        name = "";
-        start = end = 0;
+        region = default;
         return false;
     }
 }

@@ -36,7 +36,7 @@ public sealed unsafe class CodeDumpTests : IDisposable
         Assert.SkipWhen(errno != 0, $"process_vm_readv is refused here (errno {errno})");
     }
 
-    private (string Path, ulong Start, ulong Limit, ulong Offset) Write() =>
+    private CodeDump.Saved Write() =>
         CodeDump.Write(_dir, "memfd:test (deleted)", [new(Base + 0x100, Base + 0x10B, "hot_block"), new(Base + 0x1010, Base + 0x1020, "Ns.Type.Method")],
             (Base, Base + Size))!.Value;
 
@@ -44,12 +44,12 @@ public sealed unsafe class CodeDumpTests : IDisposable
     public void The_file_has_the_code_at_its_runtime_address_and_a_symbol_per_function()
     {
         SkipOffLinux();
-        var (path, start, limit, offset) = Write();
+        var (path, start, limit, offset, _) = Write();
         // Whole pages around the functions, inside the mapping.
         Assert.Equal(Base, start);
         Assert.Equal(Base + 0x2000, limit);
         Assert.Equal(0UL, offset % 4096);
-        Assert.Matches("^memfd_test[_a-z]*-" + Base.ToString("x") + @"\.elf$", Path.GetFileName(path));
+        Assert.Matches("^memfd_test[_a-z]*-" + Base.ToString("x") + @"-[0-9a-f]{16}\.elf$", Path.GetFileName(path));
 
         var elf = ElfFile.TryRead(path)!;
         Assert.True(elf.HasFullSymbols);
@@ -74,7 +74,7 @@ public sealed unsafe class CodeDumpTests : IDisposable
         Assert.SkipUnless(RuntimeInformation.ProcessArchitecture == Architecture.X64, "the test code is x86-64");
         var objdump = new[] { "/usr/bin/objdump", "/usr/local/bin/objdump" }.FirstOrDefault(File.Exists);
         Assert.SkipWhen(objdump is null, "objdump is not installed");
-        var (path, _, _, _) = Write();
+        var path = Write().Path;
         var start = Base + 0x100;
         using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(objdump!,
             ["-d", "--no-show-raw-insn", $"--start-address=0x{start:x}", $"--stop-address=0x{start + 11:x}", path])

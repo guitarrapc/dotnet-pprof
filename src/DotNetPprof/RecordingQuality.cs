@@ -84,6 +84,11 @@ public enum QualityIssueKind
     /// Except when the runtime dropped the events that name the methods: different methods are one frame <c>?</c> then.
     /// </summary>
     NamesMissing,
+    /// <summary>
+    /// The machine code of generated functions could not be written to <see cref="PprofOptions.CodeDirectory"/> (a full
+    /// disk, no access): <c>-disasm</c> has no code for them. The values are right.
+    /// </summary>
+    CodeNotSaved,
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>

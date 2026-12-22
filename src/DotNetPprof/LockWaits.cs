@@ -8,69 +8,84 @@ namespace DotNetPprof;
 /// A wait that began before the recording has neither event (the runtime decides at its start whether to write them), so
 /// nothing here can tell of it.
 /// </summary>
-internal sealed class LockWaits(RecordingWindow window)
+/// <remarks>
+/// Only the waits still open are kept, at most one per thread: a wait that ended goes into the profile at once, where
+/// equal stacks are one sample. So the memory does not grow with the number of waits.
+/// </remarks>
+/// <typeparam name="TStack">The stack of a Start event, as the trace has it.</typeparam>
+/// <param name="window">The recording.</param>
+/// <param name="b">The profile the waits go to.</param>
+/// <param name="locations">
+/// The locations of a stack; empty when the event has none (the wait is left out then). Called only for a wait that counts:
+/// it also counts the stack's frames for the quality, and a wait outside the recording must leave no trace there.
+/// </param>
+/// <param name="mayGiveUp">Whether a wait with this stack can end without a Stop event.</param>
+internal sealed class LockWaits<TStack>(RecordingWindow window, ProfileBuilder b, Func<TStack, ulong[]> locations, Func<TStack, bool> mayGiveUp)
 {
-    private enum End { Recorded, Unfinished, Unknown }
+    private static readonly (string, string?, long)[] UnfinishedLabel = [(ProfileConverter.WaitLabel, "unfinished", 0)];
+    private static readonly (string, string?, long)[] EndUnknownLabel = [(ProfileConverter.WaitLabel, "end-unknown", 0)];
 
     // A thread waits for one lock at a time.
-    private readonly Dictionary<int, (long Time, ulong[] Stack, bool MayGiveUp)> _pending = new();
-    private readonly List<(ulong[] Stack, long Nanos, End End)> _waits = [];
+    private readonly Dictionary<int, (long Time, TStack Stack)> _pending = new();
+    private long _waits, _unfinished, _endUnknown;
 
     /// <param name="threadId">The thread that waits.</param>
     /// <param name="time">When, in the ticks of the window.</param>
-    /// <param name="stack">Where; empty when the event has no stack (the wait is left out then).</param>
-    /// <param name="mayGiveUp">The wait can end without a Stop event.</param>
-    public void Start(int threadId, long time, ulong[] stack, bool mayGiveUp)
+    /// <param name="stack">Where.</param>
+    public void Start(int threadId, long time, TStack stack)
     {
-        // The thread waits again: its earlier wait ended, and the runtime did not say when.
+        // The thread waits again: its earlier wait ended, and the runtime did not say when. (Also when it waits again
+        // after the recording: that says something about a wait inside it.)
         if (_pending.Remove(threadId, out var earlier)) EndUnknown(earlier.Time, earlier.Stack);
-        if (time <= window.Stop) _pending[threadId] = (time, stack, mayGiveUp);
+        if (time <= window.Stop) _pending[threadId] = (time, stack);
     }
 
     /// <param name="threadId">The thread that waited.</param>
     /// <param name="time">When it got the lock (or, with Monitor, gave up).</param>
     public void Stop(int threadId, long time)
     {
-        if (_pending.Remove(threadId, out var wait) && window.Clip(wait.Time, time) is { } nanos)
-            Add(wait.Stack, nanos, time > window.Stop ? End.Unfinished : End.Recorded);
+        if (!_pending.Remove(threadId, out var wait) || window.Clip(wait.Time, time) is not { } nanos) return;
+        if (time > window.Stop) Unfinished(wait.Stack, nanos);
+        else Add(wait.Stack, nanos, null);
     }
 
-    private void EndUnknown(long start, ulong[] stack)
+    private void Unfinished(TStack stack, long nanos)
     {
-        if (window.Contains(start)) Add(stack, 0, End.Unknown);
+        if (Add(stack, nanos, UnfinishedLabel)) _unfinished++;
     }
 
-    private void Add(ulong[] stack, long nanos, End end)
+    private void EndUnknown(long start, TStack stack)
     {
-        if (stack.Length != 0) _waits.Add((stack, nanos, end));
+        if (window.Contains(start) && Add(stack, 0, EndUnknownLabel)) _endUnknown++;
     }
 
-    /// <summary>Ends the waits still open and writes them all.</summary>
-    public void AddTo(ProfileBuilder b)
+    private bool Add(TStack stack, long nanos, (string, string?, long)[]? label)
     {
-        foreach (var (start, stack, mayGiveUp) in _pending.Values)
+        var ids = locations(stack);
+        if (ids.Length == 0) return false;
+        b.AddSample(ids, [1, nanos], label);
+        _waits++;
+        return true;
+    }
+
+    /// <summary>Ends the waits still open and writes what is known about all of them into the quality of the profile.</summary>
+    public void Finish()
+    {
+        foreach (var (start, stack) in _pending.Values)
         {
-            if (mayGiveUp) EndUnknown(start, stack);
-            else if (window.Clip(start, window.Stop) is { } nanos) Add(stack, nanos, End.Unfinished);
+            if (mayGiveUp(stack)) EndUnknown(start, stack);
+            else if (window.Clip(start, window.Stop) is { } nanos) Unfinished(stack, nanos);
         }
         _pending.Clear();
+        b.Quality!.Samples = _waits;
 
-        foreach (var (stack, nanos, end) in _waits)
-            b.AddSample(stack, [1, nanos], end switch
-            {
-                End.Unfinished => [(ProfileConverter.WaitLabel, "unfinished", 0)],
-                End.Unknown => [(ProfileConverter.WaitLabel, "end-unknown", 0)],
-                _ => null,
-            });
-        b.Quality!.Samples = _waits.Count;
-
-        if (_waits.Count(w => w.End == End.Unfinished) is var unfinished and > 0)
+        if (_unfinished > 0)
             b.AddIssue(QualityIssueKind.LockWaitsUnfinished,
-                $"{unfinished} lock waits had not ended when the recording stopped: they count until then (label {ProfileConverter.WaitLabel}=unfinished)",
+                $"{_unfinished} lock waits had not ended when the recording stopped: they count until then (label {ProfileConverter.WaitLabel}=unfinished)",
                 degrades: false);
-        if (_waits.Count(w => w.End == End.Unknown) is var unknown and > 0)
+        if (_endUnknown > 0)
             b.AddIssue(QualityIssueKind.LockWaitsWithoutEnd,
-                $"{unknown} lock waits have no end in the runtime's events: Lock.TryEnter with a timeout gave up (the runtime does not record that) or still waits, " +
+                $"{_endUnknown} lock waits have no end in the runtime's events: Lock.TryEnter with a timeout gave up (the runtime does not record that) or still waits, " +
                 $"or the thread was interrupted. How long is not known: they count without a delay (label {ProfileConverter.WaitLabel}=end-unknown), so the delay is too low",
                 degrades: true);
     }

@@ -143,8 +143,10 @@ ROUTINE ======================== jit_block_hot
 ```
 
 - Only code that is still mapped as it was sampled is saved: a block registered with `NativeCode.Register` and replaced by a later registration, or memory unmapped before the end, is left out (its bytes could be something else by then). Keep generated code mapped until the profile is written, as the NativeAOT sample does.
+- Samples of code that was replaced keep the earlier name, but have no address in a profile with saved code (the profile's comments say how many): pprof assigns samples to instructions by address alone, and would show their time on the code that is there now.
+- Where the code cannot be saved (a full disk, no access to `CodeDirectory`), the profile is written without it and has the issue `CodeNotSaved`.
 - Code the app rewrites in place after it ran is saved as it is at the end.
-- The files are named by mapping and address; functions far apart go to separate files. The console sample (JIT) saves about 2 MB for 330 functions.
+- The files are named by mapping, address and a hash of their content, and are never changed: each profile keeps the code it was written with, also when several profiles or recordings share the directory. Files are not deleted; empty the directory when its profiles are not needed any more. Functions far apart go to separate files. The console sample (JIT) saves about 2 MB for 330 functions.
 - `go tool pprof` reads these files (its regexp may not take `$`: use `'Work\.Hash'`, not `'Work\.Hash$'`), and so does github.com/google/pprof (with objdump).
 
 ```console

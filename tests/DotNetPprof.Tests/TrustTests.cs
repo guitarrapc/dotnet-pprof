@@ -273,17 +273,17 @@ public sealed class CountingTests
     {
         var b = new ProfileBuilder().WithQuality(ProfileSource.Runtime).AddSampleType("contentions", "count").AddSampleType("delay", "nanoseconds");
         ulong[] Stack(string name) => [b.Location(name)];
-        var waits = new LockWaits(new RecordingWindow(default, 100 * Ms, 200 * Ms));
-        waits.Start(1, 90 * Ms, Stack("over the start"), false);
+        var waits = new LockWaits<ulong[]>(new RecordingWindow(default, 100 * Ms, 200 * Ms), b, stack => stack, _ => false);
+        waits.Start(1, 90 * Ms, Stack("over the start"));
         waits.Stop(1, 110 * Ms);
-        waits.Start(2, 190 * Ms, Stack("over the end"), false);
+        waits.Start(2, 190 * Ms, Stack("over the end"));
         waits.Stop(2, 205 * Ms);            // seen while the session stops
-        waits.Start(3, 201 * Ms, Stack("after"), false);
+        waits.Start(3, 201 * Ms, Stack("after"));
         waits.Stop(4, 95 * Ms);                   // its start is not in the trace
-        waits.Start(6, 120 * Ms, Stack("interrupted"), false);
-        waits.Start(6, 150 * Ms, Stack("again"), false);
+        waits.Start(6, 120 * Ms, Stack("interrupted"));
+        waits.Start(6, 150 * Ms, Stack("again"));
         waits.Stop(6, 160 * Ms);
-        waits.AddTo(b);
+        waits.Finish();
 
         using var gz = new GZipStream(new MemoryStream(b.ToGzipBytes()), CompressionMode.Decompress);
         var p = Profile.Parser.ParseFrom(gz);

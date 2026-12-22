@@ -35,6 +35,38 @@ public sealed class EndpointTests
         Assert.Contains("heap?seconds=30", index);
     }
 
+    [Theory]
+    [InlineData("/debug/pprof", "", "/debug/pprof", "./pprof/")]
+    [InlineData("/debug/pprof", "", "/debug/pprof/", "")]
+    [InlineData("/diag", "", "/diag", "./diag/")]
+    [InlineData("/diag", "", "/diag/", "")]
+    [InlineData("/diag", "/app", "/app/diag", "./diag/")]
+    [InlineData("/diag", "/app", "/app/diag/", "")]
+    [InlineData("/{tenant}/p", "", "/a%22b/p", "./p/")]
+    [InlineData("", "", "/", "")]
+    [InlineData("", "/app", "/app", "./app/")]
+    public async Task IndexPageLinksToWhereItIs(string prefix, string pathBase, string address, string links)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        await using var app = builder.Build();
+        app.UsePathBase(pathBase);
+        app.UseRouting();
+        app.MapPprof(prefix);
+        await app.StartAsync(Token);
+        using var client = app.GetTestClient();
+        var page = await client.GetStringAsync(address, Token);
+
+        var href = System.Text.RegularExpressions.Regex.Match(page, "href=\"([^\"]*allocs[^\"]*)\"").Groups[1].Value;
+        Assert.Equal(links + "allocs?seconds=10", href);
+        // As a browser follows it: 400 is the endpoint's own answer (an unknown path is 404).
+        var target = new Uri(new Uri(client.BaseAddress!, address), href.Replace("seconds=10", "seconds=0"));
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync(target, Token)).StatusCode);
+        var shown = address.TrimEnd('/');
+        Assert.Contains($"<title>{shown}</title>", page);
+        Assert.Contains($"http://HOST{shown}/profile?seconds=30", page);
+    }
+
     [Fact]
     public async Task LongerThanMaxDurationIsRefused()
     {

@@ -25,8 +25,9 @@ internal sealed class CodeMapping
 /// </param>
 /// <param name="CodeEnd">The end of that function (exclusive).</param>
 /// <param name="Unnamed">No symbol was found: <paramref name="Function"/> is the mapping's label or the address.</param>
+/// <param name="Replaced">Code registered with <see cref="NativeCode.Register"/> whose memory has held other code since.</param>
 internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName, bool Osr = false,
-    string? SourceFile = null, int SourceLine = 0, ulong CodeStart = 0, ulong CodeEnd = 0, bool Unnamed = false);
+    string? SourceFile = null, int SourceLine = 0, ulong CodeStart = 0, ulong CodeEnd = 0, bool Unnamed = false, bool Replaced = false);
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses
@@ -47,15 +48,22 @@ internal interface ISymbolizer
     /// <summary>
     /// The start of the method that the call just before <paramref name="returnAddress"/> calls, if the call
     /// can be read and its target is a known generated method (the jitdump, the perf map). Used to bring back
-    /// the frames a frame-pointer walk skips in .NET JIT code.
+    /// the frames a frame-pointer walk skips in .NET JIT code. Null also when the code there was replaced since
+    /// <paramref name="epoch"/> (<see cref="NativeCode"/>).
     /// </summary>
-    ulong? CallTarget(ulong returnAddress);
+    ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch);
 
     /// <summary>Where to save the code of generated functions (<see cref="ResolvedFrame.CodeStart"/>) for <c>-disasm</c>; null: not saved.</summary>
     string? CodeDirectory { get; }
 
     /// <summary>True when the range of the mapping is still mapped as it was: its code can be read now.</summary>
     bool StillMapped(CodeMapping mapping, ulong start, ulong end, bool refresh = false);
+
+    /// <summary>
+    /// False when the generated function at <paramref name="start"/> was replaced since its name was read
+    /// (<see cref="NativeCode"/>): the app runs on during the conversion. Asked after its code was read.
+    /// </summary>
+    bool StillRegistered(ulong start);
 
     /// <summary>The mappings that resolved frames point to.</summary>
     IReadOnlyCollection<CodeMapping> Mappings { get; }

@@ -7,8 +7,8 @@ namespace DotNetPprof.EventPipe;
 /// What the runtime dropped from one EventPipe session. The events of every profile kind and of every thread share
 /// the session's buffer, and the trace does not say which ones were dropped: each profile of the session gets the same share.
 /// </summary>
-/// <param name="Recorded">The events in the trace, without the rundown (it would hide a loss behind thousands of method names).</param>
-/// <param name="Lost">The events known to be dropped, without the rundown (<see cref="NettraceReader.LostEvents"/>: a lower bound).</param>
+/// <param name="Recorded">The events of the recording, without the rundown (it would hide a loss behind thousands of method names).</param>
+/// <param name="Lost">The events known to be dropped, without the rundown (<see cref="NettraceReader.LostEvents"/>: a lower bound). What was dropped outside the recording is not missing in it.</param>
 /// <param name="LostRundown">The events of the rundown that were dropped: names are missing, no samples.</param>
 /// <param name="Complete">False when the trace has no end (process exit): what was dropped last is not known.</param>
 internal readonly record struct EventPipeLoss(long Recorded, long Lost, long LostRundown, bool Complete)
@@ -16,9 +16,10 @@ internal readonly record struct EventPipeLoss(long Recorded, long Lost, long Los
     /// <summary>The share of the events known to be dropped (0 to 1); null when nothing was found in a trace without its end.</summary>
     public double? Ratio => Lost == 0 ? Complete ? 0 : null : (double)Lost / (Recorded + Lost);
 
-    public static EventPipeLoss Read(string nettrace)
+    /// <summary>The loss of a trace file inside <paramref name="window"/>.</summary>
+    public static EventPipeLoss Read(string nettrace, RecordingWindow window)
     {
-        var reader = new NettraceReader();
+        var reader = new NettraceReader { Window = window };
         using var file = File.OpenRead(nettrace);
         // A trace cut off in the middle (process exit) still tells what was dropped before.
         try { reader.Read(file, onEvent: null); }
@@ -28,7 +29,7 @@ internal readonly record struct EventPipeLoss(long Recorded, long Lost, long Los
 
     /// <summary>The loss of the trace <paramref name="reader"/> has read.</summary>
     public static EventPipeLoss Of(NettraceReader reader) =>
-        new(reader.EventCount - reader.RundownEventCount, reader.LostEvents, reader.LostRundownEvents, reader.Complete);
+        new(reader.EventsInWindow, reader.LostEvents, reader.LostRundownEvents, reader.Complete);
 
     /// <summary>Puts the loss into the quality of <paramref name="b"/>: any dropped event degrades it.</summary>
     public void AddTo(ProfileBuilder b, ProfileKind kind)

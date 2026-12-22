@@ -125,6 +125,10 @@ internal sealed class LinuxSymbolizer : ISymbolizer
 
     private List<(ulong Start, ulong Limit, ulong Offset, string File)>? _current;
 
+    // Code without a registration (the jitdump, the perf map) is not known to change.
+    public bool StillRegistered(ulong start) =>
+        _registered is null || !_registered.TryFind(start, NativeCode.LatestEpoch, out NativeCode.Region region) || NativeCode.IsLive(region);
+
     private static bool SamePath(CodeMapping m, ReadOnlySpan<byte> path)
     {
         if (path.IsEmpty) return m.File == "[anon]";
@@ -196,13 +200,12 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         if (mapping is not null) _used.Add(mapping);
 
         // Registered blocks first: they win over the perf map and the jitdump, and they know reused memory.
-        if (_registered!.TryFind(lookup, epoch, out var registeredName, out var registeredStart, out var registeredEnd))
+        if (_registered!.TryFind(lookup, epoch, out var registered))
         {
-            // Its code can be saved only while the memory still holds it: no later registration took the address.
-            var current = _registered.TryFind(lookup, NativeCode.LatestEpoch, out var latestName, out var latestStart, out _) &&
-                latestStart == registeredStart && latestName == registeredName;
-            return new ResolvedFrame(mapping, registeredName, registeredName,
-                CodeStart: current ? registeredStart : 0, CodeEnd: current ? registeredEnd : 0);
+            // Its code can be saved only while the memory still holds it.
+            var current = _registered.IsCurrent(lookup, registered);
+            return new ResolvedFrame(mapping, registered.Name, registered.Name,
+                CodeStart: current ? registered.Start : 0, CodeEnd: current ? registered.End : 0, Replaced: !current);
         }
 
         if (_generated.TryFind(lookup, out var generatedName, out var generatedStart, out var generatedEnd))
@@ -232,15 +235,20 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         return new ResolvedFrame(mapping, label, label, Unnamed: true);
     }
 
-    public ulong? CallTarget(ulong returnAddress)
+    public ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch)
     {
         var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
         if (arch is not (System.Runtime.InteropServices.Architecture.X64 or System.Runtime.InteropServices.Architecture.Arm64))
             return null;
         _generated ??= LoadGenerated();
         // Only calls made by generated code: native code is not decoded.
-        if (returnAddress == 0 || (!_generated.TryFind(returnAddress - 1, out _, out _) &&
-            !_registered!.TryFind(returnAddress - 1, NativeCode.LatestEpoch, out _, out _))) return null;
+        if (returnAddress == 0) return null;
+        if (_registered!.TryFind(returnAddress - 1, epoch, out var caller))
+        {
+            // The memory has other code now: its calls say nothing about this stack.
+            if (!_registered.IsCurrent(returnAddress - 1, caller)) return null;
+        }
+        else if (!_generated.TryFind(returnAddress - 1, out _, out _)) return null;
         var target = arch == System.Runtime.InteropServices.Architecture.X64 ? X64CallTarget(returnAddress) : Arm64.CallTarget(returnAddress);
         if (target is not { } t) return null;
 
@@ -248,7 +256,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         for (var hop = 0; hop < 4; hop++)
         {
             if (_generated.TryFind(t, out _, out var start)) return start;
-            if (_registered!.TryFind(t, NativeCode.LatestEpoch, out _, out start)) return start;
+            if (_registered.TryFind(t, epoch, out _, out start)) return start;
             var next = arch == System.Runtime.InteropServices.Architecture.X64 ? X64StubTarget(t) : Arm64.StubTarget(t);
             if (next is not { } n) return null;
             t = n;

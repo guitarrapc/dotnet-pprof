@@ -83,6 +83,9 @@ internal static unsafe partial class LinuxInterop
     [LibraryImport(Libc, EntryPoint = "close", SetLastError = true)]
     public static partial int Close(int fd);
 
+    [LibraryImport(Libc, EntryPoint = "read", SetLastError = true)]
+    public static partial nint Read(int fd, void* buffer, nuint count);
+
     private static long PerfEventOpenNumber => RuntimeInformation.ProcessArchitecture switch
     {
         Architecture.X64 => 298,

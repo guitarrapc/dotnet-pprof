@@ -26,6 +26,7 @@ internal static class NativeProfileConverter
         string comment, string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds",
         ProfileSource source = ProfileSource.Os)
     {
+        const string Prefix = "dotnet-pprof native: ";
         var samples = parts[0].Samples;
         var b = new ProfileBuilder()
             .WithQuality(source)
@@ -45,10 +46,10 @@ internal static class NativeProfileConverter
         }
         var stacks = new List<(int Tid, int Epoch, ulong[] Stack, long Count, long Value, string? State)>();
         var repaired = 0;
-        var targets = new Dictionary<ulong, ulong?>();
-        ulong? CallTarget(ulong returnAddress)
+        var targets = new Dictionary<(ulong, int), ulong?>();
+        ulong? CallTargetAt(ulong returnAddress, int epoch)
         {
-            if (!targets.TryGetValue(returnAddress, out var target)) targets[returnAddress] = target = symbols.CallTarget(returnAddress);
+            if (!targets.TryGetValue((returnAddress, epoch), out var target)) targets[(returnAddress, epoch)] = target = symbols.CallTarget(returnAddress, epoch);
             return target;
         }
         foreach (var (set, state) in parts)
@@ -58,7 +59,7 @@ internal static class NativeProfileConverter
                 ResolvedFrame Frame(ulong address, bool returnAddress) => FrameAt(address, returnAddress, epoch);
                 var stack = WithLeafCaller(raw, Frame);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
-                stack = RepairHiddenCallers(stack, Frame, CallTarget, ref repaired);
+                stack = RepairHiddenCallers(stack, Frame, address => CallTargetAt(address, epoch), ref repaired);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
                 stacks.Add((tid, epoch, stack, count, value, state));
             }
@@ -71,11 +72,11 @@ internal static class NativeProfileConverter
             mappingIds[m] = b.AddMapping(m.Start, m.Limit, m.FileOffset, m.File, m.BuildId);
 
         // Generated code has no file for -disasm to read: save the code of its sampled functions, one ELF file per
-        // mapping, and point a mapping of that range at the file.
-        var saved = new Dictionary<CodeMapping, List<(ulong Start, ulong Limit, ulong Id)>>();
+        // mapping, and point a mapping of that range at the file. By function, not by address: reused memory had other
+        // functions there before (their CodeStart is 0), and the file does not have their code.
+        var saved = new Dictionary<(CodeMapping Mapping, ulong CodeStart), ulong>();
         if (symbols.CodeDirectory is { } codeDirectory)
         {
-            var functions = 0;
             var candidates = frames.Values.Where(f => f.Mapping is not null && f.CodeStart != 0 && f.CodeEnd > f.CodeStart &&
                 f.CodeEnd - f.CodeStart <= 16 << 20 && f.CodeStart >= f.Mapping.Start && f.CodeEnd <= f.Mapping.Limit).ToList();
             // Unmapped meanwhile (freed code, maybe other data at the address now): not saved.
@@ -86,10 +87,21 @@ internal static class NativeProfileConverter
                 refresh = false;
                 return still;
             }).ToList();
-            foreach (var group in candidates.GroupBy(f => f.Mapping!))
+            try
+            {
+                foreach (var group in candidates.GroupBy(f => f.Mapping!)) Save(group.Key, group);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Only -disasm goes without: the values and names need no file.
+                b.AddIssue(QualityIssueKind.CodeNotSaved, $"the machine code of generated functions could not be saved in {codeDirectory} for -disasm: {e.Message}",
+                    degrades: false, Prefix);
+            }
+
+            void Save(CodeMapping mapping, IEnumerable<ResolvedFrame> sampled)
             {
                 // Named as pprof shows the function, so the -disasm regexp is the one that -list takes.
-                var list = group.Select(f => new CodeDump.Function(f.CodeStart, f.CodeEnd, f.Function)).DistinctBy(f => f.Start).OrderBy(f => f.Start).ToList();
+                var list = sampled.Select(f => new CodeDump.Function(f.CodeStart, f.CodeEnd, f.Function)).DistinctBy(f => f.Start).OrderBy(f => f.Start).ToList();
                 // Functions far apart go to separate files: the bytes between them would be saved too.
                 var clusters = new List<List<CodeDump.Function>>();
                 foreach (var f in list)
@@ -99,19 +111,20 @@ internal static class NativeProfileConverter
                 }
                 foreach (var cluster in clusters)
                 {
-                    if (CodeDump.Write(codeDirectory, LinuxSymbolizer.MappingLabel(group.Key.File).Trim('[', ']'), cluster, (group.Key.Start, group.Key.Limit)) is not { } file) continue;
-                    if (!saved.TryGetValue(group.Key, out var ranges)) saved[group.Key] = ranges = [];
-                    ranges.Add((file.Start, file.Limit, b.AddMapping(file.Start, file.Limit, file.Offset, file.Path, null)));
-                    functions += cluster.Count(f => f.End <= file.Limit);
+                    if (CodeDump.Write(codeDirectory, LinuxSymbolizer.MappingLabel(mapping.File).Trim('[', ']'), cluster, (mapping.Start, mapping.Limit),
+                            symbols.StillRegistered) is not { } file) continue;
+                    var id = b.AddMapping(file.Start, file.Limit, file.Offset, file.Path, null);
+                    foreach (var f in file.Functions) saved[(mapping, f.Start)] = id;
                 }
             }
             if (saved.Count > 0)
-                b.AddComment($"dotnet-pprof native: the code of {functions} generated functions is saved in {Path.GetFullPath(codeDirectory)} for -disasm");
+                b.AddComment($"dotnet-pprof native: the code of {saved.Count} generated functions is saved in {Path.GetFullPath(codeDirectory)} for -disasm");
         }
 
         // Under JIT, JIT code gets its source line (and a method the JIT inlined there) from the JIT's events.
         // The inlined method depends on the frame below, so such locations are per (address, callee).
-        var locations = new Dictionary<(ulong Address, bool Return, string? Callee, string Function), ulong>();
+        var replaced = 0;
+        var locations = new Dictionary<(ulong Address, bool Return, string? Callee, string Function, ulong Mapping), ulong>();
         ulong LocationOf(ulong address, bool returnAddress, string? callee, int epoch)
         {
             var frame = frames[(address, returnAddress, epoch)];
@@ -120,15 +133,21 @@ internal static class NativeProfileConverter
                 source = lines.Get(address, returnAddress, callee,
                     IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
             if (source.InlinedName is null) callee = null;
-            if (locations.TryGetValue((address, returnAddress, callee, frame.Function), out var id)) return id;
-            var mappingId = frame.Mapping is { } m ? mappingIds[m] : 0;
-            if (frame.Mapping is { } sm && saved.TryGetValue(sm, out var ranges))
-                foreach (var file in ranges)
-                    if (address >= file.Start && address < file.Limit) mappingId = file.Id;
+            var mappingId = frame.Mapping is not { } m ? 0
+                : frame.CodeStart != 0 && saved.TryGetValue((m, frame.CodeStart), out var file) ? file : mappingIds[m];
+            if (locations.TryGetValue((address, returnAddress, callee, frame.Function, mappingId), out var id)) return id;
             if (source.File is null && frame.SourceFile is not null) source = new SourceLines.Frame(frame.SourceFile, frame.SourceLine);
-            id = b.AddressLocation(mappingId, address, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line,
+            // pprof -disasm takes the samples of a function by address alone, whatever their name or mapping: the time of
+            // replaced code would show on the instructions of the code there now. So it has no address then.
+            var shown = address;
+            if (frame.Replaced && saved.Count > 0)
+            {
+                shown = 0;
+                replaced++;
+            }
+            id = b.AddressLocation(mappingId, shown, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line,
                 source.InlinedName is { } inlined ? (inlined, source.InlinedFile ?? "") : null);
-            locations[(address, returnAddress, callee, frame.Function)] = id;
+            locations[(address, returnAddress, callee, frame.Function, mappingId)] = id;
             return id;
         }
 
@@ -148,10 +167,12 @@ internal static class NativeProfileConverter
             if (state is not null) labels.Add(("thread_state", state, 0));
             b.AddSample(ids, [count, value], labels);
         }
+        if (replaced > 0)
+            b.AddComment($"dotnet-pprof native: {replaced} locations are in generated code whose memory was reused during the recording: they have no address, " +
+                "so that -disasm does not show their time on the code that is there now");
         if (repaired > 0)
             b.AddComment($"dotnet-pprof native: {repaired} stacks fixed where the frame-pointer walk skips or doubles a .NET frame (OSR or frameless methods)");
 
-        const string Prefix = "dotnet-pprof native: ";
         var quality = b.Quality!;
         quality.Samples = parts.Sum(p => p.Samples.Samples);
         b.AddComment($"{Prefix}samples={quality.Samples} lost={parts.Sum(p => p.Samples.Lost)} " +

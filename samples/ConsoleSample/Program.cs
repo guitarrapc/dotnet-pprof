@@ -22,6 +22,12 @@ Console.WriteLine($"lock count: {Work.Contend(8, 1000)}");
 
 // Environment.Exit skips Dispose (like os.Exit skips defer in Go); the session still writes on ProcessExit.
 if (args.Contains("--exit")) Environment.Exit(3);
+// Also when a stop runs already: the exit waits for its files.
+if (args.Contains("--exit-while-stopping"))
+{
+    var stopping = profile.StopAsync();
+    Environment.Exit(3);
+}
 
 static class Work
 {

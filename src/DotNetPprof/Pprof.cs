@@ -93,12 +93,13 @@ public static class Pprof
         // changes it before the stop. The same full path is checked, written and, on a failure, deleted.
         var targets = options.Targets().Select(t => (t.Kind, Path: System.IO.Path.GetFullPath(t.Path))).ToArray();
         if (targets.Length == 0) throw new ArgumentException("Set at least one output path.", nameof(options));
-        // Two profiles at one path: the second would replace the first, without a word.
-        var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var shared = targets.GroupBy(t => t.Path, comparer).FirstOrDefault(g => g.Count() > 1);
+        // Two profiles in one file: the second would replace the first, without a word. The paths can differ and still
+        // be one file, through a link to a directory. (What only the file system can tell shows when they are written.)
+        var shared = targets.GroupBy(t => OutputPath.Resolve(t.Path), OutputPath.Comparer).FirstOrDefault(g => g.Count() > 1);
         if (shared is not null)
             throw new ArgumentException(
-                $"The {string.Join(" and ", shared.Select(t => t.Kind.ToString().ToLowerInvariant()))} profiles have the same path ({shared.Key}): " +
+                $"The {string.Join(" and ", shared.Select(t => t.Kind.ToString().ToLowerInvariant()))} profiles have the same path ({string.Join(" and ", shared.Select(t => t.Path).Distinct())}" +
+                (shared.Any(t => t.Path != shared.Key) ? $", which is {shared.Key}" : "") + "): " +
                 "each needs its own file.", nameof(options));
 
         // Every option is checked before the recording starts: a bad one must not leave a recording running that no
@@ -176,7 +177,6 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
 
     private async Task<PprofResult> StopCoreAsync()
     {
-        AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
         // The recording stays the only one until its files are in place: a later one could otherwise write the same
         // path first, and have its profile replaced (or deleted as stale) by this older one.
         PprofResult result;
@@ -190,6 +190,8 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         {
             Pprof.Clear(this);
             _recording.Release();
+            // Only now: a process that exits while this stop runs waits for it, and has its files.
+            AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
         }
         // After the release: a stderr that blocks (a full pipe) does not keep the profiler busy.
         foreach (var output in result.Outputs) Report(output);
@@ -209,19 +211,24 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
             profiles = new Dictionary<ProfileKind, Proto.ProfileBuilder>();
             errors = _targets.ToDictionary(t => t.Kind, _ => e);
         }
-        var outputs = new List<PprofOutput>(_targets.Length);
-        foreach (var (kind, path) in _targets)
+        var outputs = new PprofOutput[_targets.Length];
+        // First the files of earlier recordings go, for the profiles that were not made: nothing of this one is written
+        // yet, so no path can lead to it.
+        for (var i = 0; i < _targets.Length; i++)
         {
-            if (profiles.TryGetValue(kind, out var profile))
-            {
-                var (error, stale) = ProfileFile.Write(profile, path);
-                outputs.Add(new PprofOutput(kind, path, error, profile.Quality, stale));
-            }
-            else
-            {
-                var error = errors.GetValueOrDefault(kind) ?? new InvalidOperationException($"the {kind.ToString().ToLowerInvariant()} profile was not recorded.");
-                outputs.Add(new PprofOutput(kind, path, error, (error as ProfileDataLostException)?.Quality, ProfileFile.DeleteStale(path)));
-            }
+            var (kind, path) = _targets[i];
+            if (profiles.ContainsKey(kind)) continue;
+            var error = errors.GetValueOrDefault(kind) ?? new InvalidOperationException($"the {kind.ToString().ToLowerInvariant()} profile was not recorded.");
+            outputs[i] = new PprofOutput(kind, path, error, (error as ProfileDataLostException)?.Quality, ProfileFile.DeleteStale(path));
+        }
+        var written = new List<string>(_targets.Length);
+        for (var i = 0; i < _targets.Length; i++)
+        {
+            var (kind, path) = _targets[i];
+            if (!profiles.TryGetValue(kind, out var profile)) continue;
+            var (error, stale) = ProfileFile.Write(profile, path, written);
+            if (error is null) written.Add(path);
+            outputs[i] = new PprofOutput(kind, path, error, profile.Quality, stale);
         }
         return new PprofResult(outputs);
     }
