@@ -98,7 +98,7 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
     wait "$app_pid"
     code=$?
     set -e
-      app_pid=""
+    app_pid=""
     if [ "$2" = blocked-stderr ]; then exec 9>&-; rm "$work/signal.err"; else cat "$work/signal.err" >>"$work/signal.log"; fi
   }
   # ends <code>: the last run ended with this exit code.
@@ -152,6 +152,17 @@ echo "== A blocked thread pool: Environment.Exit and Stop write the files and en
 for way in exit-blocked-pool dispose-blocked-pool; do
   exits "$way"
   opens "$way"
+  # The exit waits for the messages: both profiles that end without a rundown are reported, to the end of the line.
+  if [ "$way" = exit-blocked-pool ]; then
+    for k in allocs mutex; do
+      grep -q "the $k profile .* is degraded: .*some methods unnamed" "$work/signal.log" || { cat "$work/signal.log"; fail "$way: the $k profile is not reported"; }
+    done
+  fi
+done
+echo "== A blocked stderr: Stop returns, also in a ProcessExit handler of the app"
+for way in dispose-blocked-stderr exit-blocked-stderr; do
+  exits "$way"
+  go tool pprof -top "$ended/out/allocs.pb.gz" >/dev/null || fail "allocs.pb.gz after $way does not open"
 done
 echo "== Environment.Exit on another thread, while Main disposes the profile and returns"
 exits exit-main-returns
