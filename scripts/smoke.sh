@@ -71,77 +71,114 @@ for exit in --exit --exit-while-stopping; do
   echo "ok: exit code 3 and the files open"
 done
 
+ended="$root/samples/ExitCheck"
+# opens <what>: the three profiles of the exit check open.
+opens() {
+  for k in cpu allocs mutex; do
+    go tool pprof -top "$ended/out/$k.pb.gz" >/dev/null || { cat "$work/signal.log" "$work/ctrl-c.cast" 2>/dev/null | tail -n 30; fail "$k.pb.gz after $1 does not open"; }
+  done
+}
 if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
-  # signalled <signal> <args>: runs the console sample in the background, sends the signal once it is ready; sets $code.
+  # signalled <signal> <way>: runs the exit check in the background, sends the signal once it is ready; sets $code and $ended_pid.
   # Its own process group (set -m): a background job of a script ignores SIGINT otherwise.
+  # A process that does not end is killed after 30 s: exit code 137.
   signalled() {
-    rm -rf "$console/out" "$work/signal.log"
+    rm -rf "$ended/out" "$work/signal.log" "$work/signal.err"
+    if [ "$2" = blocked-stderr ]; then mkfifo "$work/signal.err"; exec 9<>"$work/signal.err"; fi
     set -m
-    (cd "$console" && exec dotnet "bin/$config/net10.0/ConsoleSample.dll" "$2" >"$work/signal.log" 2>&1) &
+    (cd "$ended" && exec dotnet "bin/$config/net10.0/ExitCheck.dll" "$2" >"$work/signal.log" 2>"$work/signal.err") &
     app_pid=$!
     set +m
     for _ in $(seq 1 60); do grep -q ready "$work/signal.log" 2>/dev/null && break; sleep 0.5; done
+    if [ "$2" = blocked-stderr ]; then sleep 1; fi # the pipe fills up
     kill "-$1" "$app_pid"
+    for _ in $(seq 1 60); do kill -0 "$app_pid" 2>/dev/null || break; sleep 0.5; done
+    kill -KILL "$app_pid" 2>/dev/null || true
     set +e
     wait "$app_pid"
     code=$?
     set -e
+    ended_pid="$app_pid"
     app_pid=""
-    for k in cpu allocs mutex; do
-      go tool pprof -top "$console/out/$k.pb.gz" >/dev/null || { cat "$work/signal.log"; fail "$k.pb.gz after SIG$1 ($2) does not open"; }
-    done
+    if [ "$2" = blocked-stderr ]; then exec 9>&-; rm "$work/signal.err"; else cat "$work/signal.err" >>"$work/signal.log"; fi
   }
+  # ends <code>: the last run ended with this exit code.
+  ends() { [ "$code" = "$1" ] || { cat "$work/signal.log"; fail "exit code was $code, expected $1"; }; }
   for signal in INT:130 TERM:143; do
-    echo "== Console sample ended by SIG${signal%%:*} (files written, ended by the signal as without the profiler)"
-    signalled "${signal%%:*}" --until-signal
-    [ "$code" = "${signal##*:}" ] || { cat "$work/signal.log"; fail "exit code was $code, expected ${signal##*:}"; }
-    if go tool pprof -comments "$console/out/allocs.pb.gz" | grep -q 'without rundown'; then fail "the recording was not stopped before the exit"; fi
+    echo "== Ended by SIG${signal%%:*} (files written, ended by the signal as without the profiler)"
+    signalled "${signal%%:*}" plain
+    ends "${signal##*:}"
+    opens "SIG${signal%%:*}"
+    if go tool pprof -comments "$ended/out/allocs.pb.gz" | grep -q 'without rundown'; then fail "the recording was not stopped before the exit"; fi
     echo "ok: the files open and the exit code is $code"
   done
   # The app's handler comes before the profiler's, registered before Pprof.Start or after: it does not wait for the files.
-  for handler in --handle-signal --handle-signal-first; do
-    echo "== Console sample that handles SIGTERM itself, $handler (the recording goes on to its end)"
-    signalled TERM "$handler"
-    [ "$code" = 0 ] || { cat "$work/signal.log"; fail "exit code was $code, expected 0"; }
+  for way in handled-before handled-after; do
+    echo "== The app handles SIGTERM itself, $way (the recording goes on to its end)"
+    signalled TERM "$way"
+    ends 0
+    opens "$way"
     if grep -q 'the recording ends here' "$work/signal.log"; then cat "$work/signal.log"; fail "the profiler did not leave the signal to the app"; fi
-    expect "$console/out/cpu.pb.gz" 'Work\.AfterSignal'
+    expect "$ended/out/cpu.pb.gz" 'Work\.AfterSignal'
   done
+  echo "== The app sees SIGINT, does not cancel it and returns from Main while the files are written"
+  signalled INT not-cancelled
+  ends 130
+  opens not-cancelled
+  echo "ok: still ended by the signal"
+  echo "== A blocked stderr and a blocked thread pool do not keep the process from ending"
+  signalled TERM blocked-stderr
+  ends 143
+  signalled TERM blocked-pool
+  # It ends without a stop, so only its temporary files stay.
+  rm -f "/tmp/jit-$ended_pid.dump" "${TMPDIR:-/tmp}"/dotnet-pprof-"$ended_pid"-*
+  ends 143
+  grep -q 'the profiles are not written' "$work/signal.log" || { cat "$work/signal.log"; fail "blocked-pool: the lost profiles are not reported"; }
+  echo "ok: ended by the signal"
 fi
+
 echo "== Ctrl+C typed in a terminal (on Windows a console event, which kill cannot send)"
-# scenetake runs the sample in a pseudo-terminal (ConPTY on Windows), waits for its output and presses the key.
+# scenetake runs the exit check in a pseudo-terminal (ConPTY on Windows), waits for its output and presses the key.
 dotnet tool install scenetake --version 1.5.1 --tool-path "$work/tools" >/dev/null
 case "$(uname -s)" in
-  Linux | Darwin) terminal_shell=bash; terminal_dir="$console" ;;
-  *) terminal_shell=pwsh; terminal_dir="$(cygpath -m "$console")" ;;
+  Linux | Darwin) terminal_shell=bash; terminal_dir="$ended" ;;
+  *) terminal_shell=pwsh; terminal_dir="$(cygpath -m "$ended")" ;;
 esac
-# ctrl_c <args> <text>: runs the console sample, presses Ctrl+C once it is ready and waits for the text.
+# ctrl_c <way> <text> [keys]: presses Ctrl+C once the check is ready, then the other keys, and waits for the text.
 ctrl_c() {
-  rm -rf "$console/out"
+  rm -rf "$ended/out"
   cat >"$work/ctrl-c.yaml" <<EOF
 width: 200
 shell: $terminal_shell
 cwd: "$terminal_dir"
 settings: { typing-speed: 0, pre-delay: 0, post-delay: 0 }
 steps:
-  - run: dotnet bin/$config/net10.0/ConsoleSample.dll $1
+  - run: dotnet bin/$config/net10.0/ExitCheck.dll $1
     pty: true
     timeout: 60
     keys:
       - wait: "ready"
       - key: ctrl+c
+${3:-}
       - wait: "$2"
 EOF
   (cd "$work" && tools/scenetake ctrl-c.yaml) >"$work/ctrl-c.log" 2>&1 </dev/null || { cat "$work/ctrl-c.log"; fail "scenetake failed"; }
   grep -Fq "$2" "$work/ctrl-c.cast" \
     || { cat "$work/ctrl-c.log"; tail -n 20 "$work/ctrl-c.cast"; fail "Ctrl+C ($1): no '$2' in the terminal"; }
-  for k in cpu allocs mutex; do
-    go tool pprof -top "$console/out/$k.pb.gz" >/dev/null || { tail -n 20 "$work/ctrl-c.cast"; fail "$k.pb.gz after Ctrl+C ($1) does not open"; }
-  done
+  if grep -q 'stopped after' "$work/ctrl-c.log"; then cat "$work/ctrl-c.log"; fail "Ctrl+C ($1): the process did not end"; fi
 }
-ctrl_c --until-signal "mutex.pb.gz"
+ctrl_c plain "mutex.pb.gz"
+opens "Ctrl+C"
 echo "ok: Ctrl+C writes the files"
-ctrl_c --handle-signal-first "stopped by the app"
-expect "$console/out/cpu.pb.gz" 'Work\.AfterSignal'
+ctrl_c handled-before "stopped by the app"
+opens "Ctrl+C (handled-before)"
+expect "$ended/out/cpu.pb.gz" 'Work\.AfterSignal'
+if [ "$terminal_shell" = pwsh ]; then
+  # Windows holds the second Ctrl+C back until the handler of the first returned: the files are written.
+  ctrl_c plain "mutex.pb.gz" "      - { sleep: 0, key: ctrl+c }"
+  opens "a second Ctrl+C"
+  echo "ok: a second Ctrl+C on Windows does not lose the files"
+fi
 
 if [ "$(uname -s)" = Linux ]; then
   # The runs above ended by Dispose, Environment.Exit and signals: none leaves its temporary files.

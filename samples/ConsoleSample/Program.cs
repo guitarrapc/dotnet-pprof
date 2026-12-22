@@ -1,13 +1,5 @@
-﻿using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using DotNetPprof;
-
-// An app that handles the signal itself, before the profiler starts (--handle-signal-first) or after (--handle-signal).
-using var stop = new CancellationTokenSource();
-PosixSignalRegistration[] HandleSignal() =>
-    [.. new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM }.Select(s => PosixSignalRegistration.Create(s, c => { c.Cancel = true; stop.Cancel(); }))];
-var handlers = args.Contains("--handle-signal-first") ? HandleSignal() : [];
 
 // Go:
 //   f, _ := os.Create("cpu.prof")
@@ -37,23 +29,6 @@ if (args.Contains("--exit-while-stopping"))
     Environment.Exit(3);
 }
 
-// Until a signal: Ctrl+C and SIGTERM end the process with the files written.
-if (args.Contains("--until-signal"))
-{
-    Console.WriteLine("ready");
-    while (true) Work.Hash(100);
-}
-// The app handles the signal: the recording goes on until its own end.
-if (args.Contains("--handle-signal") || handlers.Length > 0)
-{
-    if (handlers.Length == 0) handlers = HandleSignal();
-    Console.WriteLine("ready");
-    while (!stop.IsCancellationRequested) Work.Hash(100);
-    Work.AfterSignal(500);
-    Console.WriteLine("stopped by the app");
-    foreach (var handler in handlers) handler.Dispose();
-}
-
 static class Work
 {
     private static readonly Lock Gate = new();
@@ -70,9 +45,6 @@ static class Work
         }
         return n;
     }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    public static void AfterSignal(int milliseconds) => Hash(milliseconds);
 
     public static long Strings(int count)
     {
