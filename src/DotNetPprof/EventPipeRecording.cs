@@ -98,6 +98,9 @@ internal sealed class EventPipeRecording
     /// <summary>Tests only: replaces ProfileConverter.Convert, to make one kind fail.</summary>
     internal static Func<ProfileKind, TraceLog, SourceLines, RecordingWindow, ProfileBuilder>? ConvertHook;
 
+    /// <summary>Tests only: runs after the full GC of the heap profile, while the session still records.</summary>
+    internal static Action? AfterFullGcHook;
+
     /// <summary>Tests only: the size of the runtime's event buffer, to make it drop events.</summary>
     internal static int? TestBufferMB;
 
@@ -140,6 +143,7 @@ internal sealed class EventPipeRecording
                         // The heap profile counts what survives this full, blocking GC: its survival events
                         // tell which sampled allocations are still alive.
                         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+                        AfterFullGcHook?.Invoke();
                     }
                     // Nothing here is asynchronous: the thread pool may run nothing (ProfilerThreads.Run).
                     _session.Stop();

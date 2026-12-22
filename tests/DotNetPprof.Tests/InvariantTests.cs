@@ -472,14 +472,18 @@ public sealed class WindowInvariantTests : IDisposable
             late = ProfileConverter.Convert(kind, log, lines, window with { Stop = long.MaxValue - 1 }).Quality;
             return ProfileConverter.Convert(kind, log, lines, window);
         };
-        var stop = false;
-        var allocating = new Thread(() => { while (!Volatile.Read(ref stop)) GC.KeepAlive(new byte[50_000]); });
-        var session = Pprof.Start(new() { Heap = Path.Combine(_dir, "heap.pb.gz") });
-        allocating.Start();
-        Thread.Sleep(100);
-        var output = Assert.Single(session.Stop().Outputs);
-        Volatile.Write(ref stop, true);
-        allocating.Join();
+        // 50 MB at a sample per 100 KB on average. Not another thread that allocates all the time: on a busy machine it may
+        // not run between the GC and the end of the session.
+        static void Allocate() { for (var i = 0; i < 1000; i++) GC.KeepAlive(new byte[50_000]); }
+        EventPipeRecording.AfterFullGcHook = Allocate;
+        PprofOutput output;
+        try
+        {
+            var session = Pprof.Start(new() { Heap = Path.Combine(_dir, "heap.pb.gz") });
+            Allocate();
+            output = Assert.Single(session.Stop().Outputs);
+        }
+        finally { EventPipeRecording.AfterFullGcHook = null; }
         Assert.DoesNotContain(output.Quality!.Issues, i => i.Kind == QualityIssueKind.NoFullGc);
         Assert.True(Assert.Single(late!.Issues, i => i.Kind == QualityIssueKind.NoFullGc).Degrades);
     }
