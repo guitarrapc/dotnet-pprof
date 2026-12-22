@@ -15,7 +15,7 @@ internal static class HeapConverter
 
     private const int BlockingGCType = 0; // GCType: 0 NonConcurrentGC, 1 BackgroundGC, 2 ForegroundGC
 
-    public static ProfileBuilder Convert(TraceLog log, SourceLines lines)
+    public static ProfileBuilder Convert(TraceLog log, SourceLines lines, RecordingWindow window)
     {
         var b = new ProfileBuilder()
             .WithQuality(ProfileSource.Runtime)
@@ -47,6 +47,13 @@ internal static class HeapConverter
             {
                 case AllocationSampledTraceData allocation:
                 {
+                    var address = (ulong)System.Convert.ToInt64(ev.PayloadByName("Address") ?? 0L);
+                    if (!window.Contains(ProfileConverter.Ticks(ev)))
+                    {
+                        // Not part of the profile, but it says that the object tracked at this address is gone.
+                        live.Remove(address);
+                        continue;
+                    }
                     var typeName = allocation.TypeName;
                     var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
                     var stack = ProfileConverter.Stack(b, lines, ev.CallStack(), leaf);
@@ -56,7 +63,6 @@ internal static class HeapConverter
                     all.Add(sample);
                     // A new object at this address means the object tracked there before is gone.
                     // Small objects start in gen0; large and pinned ones live in heaps only a gen2 GC collects.
-                    var address = (ulong)System.Convert.ToInt64(ev.PayloadByName("Address") ?? 0L);
                     if (address != 0) live[address] = (sample, allocation.AllocationKind == GCAllocationKind.Small ? 0 : 2);
                     break;
                 }

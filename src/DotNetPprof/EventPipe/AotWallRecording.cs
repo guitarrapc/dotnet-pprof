@@ -23,9 +23,6 @@ internal sealed class AotWallRecording
     private readonly MemoryStream _trace = new();
     private readonly Task _copy;
     private readonly LinuxSymbolizer _symbolizer;
-    // When the stop was asked for: the session takes a while to end, and its samples after this point are left out,
-    // so the profile covers the same time as the others.
-    private long _stopTimestamp = long.MaxValue;
 
     private AotWallRecording(EventPipeSession session, LinuxSymbolizer symbolizer)
     {
@@ -62,7 +59,6 @@ internal sealed class AotWallRecording
     /// </summary>
     public async Task StopRecordingAsync()
     {
-        _stopTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         _symbolizer.Snapshot();
         try
         {
@@ -83,28 +79,29 @@ internal sealed class AotWallRecording
         finally { _session.Dispose(); }
     }
 
-    /// <summary>The wall profile of what <see cref="StopRecordingAsync"/> recorded.</summary>
-    public ProfileBuilder Convert(string? codeDirectory = null)
+    /// <summary>
+    /// The wall profile of what <see cref="StopRecordingAsync"/> recorded, inside <paramref name="window"/>: the session
+    /// takes a while to end, and its samples after the stop was asked for are left out.
+    /// </summary>
+    public ProfileBuilder Convert(RecordingWindow window, string? codeDirectory = null)
     {
         _symbolizer.CodeDirectory = codeDirectory;
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack)>>();
-        var truncated = 0L;
         var reader = new NettraceReader();
         reader.Read(_trace.GetBuffer().AsSpan(0, (int)_trace.Length), (in TraceEventRecord e) =>
         {
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
             // On Linux the trace's timestamps are CLOCK_MONOTONIC ticks, Stopwatch's clock (its header says the frequency).
-            if (reader.QpcFrequency == System.Diagnostics.Stopwatch.Frequency && e.Timestamp > _stopTimestamp) return;
+            if (reader.QpcFrequency == System.Diagnostics.Stopwatch.Frequency && !window.Contains(e.Timestamp)) return;
             var tid = (int)e.ThreadId;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
             // EventPipe walks at most 100 frames: mark a stack that long as cut.
             var cut = e.Stack.Length >= ProfileConverter.EventPipeMaxStack;
-            if (cut) truncated++;
             list.Add((e.Timestamp, cut ? [.. e.Stack, SampleSet.TruncatedFrame] : e.Stack.ToArray()));
         });
         // Each sample stands for the real time until the next sample of its thread, not a nominal 1 ms.
         var nanosPerTick = 1_000_000_000.0 / reader.QpcFrequency;
-        var samples = new SampleSet { PeriodNanos = SampleIntervalNanos, Truncated = truncated };
+        var samples = new SampleSet { PeriodNanos = SampleIntervalNanos };
         foreach (var (tid, list) in byThread)
         {
             var weights = SampleIntervals.Weights(list.Select(s => (long)(s.Time * nanosPerTick)).ToList(), SampleIntervalNanos);

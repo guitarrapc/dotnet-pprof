@@ -112,4 +112,26 @@ public sealed class EndpointTests
         var next = await client.GetAsync("/debug/pprof/allocs?seconds=1", Token);
         Assert.Equal(HttpStatusCode.OK, next.StatusCode);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EveryProfileHasTheQualityHeader(bool headersFirst)
+    {
+        var margin = PprofEndpoints.HeaderMarginSeconds;
+        // seconds=1: the headers would go out after 6.5 s, now after 0.5 s, before the profile is made.
+        if (headersFirst) PprofEndpoints.HeaderMarginSeconds = 6;
+        try
+        {
+            await using var app = await App(null);
+            using var client = app.GetTestClient();
+            var response = await client.GetAsync("/debug/pprof/allocs?seconds=1", Token);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var quality = Assert.Single(response.Headers.GetValues("X-Dotnet-Pprof-Quality"));
+            Assert.Equal(headersFirst ? "unknown; reason=headers-sent-first" : "ok; source=runtime", quality);
+            var body = await response.Content.ReadAsByteArrayAsync(Token);
+            Assert.True(body.Length > 2 && body[0] == 0x1f && body[1] == 0x8b);
+        }
+        finally { PprofEndpoints.HeaderMarginSeconds = margin; }
+    }
 }

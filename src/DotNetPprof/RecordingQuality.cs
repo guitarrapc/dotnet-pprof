@@ -64,6 +64,17 @@ public enum QualityIssueKind
     /// the frame-pointer walk skips (a call in a function's prologue, a stub) are not put back. The values are right.
     /// </summary>
     CodeNotReadable,
+    /// <summary>
+    /// Lock waits had not ended when the recording stopped. They count until the stop, with the label
+    /// <c>contention=unfinished</c>: the values are right for the time recorded, and the waits go on after it.
+    /// </summary>
+    LockWaitsUnfinished,
+    /// <summary>
+    /// Lock waits have no end in the runtime's events and may have given up (<c>Lock.TryEnter</c> with a timeout, an
+    /// interrupted thread). How long they took is not known: they count without a delay, with the label
+    /// <c>contention=end-unknown</c>, so the delay is too low.
+    /// </summary>
+    LockWaitsWithoutEnd,
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>

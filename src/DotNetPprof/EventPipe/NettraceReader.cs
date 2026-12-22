@@ -50,6 +50,20 @@ internal sealed class NettraceReader
     public int ProcessId { get; private set; }
     public long EventCount { get; private set; }
 
+    /// <summary>The ticks per second of the timestamps of a trace file, from its header; 0 when it has none.</summary>
+    public static long ReadQpcFrequency(string nettrace)
+    {
+        using var file = File.OpenRead(nettrace);
+        var header = new byte[256]; // the Trace object is the first one, right after the magic
+        var length = file.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
+        var reader = new NettraceReader { _headerOnly = true, QpcFrequency = 0 };
+        try { reader.Read(header.AsSpan(0, length), (in TraceEventRecord _) => { }); }
+        catch (Exception) { return 0; }
+        return reader.QpcFrequency;
+    }
+
+    private bool _headerOnly;
+
     /// <summary>Reads the whole trace and calls <paramref name="onEvent"/> for every event, in file order.</summary>
     public void Read(ReadOnlySpan<byte> data, EventHandler onEvent)
     {
@@ -79,6 +93,7 @@ internal sealed class NettraceReader
                 ProcessId = r.Int32();
                 r.Int32(); // number of processors
                 r.Int32(); // expected CPU sampling rate
+                if (_headerOnly) return;
             }
             else
             {

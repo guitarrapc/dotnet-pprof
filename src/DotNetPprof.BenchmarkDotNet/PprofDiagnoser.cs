@@ -72,7 +72,7 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
                 }
                 catch (Exception e)
                 {
-                    _errors.Add($"{parameters.BenchmarkCase.DisplayInfo}: could not start: {e.Message}");
+                    Lost(parameters, $"could not start: {e.Message}");
                 }
                 break;
 
@@ -81,25 +81,74 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
                 _recording = null;
                 try
                 {
-                    var profiles = recording.StopAsync().GetAwaiter().GetResult();
-                    var dir = Path.Combine(parameters.Config.ArtifactsPath, "pprof");
-                    Directory.CreateDirectory(dir);
-                    var name = FileName(parameters.BenchmarkCase);
-                    foreach (var (kind, profile) in profiles)
-                    {
-                        var path = Path.Combine(dir, $"{name}.{kind.ToString().ToLowerInvariant()}.pb.gz");
-                        using (var file = File.Create(path)) profile.WriteGzip(file);
-                        _written.Add((parameters.BenchmarkCase.DisplayInfo, kind, path, profile.Quality));
-                        if (profile.Quality is { Level: QualityLevel.Degraded } quality)
-                            _degraded.Add($"{parameters.BenchmarkCase.DisplayInfo}: the {kind.ToString().ToLowerInvariant()} profile is degraded: " +
-                                string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
-                    }
+                    var (profiles, errors) = recording.StopPartialAsync().GetAwaiter().GetResult();
+                    Save(parameters.BenchmarkCase.DisplayInfo, OutputDirectory(parameters), FileName(parameters.BenchmarkCase), profiles, errors);
                 }
                 catch (Exception e)
                 {
-                    _errors.Add($"{parameters.BenchmarkCase.DisplayInfo}: could not write: {e.Message}");
+                    Lost(parameters, $"could not stop: {e.Message}");
                 }
                 break;
+
+            // The benchmark process ended without the end of its run (it crashed, or was killed).
+            case HostSignal.AfterProcessExit when _recording is not null:
+                _recording.Abort();
+                _recording = null;
+                Lost(parameters, "the benchmark process ended before its run did");
+                break;
+        }
+    }
+
+    private static string OutputDirectory(DiagnoserActionParameters parameters) => Path.Combine(parameters.Config.ArtifactsPath, "pprof");
+
+    private static string FilePath(string directory, string name, ProfileKind kind) =>
+        Path.Combine(directory, $"{name}.{kind.ToString().ToLowerInvariant()}.pb.gz");
+
+    /// <summary>No profile of this benchmark: says why, and deletes the ones of an earlier run (the names are the same every run).</summary>
+    private void Lost(DiagnoserActionParameters parameters, string reason)
+    {
+        var benchmark = parameters.BenchmarkCase.DisplayInfo;
+        _errors.Add($"{benchmark}: {reason}");
+        foreach (var kind in _kinds)
+        {
+            var path = FilePath(OutputDirectory(parameters), FileName(parameters.BenchmarkCase), kind);
+            ReportStale(benchmark, path, ProfileFile.DeleteStale(path));
+        }
+    }
+
+    private void ReportStale(string benchmark, string path, Exception? stale)
+    {
+        if (stale is not null) _errors.Add($"{benchmark}: {path} is of an earlier run, not of this one: it could not be deleted ({stale.Message})");
+    }
+
+    /// <summary>
+    /// Writes each profile on its own, as Pprof.Start does: one that could not be made or written does not take the
+    /// others with it, and leaves neither a part of a file nor the file of an earlier run at its path.
+    /// </summary>
+    internal void Save(string benchmark, string directory, string name,
+        IReadOnlyDictionary<ProfileKind, Proto.ProfileBuilder> profiles, IReadOnlyDictionary<ProfileKind, Exception> errors)
+    {
+        foreach (var kind in _kinds)
+        {
+            var label = kind.ToString().ToLowerInvariant();
+            var path = FilePath(directory, name, kind);
+            if (!profiles.TryGetValue(kind, out var profile))
+            {
+                _errors.Add($"{benchmark}: no {label} profile: {errors.GetValueOrDefault(kind)?.Message ?? "it was not recorded"}");
+                ReportStale(benchmark, path, ProfileFile.DeleteStale(path));
+                continue;
+            }
+            var (error, stale) = ProfileFile.Write(profile, path);
+            if (error is not null)
+            {
+                _errors.Add($"{benchmark}: could not write the {label} profile to {path}: {error.Message}");
+                ReportStale(benchmark, path, stale);
+                continue;
+            }
+            _written.Add((benchmark, kind, path, profile.Quality));
+            if (profile.Quality is { Level: QualityLevel.Degraded } quality)
+                _degraded.Add($"{benchmark}: the {label} profile is degraded: " +
+                    string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
         }
     }
 

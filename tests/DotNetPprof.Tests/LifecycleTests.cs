@@ -415,8 +415,8 @@ public sealed class PartialConversionTests : IDisposable
     [Fact]
     public void FailedConversionKeepsTheOtherProfiles()
     {
-        EventPipeRecording.ConvertHook = (kind, log, lines) =>
-            kind == ProfileKind.Heap ? throw new InvalidOperationException("heap conversion failed (test)") : ProfileConverter.Convert(kind, log, lines);
+        EventPipeRecording.ConvertHook = (kind, log, lines, window) =>
+            kind == ProfileKind.Heap ? throw new InvalidOperationException("heap conversion failed (test)") : ProfileConverter.Convert(kind, log, lines, window);
         var allocs = Path.Combine(_dir, "allocs.pb.gz");
         var mutex = Path.Combine(_dir, "mutex.pb.gz");
         var heap = Path.Combine(_dir, "heap.pb.gz");

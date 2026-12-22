@@ -31,7 +31,21 @@ internal enum PerfMode
 internal sealed unsafe class PerfEventSource : ISampleSource
 {
     // The reader threads of every running source: no source samples them.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> ReaderTids = new();
+    // Replaced, never changed: read for every record without a lock. At most one per sampler, so a scan is cheapest.
+    private static volatile int[] s_readerTids = [];
+    private static readonly Lock ReaderLock = new();
+
+    private static bool IsReader(int tid) => s_readerTids.AsSpan().Contains(tid);
+
+    private static void AddReader(int tid)
+    {
+        lock (ReaderLock) s_readerTids = [.. s_readerTids, tid];
+    }
+
+    private static void RemoveReader(int tid)
+    {
+        lock (ReaderLock) s_readerTids = [.. s_readerTids.Where(t => t != tid)];
+    }
 
     private static readonly TimeSpan DrainInterval = TimeSpan.FromMilliseconds(10);
     private static readonly TimeSpan RescanInterval = TimeSpan.FromMilliseconds(100);
@@ -60,6 +74,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <summary>The kernel time of the whole process while sampling, and of the reader thread (its own cost), in nanoseconds.</summary>
     public (long Process, long Reader) SystemTime { get; private set; }
     private long _processSystemStart, _readerSystemStart;
+    private long? _processSystemEnd;
     private const int CLOCK_MONOTONIC = 1;
     private const uint PERF_RECORD_SWITCH = 14;
     private const ushort PERF_RECORD_MISC_SWITCH_OUT = 0x2000;
@@ -154,6 +169,38 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         }
     }
 
+    // The window the samples count in (CLOCK_MONOTONIC, the clock of Stopwatch on Linux).
+    private ulong _from;
+    private ulong _to = ulong.MaxValue;
+
+    /// <summary>The samples count only from <see cref="OpenWindow"/> on: other parts of the recording start after this one.</summary>
+    internal bool WaitForWindow { init { if (value) _from = ulong.MaxValue; } }
+
+    /// <summary>The samples from <paramref name="start"/> on count.</summary>
+    public void OpenWindow(long start)
+    {
+        // The kernel time of the process from the same point (AddUnsampledKernelTime); the reader takes its own.
+        _processSystemStart = SystemTimeNanos(thread: false);
+        Volatile.Write(ref _from, (ulong)start);
+    }
+
+    /// <summary>The samples up to <paramref name="end"/> count; <see cref="Stop"/> follows.</summary>
+    public void CloseWindow(long end)
+    {
+        _processSystemEnd = SystemTimeNanos(thread: false);
+        Volatile.Write(ref _to, (ulong)end);
+    }
+
+    private bool InWindow(ulong time) => time >= Volatile.Read(ref _from) && time <= Volatile.Read(ref _to);
+
+    /// <summary>Adds the part of an off-CPU interval that is inside the window, if any is.</summary>
+    private void AddInterval(SampleSet set, int tid, (ulong Time, ulong[] Stack, int Epoch) off, ulong end)
+    {
+        var from = Math.Max(off.Time, Volatile.Read(ref _from));
+        end = Math.Min(end, Volatile.Read(ref _to));
+        if (end >= from) set.Add(tid, off.Stack, (long)(end - from), off.Epoch);
+    }
+
     public SampleSet Stop()
     {
         _stopping = true;
@@ -185,7 +232,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private void ReaderLoop()
     {
         _readerTid = GetTid();
-        ReaderTids[_readerTid] = 0;
+        AddReader(_readerTid);
         try
         {
             // The first scan runs here, so the reader can leave its own thread out and so a refusal
@@ -195,7 +242,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         catch (Exception e)
         {
             _startError = e;
-            ReaderTids.TryRemove(_readerTid, out _);
+            RemoveReader(_readerTid);
             CloseAll();
             _started.Set();
             return;
@@ -208,8 +255,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         try
         {
             var poll = _buffers.Values.Select(b => new PollFd { Fd = b.Fd, Events = POLLIN }).ToArray();
+            var opened = Volatile.Read(ref _from) != ulong.MaxValue;
             while (!_stopping)
             {
+                if (!opened && Volatile.Read(ref _from) != ulong.MaxValue)
+                {
+                    opened = true;
+                    _readerSystemStart = SystemTimeNanos(thread: true);
+                }
                 // Sleeps up to the drain interval, less when a buffer fills up.
                 fixed (PollFd* fds = poll) Poll(fds, (nuint)poll.Length, (int)DrainInterval.TotalMilliseconds);
                 DrainAll();
@@ -220,7 +273,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 }
             }
             DrainAll(final: true);
-            SystemTime = (SystemTimeNanos(thread: false) - _processSystemStart, SystemTimeNanos(thread: true) - _readerSystemStart);
+            SystemTime = ((_processSystemEnd ?? SystemTimeNanos(thread: false)) - _processSystemStart, SystemTimeNanos(thread: true) - _readerSystemStart);
             FlushOffCpu();
             _onRescan?.Invoke();
         }
@@ -232,7 +285,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         finally
         {
             CloseAll();
-            ReaderTids.TryRemove(_readerTid, out _);
+            RemoveReader(_readerTid);
         }
     }
 
@@ -241,7 +294,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (first) CheckDescriptorBudget();
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
-            if (!int.TryParse(Path.GetFileName(dir), out var tid) || ReaderTids.ContainsKey(tid)) continue;
+            if (!int.TryParse(Path.GetFileName(dir), out var tid) || IsReader(tid)) continue;
             // Only the threads of the start are opened: the ones created later inherit their events.
             if (first && OpenThread(tid, throwOnRefusal: _threadsOpened == 0)) _threadsOpened++;
             if (!_set.ThreadNames.ContainsKey(tid) && ThreadName(tid) is { } name) _set.NameThread(tid, name);
@@ -262,7 +315,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _cpus ??= OnlineCpus();
         var threads = 0;
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
-            if (int.TryParse(Path.GetFileName(dir), out var tid) && !ReaderTids.ContainsKey(tid)) threads++;
+            if (int.TryParse(Path.GetFileName(dir), out var tid) && !IsReader(tid)) threads++;
         var open = Directory.EnumerateFileSystemEntries("/proc/self/fd").LongCount();
         var needed = (long)threads * _cpus.Length;
         var headroom = Math.Max(MinFreeDescriptors, limit / 4);
@@ -516,28 +569,34 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             _otherProcessRecords++;
             return;
         }
+        // A sampler that starts later makes its reader thread while this one samples, and the new thread inherits the
+        // events: its work is the profiler's, not the app's.
+        if (pidOffset >= 0 && record.Length >= pidOffset + 8 && IsReader(MemoryMarshal.Read<int>(record[(pidOffset + 4)..]))) return;
+        // Before the window opens nothing counts, also not as lost. (The switches are read: a thread may still be off the CPU then.)
+        var open = Volatile.Read(ref _from) != ulong.MaxValue;
         switch (type)
         {
             case PERF_RECORD_SAMPLE when _mode == PerfMode.OffCpu:
-                _set.Records++;
+                if (open) _set.Records++;
                 ParseSwitchSample(record);
                 break;
             case PERF_RECORD_SAMPLE:
+                if (!InWindow(SampleTime(record))) break;
                 _set.Records++;
                 ParseSample(record, (misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_KERNEL);
                 break;
             case PERF_RECORD_SWITCH when _mode == PerfMode.OffCpu:
-                _set.Records++;
+                if (open) _set.Records++;
                 ParseSwitch(misc, record);
                 break;
             case PERF_RECORD_LOST when record.Length >= 16:
-                _set.Lost += (long)MemoryMarshal.Read<ulong>(record[8..]);
+                if (open) _set.Lost += (long)MemoryMarshal.Read<ulong>(record[8..]);
                 // u64 id, lost; then the sample_id (u32 pid, tid; u64 time): the records lost in this buffer are older.
                 if (_mode == PerfMode.OffCpu && record.Length >= 32)
                     _switches.Add((MemoryMarshal.Read<ulong>(record[24..]), SwitchKind.Lost, 0, null));
                 break;
             case PERF_RECORD_THROTTLE:
-                _set.Throttled++;
+                if (open) _set.Throttled++;
                 break;
         }
     }
@@ -551,7 +610,6 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private int MarkTruncated(int frames, int n)
     {
         if (frames < MaxStack || n == _stackScratch.Length) return n;
-        _set.Truncated++;
         _stackScratch[n++] = SampleSet.TruncatedFrame;
         return n;
     }
@@ -572,6 +630,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _stackScratch[n++] = lr | SampleSet.LinkRegisterTag;
         return n;
     }
+
+    private static ulong SampleTime(ReadOnlySpan<byte> body) => body.Length < 24 ? 0 : MemoryMarshal.Read<ulong>(body[16..]);
 
     // PERF_RECORD_SAMPLE with IP | TID | TIME | CALLCHAIN: u64 ip; u32 pid, tid; u64 time; u64 nr; u64 ips[nr].
     private void ParseSample(ReadOnlySpan<byte> body, bool inKernel)
@@ -714,9 +774,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                     break;
                 case SwitchKind.In:
                     if (_offCpu.Remove(tid, out var off) && time >= off.Time)
-                        _set.Add(tid, off.Stack, (long)(time - off.Time), off.Epoch);
+                        AddInterval(_set, tid, off, time);
                     if (_offAll is not null && _offAll.Remove(tid, out var all) && time >= all.Time)
-                        _offAllSet!.Add(tid, all.Stack, (long)(time - all.Time), all.Epoch);
+                        AddInterval(_offAllSet!, tid, all, time);
                     break;
             }
         }
@@ -725,15 +785,18 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private ulong _lastTime;
 
-    /// <summary>Threads still off the CPU when the recording ends count until the last event seen.</summary>
+    /// <summary>
+    /// Threads still off the CPU when the recording ends count until its end (without a window, the last event seen).
+    /// </summary>
     private void FlushOffCpu()
     {
+        var end = Volatile.Read(ref _to) is var to && to != ulong.MaxValue ? to : _lastTime;
         foreach (var (tid, off) in _offCpu)
-            if (_lastTime > off.Time) _set.Add(tid, off.Stack, (long)(_lastTime - off.Time), off.Epoch);
+            if (end > off.Time) AddInterval(_set, tid, off, end);
         _offCpu.Clear();
         if (_offAll is null) return;
         foreach (var (tid, off) in _offAll)
-            if (_lastTime > off.Time) _offAllSet!.Add(tid, off.Stack, (long)(_lastTime - off.Time), off.Epoch);
+            if (end > off.Time) AddInterval(_offAllSet!, tid, off, end);
         _offAll.Clear();
     }
 
