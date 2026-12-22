@@ -23,6 +23,8 @@ internal sealed class AotWallRecording
     // On disk, as the traces of JIT apps: a long recording of many threads would take gigabytes of the app's memory.
     private readonly FileStream _trace;
     private readonly TraceCopy _copy;
+    // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
+    private readonly int[] _ownThreads;
     private readonly LinuxSymbolizer _symbolizer;
 
     private AotWallRecording(EventPipeSession session, FileStream trace, LinuxSymbolizer symbolizer)
@@ -31,6 +33,7 @@ internal sealed class AotWallRecording
         _session = session;
         _symbolizer = symbolizer;
         _copy = new TraceCopy(session.EventStream, _trace);
+        _ownThreads = ProfilerThreads.Ids;
     }
 
     public static AotWallRecording Start()
@@ -52,14 +55,16 @@ internal sealed class AotWallRecording
                 "<EventSourceSupport>true</EventSourceSupport> (the DotNetPprof package sets it unless the project turns it off), " +
                 $"DOTNET_EnableDiagnostics not 0, and a writable temp directory ({Path.GetTempPath()}).", e);
         }
+        FileStream? trace = null;
         try
         {
-            var trace = new FileStream(Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{Environment.ProcessId}-{Guid.NewGuid():N}.nettrace"),
+            trace = new FileStream(Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{Environment.ProcessId}-{Guid.NewGuid():N}.nettrace"),
                 FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 0, FileOptions.DeleteOnClose);
             return new AotWallRecording(session, trace, symbolizer);
         }
         catch
         {
+            trace?.Dispose();
             session.Dispose();
             throw;
         }
@@ -86,6 +91,7 @@ internal sealed class AotWallRecording
         {
             // Released also when the stop fails, so no session is left running.
             _session.Dispose();
+            _copy.Dispose();
         }
     }
 
@@ -101,6 +107,7 @@ internal sealed class AotWallRecording
     {
         _session.Dispose();
         if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+        _copy.Dispose();
         await _trace.DisposeAsync().ConfigureAwait(false);
     }
 
@@ -121,6 +128,7 @@ internal sealed class AotWallRecording
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
             if (!reader.InWindow(e.Timestamp)) return;
             var tid = (int)e.ThreadId;
+            if (_ownThreads.Contains(tid)) return;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
             // EventPipe walks at most 100 frames: mark a stack that long as cut.
             var cut = e.Stack.Length >= ProfileConverter.EventPipeMaxStack;

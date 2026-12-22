@@ -32,6 +32,8 @@ internal sealed class EventPipeRecording
     private readonly EventPipeSession _session;
     private readonly FileStream _file;
     private readonly TraceCopy _copy;
+    // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
+    private readonly int[] _ownThreads;
     private readonly string _nettrace;
     private readonly TimeSpan _startCost;
     private readonly bool _inProcess;
@@ -46,6 +48,7 @@ internal sealed class EventPipeRecording
         _nettrace = nettrace;
         _startCost = startCost;
         _copy = new TraceCopy(session.EventStream, file);
+        _ownThreads = inProcess ? ProfilerThreads.Ids : []; // another process has other threads, maybe with the same ids
     }
 
     /// <summary>
@@ -65,6 +68,7 @@ internal sealed class EventPipeRecording
         var sw = Stopwatch.StartNew();
         var nettrace = Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{pid}-{Guid.NewGuid():N}.nettrace");
         EventPipeSession? session = null;
+        FileStream? file = null;
         try
         {
             try
@@ -80,11 +84,12 @@ internal sealed class EventPipeRecording
                     $"({Path.GetTempPath()}) is writable (for a read-only root filesystem, mount a writable /tmp).", e);
             }
             // No buffer: a full disk shows at the write, not when the file is closed.
-            var file = new FileStream(nettrace, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, bufferSize: 0);
+            file = new FileStream(nettrace, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, bufferSize: 0);
             return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, sw.Elapsed, inProcess);
         }
         catch
         {
+            file?.Dispose();
             session?.Dispose();
             TryDelete(nettrace);
             throw;
@@ -158,6 +163,7 @@ internal sealed class EventPipeRecording
                 // After a failed stop the copy may still run: ending the session ends its stream, and the copy with it.
                 _session.Dispose();
                 if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                _copy.Dispose();
                 await _file.DisposeAsync().ConfigureAwait(false);
             }
             var tStopped = sw.Elapsed;
@@ -183,7 +189,7 @@ internal sealed class EventPipeRecording
                 // One failed conversion must not take the other profiles of the same trace with it.
                 foreach (var kind in _kinds)
                 {
-                    try { result[kind] = (ConvertHook ?? ProfileConverter.Convert)(kind, log, lines, counted); }
+                    try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, _ownThreads); }
                     catch (Exception e) { errors[kind] = e; }
                 }
                 var loss = EventPipeLoss.Read(_nettrace, counted);
@@ -232,6 +238,7 @@ internal sealed class EventPipeRecording
         {
             _session.Dispose();
             if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+            _copy.Dispose();
             await _file.DisposeAsync().ConfigureAwait(false);
             TryDelete(_nettrace);
         }

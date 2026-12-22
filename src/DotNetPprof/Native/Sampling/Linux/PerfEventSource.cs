@@ -30,23 +30,6 @@ internal enum PerfMode
 /// </remarks>
 internal sealed unsafe class PerfEventSource : ISampleSource
 {
-    // The reader threads of every running source: no source samples them.
-    // Replaced, never changed: read for every record without a lock. At most one per sampler, so a scan is cheapest.
-    private static volatile int[] s_readerTids = [];
-    private static readonly Lock ReaderLock = new();
-
-    private static bool IsReader(int tid) => s_readerTids.AsSpan().Contains(tid);
-
-    private static void AddReader(int tid)
-    {
-        lock (ReaderLock) s_readerTids = [.. s_readerTids, tid];
-    }
-
-    private static void RemoveReader(int tid)
-    {
-        lock (ReaderLock) s_readerTids = [.. s_readerTids.Where(t => t != tid)];
-    }
-
     private static readonly TimeSpan DrainInterval = TimeSpan.FromMilliseconds(10);
     private static readonly TimeSpan RescanInterval = TimeSpan.FromMilliseconds(100);
 
@@ -236,8 +219,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private void ReaderLoop()
     {
-        _readerTid = GetTid();
-        AddReader(_readerTid);
+        _readerTid = ProfilerThreads.AddCurrent();
         try
         {
             // The first scan runs here, so the reader can leave its own thread out and so a refusal
@@ -247,7 +229,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         catch (Exception e)
         {
             _startError = e;
-            RemoveReader(_readerTid);
+            ProfilerThreads.Remove(_readerTid);
             CloseAll();
             _started.Set();
             return;
@@ -290,7 +272,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         finally
         {
             CloseAll();
-            RemoveReader(_readerTid);
+            ProfilerThreads.Remove(_readerTid);
         }
     }
 
@@ -299,7 +281,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (first) CheckDescriptorBudget();
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
-            if (!int.TryParse(Path.GetFileName(dir), out var tid) || IsReader(tid)) continue;
+            if (!int.TryParse(Path.GetFileName(dir), out var tid) || ProfilerThreads.Contains(tid)) continue;
             // Only the threads of the start are opened: the ones created later inherit their events.
             if (first && OpenThread(tid, throwOnRefusal: _threadsOpened == 0)) _threadsOpened++;
             if (!_set.ThreadNames.ContainsKey(tid) && ThreadName(tid) is { } name) _set.NameThread(tid, name);
@@ -320,7 +302,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _cpus ??= OnlineCpus();
         var threads = 0;
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
-            if (int.TryParse(Path.GetFileName(dir), out var tid) && !IsReader(tid)) threads++;
+            if (int.TryParse(Path.GetFileName(dir), out var tid) && !ProfilerThreads.Contains(tid)) threads++;
         var open = Directory.EnumerateFileSystemEntries("/proc/self/fd").LongCount();
         var needed = (long)threads * _cpus.Length;
         var headroom = Math.Max(MinFreeDescriptors, limit / 4);
@@ -641,9 +623,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             if (InWindow(time)) _otherProcessRecords++;
             return;
         }
-        // A sampler that starts later makes its reader thread while this one samples, and the new thread inherits the
-        // events: its work is the profiler's, not the app's.
-        if (pidOffset >= 0 && record.Length >= pidOffset + 8 && IsReader(MemoryMarshal.Read<int>(record[(pidOffset + 4)..]))) return;
+        // A sampler that starts later makes its reader thread while this one samples, as the runtime's session does, and
+        // the new thread inherits the events: its work is the profiler's, not the app's.
+        if (pidOffset >= 0 && record.Length >= pidOffset + 8 && ProfilerThreads.Contains(MemoryMarshal.Read<int>(record[(pidOffset + 4)..]))) return;
         // A record outside the window counts nowhere, by its own time and not by when it is read here. (The switches are
         // read all the same: a thread may be off the CPU across the start or the end.)
         switch (type)

@@ -1,4 +1,4 @@
-// How an app that records ends by a signal (scripts/smoke.sh): one way per argument.
+// How an app that records ends by a signal or by Environment.Exit (scripts/smoke.sh): one way per argument.
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -25,17 +25,27 @@ if (mode == "handled-after") handlers = Handle(cancel: true);
 
 Work.Spin(500);
 // Every thread of the pool is blocked, and work waits before anything the stop queues.
-if (mode == "blocked-pool")
+if (mode is "blocked-pool" or "exit-blocked-pool")
     for (var i = 0; i < 2000; i++) ThreadPool.QueueUserWorkItem(_ => Thread.Sleep(Timeout.Infinite));
 Console.WriteLine("ready");
 // Nobody reads stderr (the caller gave a pipe): it fills up, and every later write blocks.
 if (mode == "blocked-stderr")
     new Thread(() => { while (true) Console.Error.Write(new string('x', 1000)); }) { IsBackground = true }.Start();
 
+if (mode == "exit-blocked-pool") Environment.Exit(9);
+// Main returns a result of its own while the exit of another thread writes the files.
+if (mode == "exit-main-returns")
+{
+    new Thread(() => { stop.Cancel(); Environment.Exit(9); }) { IsBackground = true }.Start();
+    stop.Token.WaitHandle.WaitOne();
+    return 0;
+}
+
 while (!stop.IsCancellationRequested) Work.Spin(20);
 Work.AfterSignal(500);
 Console.WriteLine("stopped by the app");
 foreach (var handler in handlers) handler.Dispose();
+return 0;
 
 static class Work
 {

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace DotNetPprof;
@@ -156,6 +157,9 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private readonly EventHandler _onProcessExit;
     private int _signalled;
     private Task<PprofResult>? _stopping;
+    private Task<PprofResult>? _stoppingForCaller;
+    private StrongBox<int>? _exitCode; // at the start of the exit
+    private volatile int _exitThread; // the thread that ends the process, once it waits for the files
     // Set when the files are in place (or failed), before the messages about them.
     private readonly TaskCompletionSource<PprofResult> _files = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lock = new();
@@ -165,7 +169,16 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         _recording = recording;
         _targets = targets;
         // Safety net that Go does not have: an Environment.Exit or a return without Dispose still writes the files.
-        _onProcessExit = (_, _) => StopBeforeExit(null);
+        _onProcessExit = (_, _) =>
+        {
+            // Writing the files takes a while, and Main can return in it: the runtime then takes its result as the exit
+            // code, instead of the one given to Environment.Exit. Without the profiler the process would have ended before.
+            // (NativeAOT raises ProcessExit again for that return, on the thread of Main: the first code counts.)
+            Interlocked.CompareExchange(ref _exitCode, new StrongBox<int>(Environment.ExitCode), null);
+            _exitThread = Environment.CurrentManagedThreadId;
+            StopBeforeExit(null);
+            Environment.ExitCode = _exitCode!.Value;
+        };
         AppDomain.CurrentDomain.ProcessExit += _onProcessExit;
     }
 
@@ -183,8 +196,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     /// <summary>
     /// Writes the files before the process ends (<paramref name="signal"/>, or ProcessExit when null). Nothing here may
     /// keep it from ending: not a stderr that blocks (a full pipe nobody reads), not a thread pool whose threads are all
-    /// blocked, which the stop needs. So the messages have their own thread, and both waits have an end. (At an
-    /// Environment.Exit with such a pool the runtime can hang before it comes here, sending events that nobody reads.)
+    /// blocked, which the stop needs. So the messages have their own thread, and both waits have an end.
     /// </summary>
     private void StopBeforeExit(PosixSignal? signal)
     {
@@ -220,7 +232,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     /// </summary>
     private bool WaitForFiles()
     {
-        _ = StopAsync();
+        _ = StopOnce();
         while (!_files.Task.IsCompleted)
         {
             var alive = Task.Run(static () => { });
@@ -236,10 +248,26 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     /// <summary>Stops recording and writes the files. Never throws; the result tells which files were written.</summary>
     public Task<PprofResult> StopAsync()
     {
-        lock (_lock)
-        {
-            return _stopping ??= StopCoreAsync();
-        }
+        var stopping = StopOnce();
+        // A ProcessExit handler of the app, after ours: the exit waits for it.
+        if (_exitThread == Environment.CurrentManagedThreadId) return stopping;
+        lock (_lock) return _stoppingForCaller ??= ReturnAfterExitAsync(stopping);
+    }
+
+    private Task<PprofResult> StopOnce()
+    {
+        lock (_lock) return _stopping ??= StopCoreAsync();
+    }
+
+    /// <summary>
+    /// When the process is ending, the caller waited for the same files as the exit, and is often Main: it would return at
+    /// the same moment as the exit goes on, and its result could become the exit code. So the exit goes first.
+    /// </summary>
+    private async Task<PprofResult> ReturnAfterExitAsync(Task<PprofResult> stopping)
+    {
+        var result = await stopping.ConfigureAwait(false);
+        if (_exitThread != 0) await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        return result;
     }
 
     /// <inheritdoc cref="StopAsync"/>

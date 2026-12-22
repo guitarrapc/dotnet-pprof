@@ -1,3 +1,5 @@
+using DotNetPprof.Native.Sampling.Linux;
+
 namespace DotNetPprof.EventPipe;
 
 /// <summary>
@@ -5,34 +7,69 @@ namespace DotNetPprof.EventPipe;
 /// the stream is read to its end also when the file cannot be written any more (a full disk): a copy that gave up
 /// there would leave the runtime waiting to send, and the stop waiting for the runtime, forever.
 /// </summary>
-internal sealed class TraceCopy
+/// <remarks>
+/// It has a thread of its own, not the thread pool: at Environment.Exit the runtime sends its last events before
+/// anything else of the exit, and with a pool whose threads are all blocked nobody would read them, so the process would
+/// never end. The thread is in no profile (<see cref="ProfilerThreads"/>), until <see cref="Dispose"/>.
+/// </remarks>
+internal sealed class TraceCopy : IDisposable
 {
     private readonly Stream _file;
+    private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _threadId;
 
     public TraceCopy(Stream events, Stream file)
     {
         _file = file;
-        Completion = CopyAsync(events);
+        using var started = new ManualResetEventSlim();
+        var thread = new Thread(() =>
+        {
+            _threadId = ProfilerThreads.AddCurrent();
+            started.Set();
+            try
+            {
+                Copy(events);
+                _completion.SetResult();
+            }
+            catch (Exception e) { _completion.SetException(e); }
+        }) { IsBackground = true, Name = "dotnet-pprof event reader" };
+        thread.UnsafeStart();
+        // The samplers of the recording may run already: the thread is known as the profiler's before the recording begins.
+        started.Wait();
     }
 
     /// <summary>Ends with the stream; fails with the write error, if there was one.</summary>
-    public Task Completion { get; }
+    public Task Completion => _completion.Task;
 
     /// <summary>Why the trace is not whole: the file could not be written. Null as long as it could.</summary>
     public Exception? WriteError { get; private set; }
 
-    private async Task CopyAsync(Stream events)
+    /// <summary>
+    /// The recording is over, and its OS samplers have stopped. Not at the end of the thread: at a process exit the
+    /// stream ends while they still run, and they read the thread's last records later.
+    /// </summary>
+    public void Dispose() => ProfilerThreads.Remove(_threadId);
+
+    private void Copy(Stream events)
     {
         var buffer = new byte[80 * 1024];
-        while (await events.ReadAsync(buffer).ConfigureAwait(false) is var count and > 0)
+        var systemTime = SystemTime();
+        while (events.Read(buffer, 0, buffer.Length) is var count and > 0)
         {
-            if (WriteError is not null) continue;
-            try { await _file.WriteAsync(buffer.AsMemory(0, count)).ConfigureAwait(false); }
-            catch (Exception e)
+            if (WriteError is null)
             {
-                WriteError = new IOException($"the runtime's events could not be saved in {Path.GetTempPath()}: {e.Message}", e);
+                try { _file.Write(buffer, 0, count); }
+                catch (Exception e)
+                {
+                    WriteError = new IOException($"the runtime's events could not be saved in {Path.GetTempPath()}: {e.Message}", e);
+                }
             }
+            var now = SystemTime();
+            ProfilerThreads.AddCopySystemTime(now - systemTime);
+            systemTime = now;
         }
         if (WriteError is not null) throw WriteError;
     }
+
+    private static long SystemTime() => OperatingSystem.IsLinux() ? LinuxInterop.SystemTimeNanos(thread: true) : 0;
 }

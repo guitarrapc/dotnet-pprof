@@ -36,6 +36,7 @@ internal sealed class NativeRecording
     private bool _wall;
     private SampleSet? _cpuSamples;
     private SampleSet? _offCpuSamples;
+    private long _copySystemNanos; // inside the window
 
     private NativeRecording(LinuxSymbolizer symbolizer, bool codeMap)
     {
@@ -101,6 +102,7 @@ internal sealed class NativeRecording
     /// </summary>
     public void OpenWindow(long start)
     {
+        _copySystemNanos = -ProfilerThreads.CopySystemNanos;
         _cpu?.OpenWindow(start);
         _switches?.OpenWindow(start);
         _event?.OpenWindow(start);
@@ -117,6 +119,7 @@ internal sealed class NativeRecording
             _cpu?.CloseWindow(end);
             _switches?.CloseWindow(end);
             _event?.CloseWindow(end);
+            _copySystemNanos += ProfilerThreads.CopySystemNanos;
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
             _eventSamples = _event?.Stop();
@@ -132,12 +135,12 @@ internal sealed class NativeRecording
 
     /// <summary>
     /// Where the kernel may not be sampled (perf_event_paranoid 2), the time the process spent in it is still part of
-    /// its CPU time: one frame with the measured total (getrusage), less what the samplers' own threads spent there.
+    /// its CPU time: one frame with the measured total (getrusage), less what the profiler's own threads spent there.
     /// </summary>
     private void AddUnsampledKernelTime(SampleSet samples)
     {
         var (process, reader) = _cpu!.SystemTime;
-        var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0) - (_event?.SystemTime.Reader ?? 0);
+        var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0) - (_event?.SystemTime.Reader ?? 0) - _copySystemNanos;
         if (nanos <= 0) return;
         samples.AddMeasured(0, [SampleSet.UnsampledKernelFrame], Math.Max(1, nanos / samples.PeriodNanos), nanos);
         samples.Note(QualityIssueKind.KernelNotSampled, $"{nanos / 1_000_000} ms in the kernel measured, not sampled (kernel.perf_event_paranoid is above 1): " +

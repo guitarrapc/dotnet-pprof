@@ -137,6 +137,30 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
   echo "ok: ended by the signal"
 fi
 
+# exits <way>: runs the exit check, which ends itself by Environment.Exit(9). Killed after 30 s: a hang must not stop the script.
+exits() {
+  rm -rf "$ended/out"
+  (cd "$ended" && exec dotnet "bin/$config/net10.0/ExitCheck.dll" "$1" >"$work/signal.log" 2>&1) &
+  app_pid=$!
+  for _ in $(seq 1 60); do kill -0 "$app_pid" 2>/dev/null || break; sleep 0.5; done
+  kill -KILL "$app_pid" 2>/dev/null || true
+  set +e
+  wait "$app_pid"
+  code=$?
+  set -e
+  ended_pid="$app_pid"
+  app_pid=""
+  [ "$code" = 9 ] || { cat "$work/signal.log"; fail "$1: exit code was $code, expected 9"; }
+}
+echo "== Environment.Exit with a blocked thread pool ends the process"
+exits exit-blocked-pool
+rm -f "/tmp/jit-$ended_pid.dump" "${TMPDIR:-/tmp}"/dotnet-pprof-"$ended_pid"-*
+grep -q 'the profiles are not written' "$work/signal.log" || { cat "$work/signal.log"; fail "exit-blocked-pool: the lost profiles are not reported"; }
+echo "== Environment.Exit on another thread, while Main disposes the profile and returns"
+exits exit-main-returns
+opens "Environment.Exit while Main returns"
+echo "ok: both end with the code of Environment.Exit"
+
 echo "== Ctrl+C typed in a terminal (on Windows a console event, which kill cannot send)"
 # scenetake runs the exit check in a pseudo-terminal (ConPTY on Windows), waits for its output and presses the key.
 dotnet tool install scenetake --version 1.5.1 --tool-path "$work/tools" >/dev/null
