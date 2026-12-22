@@ -54,7 +54,7 @@ $ go tool pprof -top -hide='^(Microsoft|System\.Threading)\.' cpu.pb.gz
 | `wall` | `samples`, `wall` | Elapsed time of the threads, running or waiting. Linux: from the OS, native threads too. Elsewhere managed threads only. |
 | `allocs` | `alloc_objects`, `alloc_space` | About one sample per 100 KB allocated during the recording. Where garbage comes from. |
 | `heap` | `inuse_space` (default), `inuse_objects`, `alloc_*` | Allocations of the recording **still alive after a full GC at its end**, with where they were allocated. Not the whole heap (unlike Go): what grows during the window. Record long enough for the leak to show (30 s). |
-| `mutex` | `contentions`, `delay` | Lock contention: how long threads waited, at the stack that waited. |
+| `mutex` | `contentions`, `delay` | Lock contention: how long threads waited, at the stack that waited. A wait still going on at the stop counts until then (label `contention=unfinished`); one that began before the recording is not seen. |
 | `block` | `contentions`, `delay` | Linux: every wait (locks, I/O, sleeps, idle threads), at the stack that left the CPU. Works under NativeAOT, where `mutex` does not. |
 
 ## 3. Things that look wrong but are not

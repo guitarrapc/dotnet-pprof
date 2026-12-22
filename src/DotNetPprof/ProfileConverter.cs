@@ -14,11 +14,18 @@ internal static class ProfileConverter
     /// <summary>The most frames EventPipe records per stack (EP_MAX_STACK_DEPTH).</summary>
     internal const int EventPipeMaxStack = 100;
 
-    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log) => Convert(kind, log, new SourceLines());
+    /// <summary>
+    /// When the event was written, in the ticks of Stopwatch, which a <see cref="RecordingWindow"/> has too. TraceEvent
+    /// discourages it because the ticks alone mean nothing; here they are compared with others of the same clock.
+    /// </summary>
+#pragma warning disable CS0618
+    internal static long Ticks(Microsoft.Diagnostics.Tracing.TraceEvent ev) => ev.TimeStampQPC;
+#pragma warning restore CS0618
 
-    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines)
+    /// <summary>The profile of one kind from the events inside <paramref name="window"/>.</summary>
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines, RecordingWindow window)
     {
-        var b = ConvertKind(kind, log, lines);
+        var b = ConvertKind(kind, log, lines, window);
         // Detail, not values: the flat values stay right, only the outer callers of these stacks are missing.
         if (b.TruncatedStacks > 0)
             b.AddIssue(QualityIssueKind.StacksTruncated,
@@ -27,17 +34,17 @@ internal static class ProfileConverter
         return b;
     }
 
-    private static ProfileBuilder ConvertKind(ProfileKind kind, TraceLog log, SourceLines lines) => kind switch
+    private static ProfileBuilder ConvertKind(ProfileKind kind, TraceLog log, SourceLines lines, RecordingWindow window) => kind switch
     {
-        ProfileKind.Cpu => ConvertSamples(log, lines, wall: false),
-        ProfileKind.Wall => ConvertSamples(log, lines, wall: true),
-        ProfileKind.Allocs => ConvertAllocs(log, lines),
-        ProfileKind.Mutex => ConvertContention(log, lines),
-        ProfileKind.Heap => HeapConverter.Convert(log, lines),
+        ProfileKind.Cpu => ConvertSamples(log, lines, window, wall: false),
+        ProfileKind.Wall => ConvertSamples(log, lines, window, wall: true),
+        ProfileKind.Allocs => ConvertAllocs(log, lines, window),
+        ProfileKind.Mutex => ConvertContention(log, lines, window),
+        ProfileKind.Heap => HeapConverter.Convert(log, lines, window),
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
-    private static ProfileBuilder ConvertSamples(TraceLog log, SourceLines lines, bool wall)
+    private static ProfileBuilder ConvertSamples(TraceLog log, SourceLines lines, RecordingWindow window, bool wall)
     {
         var valueType = wall ? "wall" : "cpu";
         var b = new ProfileBuilder()
@@ -54,7 +61,7 @@ internal static class ProfileConverter
         var stateCounts = new Dictionary<string, int>();
         foreach (var ev in log.Events)
         {
-            if (ev.ProviderName != SampleProfilerProvider) continue;
+            if (ev.ProviderName != SampleProfilerProvider || !window.Contains(Ticks(ev))) continue;
 
             // ThreadSample payload "Type" (enum ClrThreadSampleType): Error = 0, External = 1, Managed = 2.
             // External = the thread is outside managed code: in native code, or blocked / waiting.
@@ -108,7 +115,7 @@ internal static class ProfileConverter
     internal static bool IsAllocationSample(Microsoft.Diagnostics.Tracing.TraceEvent ev) =>
         ev is Microsoft.Diagnostics.Tracing.Parsers.Clr.AllocationSampledTraceData;
 
-    private static ProfileBuilder ConvertAllocs(TraceLog log, SourceLines lines)
+    private static ProfileBuilder ConvertAllocs(TraceLog log, SourceLines lines, RecordingWindow window)
     {
         var b = new ProfileBuilder()
             .WithQuality(ProfileSource.Runtime)
@@ -122,7 +129,7 @@ internal static class ProfileConverter
         var samples = 0;
         foreach (var ev in log.Events)
         {
-            if (ev.ProviderName != RuntimeProvider || !IsAllocationSample(ev)) continue;
+            if (ev.ProviderName != RuntimeProvider || !IsAllocationSample(ev) || !window.Contains(Ticks(ev))) continue;
 
             var typeName = ev.PayloadByName("TypeName") as string;
             var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
@@ -139,35 +146,63 @@ internal static class ProfileConverter
         return b;
     }
 
-    private static ProfileBuilder ConvertContention(TraceLog log, SourceLines lines)
+    /// <summary>The label of the lock waits that have no end: <c>unfinished</c> or <c>end-unknown</c>.</summary>
+    internal const string WaitLabel = "contention";
+
+    private static ProfileBuilder ConvertContention(TraceLog log, SourceLines lines, RecordingWindow window)
     {
+        var waits = new LockWaits(window);
+        // The stacks become locations after the pairing, for the waits that count.
         var b = new ProfileBuilder()
             .WithQuality(ProfileSource.Runtime)
             .AddSampleType("contentions", "count")
             .AddSampleType("delay", "nanoseconds")
-            .AddComment("dotnet-pprof: Contention Start/Stop, every contention, stack at Start");
-
-        var pending = new Dictionary<int, (ulong[] Stack, double StartMSec)>();
+            .AddComment("dotnet-pprof: Contention Start/Stop, every contention, stack at Start; a wait counts for its time inside the recording; " +
+                "one that began before it is not seen (the runtime writes no events for it)");
         foreach (var ev in log.Events)
         {
             if (ev.ProviderName != RuntimeProvider) continue;
             switch (ev.EventName)
             {
                 case "Contention/Start":
-                    var stack = Stack(b, lines, ev.CallStack(), leaf: null);
-                    if (stack.Length != 0) pending[ev.ThreadID] = (stack, ev.TimeStampRelativeMSec);
+                    var callStack = ev.CallStack();
+                    waits.Start(ev.ThreadID, Ticks(ev), Stack(b, lines, callStack, leaf: null), MayGiveUp(Names(callStack)));
                     break;
                 case "Contention/Stop":
-                    if (pending.Remove(ev.ThreadID, out var s))
-                    {
-                        var delayNanos = (long)((ev.TimeStampRelativeMSec - s.StartMSec) * 1_000_000);
-                        b.AddSample(s.Stack, [1, Math.Max(delayNanos, 0)]);
-                        b.Quality!.Samples++;
-                    }
+                    waits.Stop(ev.ThreadID, Ticks(ev));
                     break;
             }
         }
+        waits.AddTo(b);
         return b;
+
+        static IEnumerable<string> Names(TraceCallStack? stack)
+        {
+            for (; stack is not null; stack = stack.Caller) yield return stack.CodeAddress.FullMethodName ?? "";
+        }
+    }
+
+    /// <summary>
+    /// Whether a lock wait may end without a Stop event: <c>Lock.TryEnter</c> with a timeout writes none when it gives
+    /// up (Monitor does, and so does every wait that gets the lock). <c>Lock.Enter</c>, <c>EnterScope</c> and the
+    /// <c>lock</c> statement wait until they have the lock.
+    /// </summary>
+    /// <param name="stack">The method names of the stack at the start of the wait, leaf first.</param>
+    internal static bool MayGiveUp(IEnumerable<string> stack)
+    {
+        const string LockType = "System.Threading.Lock.";
+        var inLock = false;
+        foreach (var name in stack)
+        {
+            if (!name.StartsWith(LockType, StringComparison.Ordinal))
+            {
+                if (inLock) return true; // the method that waits was inlined: not known to be Enter
+                continue;
+            }
+            if (name.AsSpan(LockType.Length).StartsWith("Enter")) return false;
+            inLock = true;
+        }
+        return inLock;
     }
 
     /// <summary>

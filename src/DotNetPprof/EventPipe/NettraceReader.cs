@@ -72,6 +72,18 @@ internal sealed class NettraceReader
     /// <summary>True when the trace has its end: a session cut off (process exit) has none.</summary>
     public bool Complete { get; private set; }
 
+    /// <summary>The ticks per second of the timestamps of a trace file, from its header; 0 when it has none.</summary>
+    public static long ReadQpcFrequency(string nettrace)
+    {
+        using var file = File.OpenRead(nettrace);
+        var reader = new NettraceReader { _headerOnly = true, QpcFrequency = 0 };
+        try { reader.Read(file, onEvent: null); }
+        catch (Exception) { return 0; }
+        return reader.QpcFrequency;
+    }
+
+    private bool _headerOnly;
+
     /// <summary>Reads the whole trace, one block in memory at a time, and calls <paramref name="onEvent"/> for every event, in file order.</summary>
     /// <param name="data">The trace, from its start.</param>
     /// <param name="onEvent">Null to only count the events; the stacks are not read then.</param>
@@ -107,6 +119,7 @@ internal sealed class NettraceReader
                 ProcessId = r.Int32();
                 r.Int32(); // number of processors
                 r.Int32(); // expected CPU sampling rate
+                if (_headerOnly) return;
             }
             else
             {

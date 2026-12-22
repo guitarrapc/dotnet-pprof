@@ -34,8 +34,11 @@ public sealed class ProfileBuilder
     private long _durationNanos;
     private readonly List<long> _comments = [];
 
+    /// <summary>Adds a value that every sample has. All of them come before the first sample.</summary>
+    /// <exception cref="InvalidOperationException">A sample was already added: it has no value of this type, and pprof refuses such a profile.</exception>
     public ProfileBuilder AddSampleType(string type, string unit)
     {
+        if (_samples.Count != 0) throw new InvalidOperationException("Sample types cannot be added after the first sample.");
         _sampleTypes.Add((Intern(type), Intern(unit)));
         return this;
     }
@@ -151,6 +154,7 @@ public sealed class ProfileBuilder
     /// </summary>
     public void AddSample(ulong[] stack, long[] values, IReadOnlyList<(string Key, string? Str, long Num)>? labels = null)
     {
+        if (_sampleTypes.Count == 0) throw new InvalidOperationException("Add the sample types (AddSampleType) before the first sample.");
         if (values.Length != _sampleTypes.Count)
             throw new ArgumentException($"Expected {_sampleTypes.Count} values, got {values.Length}.", nameof(values));
 
@@ -164,6 +168,10 @@ public sealed class ProfileBuilder
             for (var i = 0; i < values.Length; i++) existing.Values[i] += values[i];
             return;
         }
+        // pprof refuses the whole profile for one location that is not in it.
+        foreach (var id in stack)
+            if (id == 0 || id > (ulong)_locations.Count)
+                throw new ArgumentException($"{id} is not the id of a location of this profile (Location gives them).", nameof(stack));
         // The caller may reuse its array for the next sample: keep a copy, shared by the key and the sample.
         var owned = (ulong[])stack.Clone();
         var entry = new SampleEntry(owned, (long[])values.Clone(), internedLabels);

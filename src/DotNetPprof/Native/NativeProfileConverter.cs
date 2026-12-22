@@ -187,7 +187,7 @@ internal static class NativeProfileConverter
         b.Names.AddTo(b, "they show as their library or memory area, because it has no symbols for them (native libraries: install their debug symbols; " +
             "generated code: name it with NativeCode.Register)", degrades: false, Prefix);
         foreach (var note in symbols.Notes) b.AddComment(Prefix + note);
-        foreach (var note in parts.SelectMany(p => p.Samples.Notes).DistinctBy(n => n.Message).Take(10)) b.AddIssue(note, Prefix);
+        foreach (var note in Summarize(parts.SelectMany(p => p.Samples.Notes))) b.AddIssue(note, Prefix);
         return b;
 
         string? ThreadName(int tid)
@@ -195,6 +195,25 @@ internal static class NativeProfileConverter
             foreach (var (set, _) in parts)
                 if (set.ThreadNames.TryGetValue(tid, out var name)) return name;
             return null;
+        }
+    }
+
+    /// <summary>The most notes of one kind a profile has: a note per thread can be thousands.</summary>
+    internal const int MaxNotesPerKind = 10;
+
+    /// <summary>
+    /// The notes without repeats, at most <see cref="MaxNotesPerKind"/> of a kind and then how many more there are. The
+    /// limit is per kind, so many notes of one kind never hide another (sampling that stopped early, behind the threads
+    /// that could not be sampled).
+    /// </summary>
+    internal static IEnumerable<QualityIssue> Summarize(IEnumerable<QualityIssue> notes)
+    {
+        foreach (var kind in notes.DistinctBy(n => (n.Kind, n.Message)).GroupBy(n => n.Kind))
+        {
+            foreach (var note in kind.Take(MaxNotesPerKind)) yield return note;
+            var rest = kind.Skip(MaxNotesPerKind).ToList();
+            if (rest.Count > 0)
+                yield return new QualityIssue(kind.Key, $"and {rest.Count} more of the kind {kind.Key}", degrades: rest.Exists(n => n.Degrades));
         }
     }
 

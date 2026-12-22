@@ -177,93 +177,64 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private async Task<PprofResult> StopCoreAsync()
     {
         AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
-        try
-        {
-            IReadOnlyDictionary<ProfileKind, Proto.ProfileBuilder> profiles;
-            IReadOnlyDictionary<ProfileKind, Exception> errors;
-            try
-            {
-                (profiles, errors) = await _recording.StopPartialAsync().ConfigureAwait(false);
-            }
-            catch (Exception e)
-            {
-                profiles = new Dictionary<ProfileKind, Proto.ProfileBuilder>();
-                errors = _targets.ToDictionary(t => t.Kind, _ => e);
-            }
-            var outputs = new List<PprofOutput>(_targets.Length);
-            foreach (var (kind, path) in _targets)
-            {
-                Exception? error;
-                Exception? stale = null;
-                RecordingQuality? quality;
-                if (profiles.TryGetValue(kind, out var profile))
-                {
-                    (error, stale) = Write(profile, path);
-                    quality = profile.Quality;
-                }
-                else
-                {
-                    error = errors.GetValueOrDefault(kind) ?? new InvalidOperationException($"the {kind.ToString().ToLowerInvariant()} profile was not recorded.");
-                    quality = (error as ProfileDataLostException)?.Quality;
-                    stale = DeleteStale(path);
-                }
-                outputs.Add(new PprofOutput(kind, path, error, quality, stale));
-                if (error is not null) Report($"dotnet-pprof: could not write the {kind.ToString().ToLowerInvariant()} profile to {path}: {error.GetType().Name}: {error.Message}");
-                if (stale is not null)
-                    Report($"dotnet-pprof: {path} is a file of an earlier recording, not of this one: it could not be deleted ({stale.GetType().Name}: {stale.Message})");
-                else if (quality is { Level: QualityLevel.Degraded })
-                    Report($"dotnet-pprof: the {kind.ToString().ToLowerInvariant()} profile {path} is degraded: " +
-                        string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
-            }
-            return new PprofResult(outputs);
-        }
+        // The recording stays the only one until its files are in place: a later one could otherwise write the same
+        // path first, and have its profile replaced (or deleted as stale) by this older one.
+        PprofResult result;
+        try { result = await StopAndWriteAsync().ConfigureAwait(false); }
         catch (Exception e)
         {
             // Not expected; the contract holds anyway.
-            Report($"dotnet-pprof: could not stop the profile: {e.GetType().Name}: {e.Message}");
-            return new PprofResult(_targets.Select(t => new PprofOutput(t.Kind, t.Path, e)).ToArray());
+            result = new PprofResult(_targets.Select(t => new PprofOutput(t.Kind, t.Path, e)).ToArray());
         }
         finally
         {
             Pprof.Clear(this);
+            _recording.Release();
         }
+        // After the release: a stderr that blocks (a full pipe) does not keep the profiler busy.
+        foreach (var output in result.Outputs) Report(output);
+        return result;
     }
 
-    /// <summary>
-    /// Writes the profile to a temporary file next to <paramref name="path"/> (a full path) and moves it there, so the
-    /// path holds either the whole new profile or no file of this recording, never a cut one. On a failure the file of
-    /// an earlier recording is deleted; the second result is why that failed too (the OS can refuse it, for example
-    /// while another process has the file open on Windows).
-    /// </summary>
-    private static (Exception? Error, Exception? Stale) Write(Proto.ProfileBuilder profile, string path)
+    private async Task<PprofResult> StopAndWriteAsync()
     {
-        string? temp = null;
+        IReadOnlyDictionary<ProfileKind, Proto.ProfileBuilder> profiles;
+        IReadOnlyDictionary<ProfileKind, Exception> errors;
         try
         {
-            var dir = System.IO.Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
-                profile.WriteGzip(file);
-            File.Move(temp, path, overwrite: true);
-            temp = null;
-            return (null, null);
+            (profiles, errors) = await _recording.StopPartialAsync(release: false).ConfigureAwait(false);
         }
         catch (Exception e)
         {
-            if (temp is not null) TryDelete(temp);
-            return (e, DeleteStale(path));
+            profiles = new Dictionary<ProfileKind, Proto.ProfileBuilder>();
+            errors = _targets.ToDictionary(t => t.Kind, _ => e);
         }
+        var outputs = new List<PprofOutput>(_targets.Length);
+        foreach (var (kind, path) in _targets)
+        {
+            if (profiles.TryGetValue(kind, out var profile))
+            {
+                var (error, stale) = ProfileFile.Write(profile, path);
+                outputs.Add(new PprofOutput(kind, path, error, profile.Quality, stale));
+            }
+            else
+            {
+                var error = errors.GetValueOrDefault(kind) ?? new InvalidOperationException($"the {kind.ToString().ToLowerInvariant()} profile was not recorded.");
+                outputs.Add(new PprofOutput(kind, path, error, (error as ProfileDataLostException)?.Quality, ProfileFile.DeleteStale(path)));
+            }
+        }
+        return new PprofResult(outputs);
     }
 
-    /// <summary>Deletes the file of an earlier recording at <paramref name="path"/>; null when none is left.</summary>
-    private static Exception? DeleteStale(string path) => File.Exists(path) ? TryDelete(path) : null;
-
-    private static Exception? TryDelete(string path)
+    private static void Report(PprofOutput output)
     {
-        try { File.Delete(path); return null; }
-        catch (IOException e) { return e; }
-        catch (UnauthorizedAccessException e) { return e; }
+        var kind = output.Kind.ToString().ToLowerInvariant();
+        if (output.Error is { } error) Report($"dotnet-pprof: could not write the {kind} profile to {output.Path}: {error.GetType().Name}: {error.Message}");
+        if (output.StaleFileError is { } stale)
+            Report($"dotnet-pprof: {output.Path} is a file of an earlier recording, not of this one: it could not be deleted ({stale.GetType().Name}: {stale.Message})");
+        else if (output.Quality is { Level: QualityLevel.Degraded } quality)
+            Report($"dotnet-pprof: the {kind} profile {output.Path} is degraded: " +
+                string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
     }
 
     private static void Report(string message)

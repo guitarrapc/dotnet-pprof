@@ -68,6 +68,17 @@ public enum QualityIssueKind
     /// </summary>
     CodeNotReadable,
     /// <summary>
+    /// Lock waits had not ended when the recording stopped. They count until the stop, with the label
+    /// <c>contention=unfinished</c>: the values are right for the time recorded, and the waits go on after it.
+    /// </summary>
+    LockWaitsUnfinished,
+    /// <summary>
+    /// Lock waits have no end in the runtime's events and may have given up (<c>Lock.TryEnter</c> with a timeout, an
+    /// interrupted thread). How long they took is not known: they count without a delay, with the label
+    /// <c>contention=end-unknown</c>, so the delay is too low.
+    /// </summary>
+    LockWaitsWithoutEnd,
+    /// <summary>
     /// Some frames have no function name (<see cref="RecordingQuality.UnnamedRatio"/>): they show as their module, library or address.
     /// The values are right, so it does not degrade the profile; native libraries without symbols are common.
     /// Except when the runtime dropped the events that name the methods: different methods are one frame <c>?</c> then.
