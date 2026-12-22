@@ -148,7 +148,7 @@ exits() {
   app_pid=""
   [ "$code" = 9 ] || { cat "$work/signal.log"; fail "$1: exit code was $code, expected 9"; }
 }
-echo "== A blocked thread pool: Environment.Exit and Dispose write the files and end"
+echo "== A blocked thread pool: Environment.Exit and Stop write the files and end, and so does a new recording"
 for way in exit-blocked-pool dispose-blocked-pool; do
   exits "$way"
   opens "$way"

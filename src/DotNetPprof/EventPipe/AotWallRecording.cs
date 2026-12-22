@@ -19,7 +19,7 @@ internal sealed class AotWallRecording
     private const string SampleProfilerProvider = "Microsoft-DotNETCore-SampleProfiler";
     private const long SampleIntervalNanos = 1_000_000; // SampleProfiler samples every 1 ms
 
-    private readonly EventPipeSession _session;
+    private readonly RuntimeSession _session;
     // On disk, as the traces of JIT apps: a long recording of many threads would take gigabytes of the app's memory.
     private readonly FileStream _trace;
     private readonly TraceCopy _copy;
@@ -27,7 +27,7 @@ internal sealed class AotWallRecording
     private readonly int[] _ownThreads;
     private readonly LinuxSymbolizer _symbolizer;
 
-    private AotWallRecording(EventPipeSession session, FileStream trace, LinuxSymbolizer symbolizer)
+    private AotWallRecording(RuntimeSession session, FileStream trace, LinuxSymbolizer symbolizer)
     {
         _trace = trace;
         _session = session;
@@ -42,11 +42,11 @@ internal sealed class AotWallRecording
             throw new ProfilerUnavailableException("under NativeAOT the wall profile needs Linux for now (it names addresses from ELF symbols).");
         var symbolizer = new LinuxSymbolizer();
         symbolizer.Snapshot();
-        EventPipeSession session;
+        RuntimeSession session;
         try
         {
-            session = new DiagnosticsClient(Environment.ProcessId).StartEventPipeSession(
-                [new EventPipeProvider(SampleProfilerProvider, EventLevel.Informational)], requestRundown: false, circularBufferMB: 256);
+            session = RuntimeClient.StartSession(Environment.ProcessId,
+                [new EventPipeProvider(SampleProfilerProvider, EventLevel.Informational)], requestRundown: false, bufferMB: 256);
         }
         catch (ServerNotAvailableException e)
         {

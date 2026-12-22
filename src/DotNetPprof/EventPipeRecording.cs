@@ -29,7 +29,7 @@ internal sealed class EventPipeRecording
     private const long KwDotnetTraceDefault = 0x14C14FCCBD;
 
     private readonly ProfileKind[] _kinds;
-    private readonly EventPipeSession _session;
+    private readonly RuntimeSession _session;
     private readonly FileStream _file;
     private readonly TraceCopy _copy;
     // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
@@ -39,7 +39,7 @@ internal sealed class EventPipeRecording
     private readonly bool _inProcess;
     private int _stopped;
 
-    private EventPipeRecording(ProfileKind[] kinds, EventPipeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess)
+    private EventPipeRecording(ProfileKind[] kinds, RuntimeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess)
     {
         _inProcess = inProcess;
         _kinds = kinds;
@@ -67,14 +67,13 @@ internal sealed class EventPipeRecording
 
         var sw = Stopwatch.StartNew();
         var nettrace = Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{pid}-{Guid.NewGuid():N}.nettrace");
-        EventPipeSession? session = null;
+        RuntimeSession? session = null;
         FileStream? file = null;
         try
         {
             try
             {
-                session = new DiagnosticsClient(pid)
-                    .StartEventPipeSession(Providers(kinds), requestRundown: true, circularBufferMB: TestBufferMB ?? 256);
+                session = RuntimeClient.StartSession(pid, Providers(kinds), requestRundown: true, bufferMB: TestBufferMB ?? 256);
             }
             catch (ServerNotAvailableException e)
             {

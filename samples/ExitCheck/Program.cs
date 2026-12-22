@@ -33,7 +33,13 @@ if (mode == "blocked-stderr")
     new Thread(() => { while (true) Console.Error.Write(new string('x', 1000)); }) { IsBackground = true }.Start();
 
 if (mode == "exit-blocked-pool") Environment.Exit(9);
-if (mode == "dispose-blocked-pool") return 9;
+if (mode == "dispose-blocked-pool")
+{
+    profile.Stop();
+    // Again and again: a socket event that the pool should have handled was lost only once in a while.
+    for (var i = 0; i < 20; i++) Pprof.Start(new() { Cpu = "out/again.pb.gz", Allocs = "out/again-allocs.pb.gz" }).Stop();
+    return 9;
+}
 // Main returns a result of its own while the exit of another thread writes the files.
 if (mode == "exit-main-returns")
 {
