@@ -1,4 +1,6 @@
-﻿using System.Security.Cryptography;
+﻿using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using DotNetPprof;
 
 // Go:
@@ -29,6 +31,22 @@ if (args.Contains("--exit-while-stopping"))
     Environment.Exit(3);
 }
 
+// Until a signal: Ctrl+C and SIGTERM end the process with the files written.
+if (args.Contains("--until-signal"))
+{
+    Console.WriteLine("ready");
+    while (true) Work.Hash(100);
+}
+// An app that handles the signal itself: the recording goes on until its own end.
+if (args.Contains("--handle-signal"))
+{
+    using var stop = new CancellationTokenSource();
+    using var handler = PosixSignalRegistration.Create(PosixSignal.SIGTERM, c => { c.Cancel = true; stop.Cancel(); });
+    Console.WriteLine("ready");
+    while (!stop.IsCancellationRequested) Work.Hash(100);
+    Work.AfterSignal(500);
+}
+
 static class Work
 {
     private static readonly Lock Gate = new();
@@ -45,6 +63,9 @@ static class Work
         }
         return n;
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void AfterSignal(int milliseconds) => Hash(milliseconds);
 
     public static long Strings(int count)
     {

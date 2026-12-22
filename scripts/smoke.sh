@@ -23,6 +23,7 @@ expect() {
 
 dotnet build "$root/DotNetPprof.slnx" -c "$config" --nologo -v q
 
+touch "$work/started"
 echo "== Console sample (Pprof.Start, files written on Dispose)"
 console="$root/samples/ConsoleSample"
 rm -rf "$console/out"
@@ -69,6 +70,45 @@ for exit in --exit --exit-while-stopping; do
   done
   echo "ok: exit code 3 and the files open"
 done
+
+if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
+  # signalled <signal> <args>: runs the console sample in the background, sends the signal once it is ready; sets $code.
+  # Its own process group (set -m): a background job of a script ignores SIGINT otherwise.
+  signalled() {
+    rm -rf "$console/out" "$work/signal.log"
+    set -m
+    (cd "$console" && exec dotnet "bin/$config/net10.0/ConsoleSample.dll" "$2" >"$work/signal.log" 2>&1) &
+    app_pid=$!
+    set +m
+    for _ in $(seq 1 60); do grep -q ready "$work/signal.log" 2>/dev/null && break; sleep 0.5; done
+    kill "-$1" "$app_pid"
+    set +e
+    wait "$app_pid"
+    code=$?
+    set -e
+    app_pid=""
+    for k in cpu allocs mutex; do
+      go tool pprof -top "$console/out/$k.pb.gz" >/dev/null || { cat "$work/signal.log"; fail "$k.pb.gz after SIG$1 ($2) does not open"; }
+    done
+  }
+  for signal in INT:130 TERM:143; do
+    echo "== Console sample ended by SIG${signal%%:*} (files written, ended by the signal as without the profiler)"
+    signalled "${signal%%:*}" --until-signal
+    [ "$code" = "${signal##*:}" ] || { cat "$work/signal.log"; fail "exit code was $code, expected ${signal##*:}"; }
+    if go tool pprof -comments "$console/out/allocs.pb.gz" | grep -q 'without rundown'; then fail "the recording was not stopped before the exit"; fi
+    echo "ok: the files open and the exit code is $code"
+  done
+  echo "== Console sample that handles SIGTERM itself (the recording goes on to its end)"
+  signalled TERM --handle-signal
+  [ "$code" = 0 ] || { cat "$work/signal.log"; fail "exit code was $code, expected 0"; }
+  expect "$console/out/cpu.pb.gz" 'Work\.AfterSignal'
+fi
+if [ "$(uname -s)" = Linux ]; then
+  # The runs above ended by Dispose, Environment.Exit and signals: none leaves its temporary files.
+  left="$(find "${TMPDIR:-/tmp}" /tmp -maxdepth 1 \( -name 'jit-*.dump' -o -name 'dotnet-pprof-*.nettrace*' \) -newer "$work/started" 2>/dev/null || true)"
+  [ -z "$left" ] || fail "temporary files left: $left"
+  echo "ok: no temporary files left"
+fi
 
 echo "== Heap profile: a leak shows as live bytes, its fix does not"
 # inuse_mb <profile>: the live bytes of a heap profile, in MB (integer).
@@ -266,6 +306,12 @@ fetch profile cpu
 fetch allocs alloc
 fetch mutex lock
 fetch heap alloc
+if [ "$(uname -s)" = Linux ]; then
+  # pprof takes the first mapping as the main binary, also when its own code has no sample.
+  go tool pprof -top "$work/profile.pb.gz" 2>/dev/null | grep -Eq '^File: (SampleApp|dotnet|\[dotnet\])$' \
+    || { go tool pprof -top "$work/profile.pb.gz" 2>/dev/null | head -3; fail "profile.pb.gz is not named after the app"; }
+  echo "ok: profile.pb.gz is named after the app"
+fi
 expect "$work/profile.pb.gz" 'Workloads\.HashLoop|SHA256|lambda_method'
 expect "$work/allocs.pb.gz" '\[alloc\] System\.String'
 expect "$work/mutex.pb.gz" 'ContendOnLock'

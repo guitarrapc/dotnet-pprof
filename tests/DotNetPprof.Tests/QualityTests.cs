@@ -244,6 +244,25 @@ public sealed class QualityTests : IDisposable
         return NativeProfileConverter.Convert(parts, symbols, "wall", "test").Quality!;
     }
 
+    [Fact]
+    public void ExecutableIsTheFirstMappingWithoutASampleInIt()
+    {
+        // A web app's main thread only waits: no sample in the executable. pprof names the profile after the first mapping.
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "the OS sampler is Linux only");
+        var symbols = new LinuxSymbolizer(perfMapPath: "/nonexistent/perf.map");
+        symbols.Snapshot();
+        var line = File.ReadLines("/proc/self/maps").First(l => l.Contains(" r-xp ") && l.Contains("/libc.so"));
+        var libc = ulong.Parse(line[..line.IndexOf('-')], System.Globalization.NumberStyles.HexNumber);
+        var samples = new SampleSet { PeriodNanos = 1_000_000, Records = 1 };
+        samples.Add(1, [libc + 0x1000]);
+        using var gz = new System.IO.Compression.GZipStream(new MemoryStream(NativeProfileConverter.Convert(samples, symbols).ToGzipBytes()), System.IO.Compression.CompressionMode.Decompress);
+        var p = Perftools.Profiles.Profile.Parser.ParseFrom(gz);
+        Assert.Equal(Path.GetFullPath(Environment.ProcessPath!), p.StringTable[(int)p.Mapping[0].Filename]);
+        // The sample still points at its own mapping.
+        var location = p.Location.Single(l => l.Id == p.Sample[0].LocationId[0]);
+        Assert.Contains("/libc.so", p.StringTable[(int)p.Mapping.Single(m => m.Id == location.MappingId).Filename]);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

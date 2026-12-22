@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace DotNetPprof;
 
 /// <summary>Where to write each profile. Leave a kind null to skip it.</summary>
@@ -138,12 +140,17 @@ public static class Pprof
 /// refuses that too, <see cref="PprofOutput.StaleFileError"/> says so. The others are still written. Each failure is
 /// reported on stderr and in the <see cref="PprofResult"/> that Stop and StopAsync return: check it, not whether the
 /// file exists. Relative paths are made absolute at the start.
+/// <para>Ctrl+C (SIGINT) and SIGTERM end the recording and write the files too, and then end the process as they do
+/// without the profiler. A handler of the app (Console.CancelKeyPress, the generic host) registered after the start and
+/// that cancels the signal comes first: the recording goes on until the app stops it or exits.</para>
 /// </remarks>
 public sealed class PprofSession : IDisposable, IAsyncDisposable
 {
     private readonly ProfileRecording _recording;
     private readonly (ProfileKind Kind, string Path)[] _targets;
     private readonly EventHandler _onProcessExit;
+    private readonly List<PosixSignalRegistration> _signals = [];
+    private int _signalled;
     private Task<PprofResult>? _stopping;
     private readonly Lock _lock = new();
 
@@ -154,6 +161,36 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         // Safety net that Go does not have: an Environment.Exit or a return without Dispose still writes the files.
         _onProcessExit = (_, _) => Stop();
         AppDomain.CurrentDomain.ProcessExit += _onProcessExit;
+        // A signal that ends the process raises no ProcessExit (since .NET 10 SIGTERM does not either).
+        Watch(PosixSignal.SIGINT);
+        Watch(PosixSignal.SIGTERM);
+    }
+
+    private void Watch(PosixSignal signal)
+    {
+        try { _signals.Add(PosixSignalRegistration.Create(signal, OnSignal)); }
+        catch (Exception) { /* a platform without it: the signal ends the process as before, without the files */ }
+    }
+
+    /// <summary>
+    /// Writes the files before a signal ends the process. The runtime calls the handlers one after the other, the last
+    /// registered first, and ends the process after them unless one cancelled the signal. This one never cancels it, so
+    /// the process ends as it does without the profiler (exit code included).
+    /// </summary>
+    private void OnSignal(PosixSignalContext context)
+    {
+        // The app handles the signal itself (a graceful shutdown): Dispose or ProcessExit writes the files.
+        if (context.Cancel) return;
+        // The second signal does not wait for the files: Ctrl+C twice always ends the process.
+        if (Interlocked.Exchange(ref _signalled, 1) != 0) return;
+        // A handler registered before the start runs after this one and may still cancel the signal, which cannot be
+        // known here. The recording has ended then, so say it.
+        var signal = context.Signal;
+        // Not on this thread: a stderr that blocks (a full pipe) must not keep the process from ending.
+        var said = Task.Run(() => Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles (send it again to quit without them)"));
+        var written = Stop().Outputs.Where(o => o.Written).Select(o => o.Path).ToArray();
+        said.ContinueWith(_ => { foreach (var path in written) Report($"dotnet-pprof: wrote {path}"); }, TaskScheduler.Default)
+            .Wait(TimeSpan.FromSeconds(1));
     }
 
     /// <summary>The files this session writes, as full paths (fixed at the start).</summary>
@@ -192,6 +229,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
             _recording.Release();
             // Only now: a process that exits while this stop runs waits for it, and has its files.
             AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
+            foreach (var signal in _signals) signal.Dispose();
         }
         // After the release: a stderr that blocks (a full pipe) does not keep the profiler busy.
         foreach (var output in result.Outputs) Report(output);
