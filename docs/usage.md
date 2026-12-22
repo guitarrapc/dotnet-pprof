@@ -4,7 +4,7 @@ This page walks through the whole loop with real output: add one line to your ap
 
 For real problems found and fixed with these steps (slow code and memory leaks, console and ASP.NET Core), see [examples.md](examples.md). For agents and scripts, see [agents.md](agents.md).
 
-All output on this page was recorded with the samples in this repository (.NET 10, Go 1.24, Linux x64). macOS and Windows give the same output.
+All output on this page was recorded with the samples in this repository (.NET 10, Go 1.24, Linux x64). macOS and Windows give the same kind of output; their CPU profile comes from the runtime's sampler, so its numbers and native frames differ (see below).
 
 - [What you need](#what-you-need)
 - [1. Console app: one line, files on exit](#1-console-app-one-line-files-on-exit)
@@ -139,8 +139,9 @@ Showing top 6 nodes out of 44
 | `/debug/pprof/allocs` | Allocations, with the type as the leaf frame `[alloc] TypeName` | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | 10 |
 | `/debug/pprof/heap` | Live heap: allocations of the recording still alive at its end, after a full GC | 30 |
+| `/debug/pprof/block` | Off-CPU: where threads block and for how long (Linux, see [native.md](native.md#block-off-cpu-profile)) | 10 |
 
-> The web sample above runs with `dotnet run` (Debug). In Release builds, small methods such as `Workloads.HashLoop` are inlined and their time goes to the caller (here a `dynamicClass.lambda_method`). Go's pprof restores inlined frames; EventPipe stacks do not carry that information. See [Known limitations](reference.md#known-limitations).
+> The web sample above runs with `dotnet run` (Debug). In Release builds, small methods such as `Workloads.HashLoop` can be inlined. The runtime does not report that in its stacks as Go's does, so dotnet-pprof infers the inlined method from the call site and marks it `(inline)`, without line numbers. Where it cannot, the time goes to the caller (here a `dynamicClass.lambda_method`). See [Known limitations](reference.md#known-limitations).
 
 ## 3. Analyze in the terminal: top, peek, list
 
@@ -153,7 +154,7 @@ The interactive commands are the ones you know from Go:
 | `peek <regex>` | Callers and callees of a function, with their share |
 | `tree` / `traces` | Full call trees / every sampled stack |
 | `web`, `png`, `svg` | Call graph (needs Graphviz) |
-| `-tagfocus=thread_state=Managed` | Filter by label (`thread`, `thread_state`) |
+| `-tagfocus=thread_name=worker` | Filter by label (`thread`, `thread_name`, `thread_state`; which ones a profile has: [Labels and comments](reference.md#labels-and-comments)) |
 
 `peek` answers "who calls this, and where does its time go?":
 
