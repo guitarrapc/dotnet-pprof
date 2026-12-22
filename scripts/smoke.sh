@@ -92,6 +92,8 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
     for _ in $(seq 1 60); do grep -q ready "$work/signal.log" 2>/dev/null && break; sleep 0.5; done
     if [ "$2" = blocked-stderr ]; then sleep 1; fi # the pipe fills up
     kill "-$1" "$app_pid"
+    # As a closed terminal: one from the kernel, one from the shell.
+    if [ "$1" = HUP ]; then sleep 0.05; kill -HUP "$app_pid" 2>/dev/null || true; fi
     for _ in $(seq 1 60); do kill -0 "$app_pid" 2>/dev/null || break; sleep 0.5; done
     kill -KILL "$app_pid" 2>/dev/null || true
     set +e
@@ -103,7 +105,7 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
   }
   # ends <code>: the last run ended with this exit code.
   ends() { [ "$code" = "$1" ] || { cat "$work/signal.log"; fail "exit code was $code, expected $1"; }; }
-  for signal in INT:130 TERM:143; do
+  for signal in INT:130 TERM:143 HUP:129; do
     echo "== Ended by SIG${signal%%:*} (files written, ended by the signal as without the profiler)"
     signalled "${signal%%:*}" plain
     ends "${signal##*:}"
@@ -131,7 +133,35 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
   signalled TERM blocked-pool
   ends 143
   opens "SIGTERM with a blocked thread pool"
+  signalled HUP blocked-pool
+  ends 129
+  opens "SIGHUP with a blocked thread pool"
   echo "ok: ended by the signal"
+  echo "== SIGHUP that the process ignores (nohup) does not end the recording"
+  rm -rf "$ended/out" "$work/signal.log"
+  (cd "$ended" && exec nohup dotnet "bin/$config/net10.0/ExitCheck.dll" plain >"$work/signal.log" 2>&1 </dev/null) &
+  app_pid=$!
+  for _ in $(seq 1 60); do grep -q ready "$work/signal.log" 2>/dev/null && break; sleep 0.5; done
+  kill -HUP "$app_pid"
+  sleep 2
+  kill -TERM "$app_pid" || { cat "$work/signal.log"; fail "nohup: SIGHUP ended the process"; }
+  set +e
+  wait "$app_pid"
+  code=$?
+  set -e
+  app_pid=""
+  ends 143
+  opens "nohup"
+  if grep -q SIGHUP "$work/signal.log"; then cat "$work/signal.log"; fail "nohup: the recording ended at SIGHUP"; fi
+  echo "ok: the recording went on"
+else
+  echo "== The console window is closed (Windows)"
+  rm -rf "$ended/out" "$work/signal.log"
+  pwsh -NoProfile -File "$(cygpath -w "$root/scripts/close-console.ps1")" "$(cygpath -w "$ended")" "$(cygpath -w "$work/signal.log")" "$config" \
+    || { cat "$work/signal.log"; fail "the console window could not be closed"; }
+  opens "closing the console window"
+  grep -q 'SIGHUP: the recording ends here' "$work/signal.log" || { cat "$work/signal.log"; fail "the recording did not end by the closed window"; }
+  echo "ok: the files open"
 fi
 
 # exits <way>: runs the exit check, which ends itself with exit code 9. Killed after 30 s: a hang must not stop the script.

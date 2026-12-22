@@ -146,7 +146,7 @@ public static class Pprof
 /// refuses that too, <see cref="PprofOutput.StaleFileError"/> says so. The others are still written. Each failure is
 /// reported on stderr and in the <see cref="PprofResult"/> that Stop and StopAsync return: check it, not whether the
 /// file exists. Relative paths are made absolute at the start.
-/// <para>Ctrl+C (SIGINT) and SIGTERM end the recording and write the files too, and then end the process as they do
+/// <para>Ctrl+C (SIGINT), SIGTERM and SIGHUP (a closed terminal) end the recording and write the files too, and then end the process as they do
 /// without the profiler. An app that handles the signal itself (Console.CancelKeyPress, the generic host) and cancels it
 /// comes first: nothing is written then, and the recording goes on until the app stops it or exits.</para>
 /// </remarks>
@@ -156,6 +156,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private readonly (ProfileKind Kind, string Path)[] _targets;
     private readonly EventHandler _onProcessExit;
     private int _signalled;
+    private int _announced;
     private int _stopping;
     private StrongBox<int>? _exitCode; // at the start of the exit
     private volatile int _exitThread; // the thread that ends the process, once it waits for the files
@@ -190,8 +191,9 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     /// </summary>
     internal void OnSignal(PosixSignal signal)
     {
-        // The second signal does not wait for the files: Ctrl+C twice always ends the process.
-        if (Interlocked.Exchange(ref _signalled, 1) != 0) return;
+        // The second signal does not wait for the files: Ctrl+C twice always ends the process. A SIGHUP is not counted:
+        // nobody typed it, and a closed terminal often sends two, one from the kernel and one from the shell.
+        if (signal != PosixSignal.SIGHUP && Interlocked.Exchange(ref _signalled, 1) != 0) return;
         StopBeforeExit(signal);
     }
 
@@ -203,10 +205,10 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private void StopBeforeExit(PosixSignal? signal)
     {
         StartStop();
-        var messages = signal is null ? null : ProfilerThreads.Run("dotnet-pprof exit", () =>
+        var messages = signal is null || Interlocked.Exchange(ref _announced, 1) != 0 ? null : ProfilerThreads.Run("dotnet-pprof exit", () =>
         {
             // Windows delivers a second signal only after the handler of the first returned.
-            Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles" + (OperatingSystem.IsWindows() ? "" : " (send it again to quit without them)"));
+            Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles" + (OperatingSystem.IsWindows() || signal == PosixSignal.SIGHUP ? "" : " (send it again to quit without them)"));
             foreach (var output in _files.Task.GetAwaiter().GetResult().Outputs.Where(o => o.Written)) Report($"dotnet-pprof: wrote {output.Path}");
             return true;
         });

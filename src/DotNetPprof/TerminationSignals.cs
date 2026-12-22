@@ -1,15 +1,17 @@
 using System.Collections;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace DotNetPprof;
 
 /// <summary>
-/// Ctrl+C (SIGINT) and SIGTERM end the process without a ProcessExit (since .NET 10 SIGTERM too): the running session
-/// writes its files before that. The signal is never cancelled here, so the process ends as it does without the
+/// Ctrl+C (SIGINT), SIGTERM and SIGHUP (the terminal is closed, the SSH connection is lost; on Windows the console window
+/// is closed) end the process without a ProcessExit (since .NET 10 SIGTERM too): the running session writes its files
+/// before that. A signal that the process ignores (nohup) stays ignored: the runtime installs no handler for it. The signal is never cancelled here, so the process ends as it does without the
 /// profiler, exit code included.
 /// </summary>
-internal static class TerminationSignals
+internal static unsafe partial class TerminationSignals
 {
     // Kept for the life of the process, not for a session: on Windows the OS holds a lock while a handler runs, and
     // removing the last handler needs that lock, so a stop that waited for it would never return.
@@ -24,8 +26,9 @@ internal static class TerminationSignals
         lock (Registrations)
         {
             if (Registrations.Count > 0) return;
-            foreach (var signal in new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM })
+            foreach (var signal in new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM, PosixSignal.SIGHUP })
             {
+                if (signal == PosixSignal.SIGHUP && !NeedsNoThreadPool()) continue;
                 PosixSignalRegistration registration;
                 var last = false;
                 try { registration = PosixSignalRegistration.Create(signal, context => OnSignal(context, last)); }
@@ -38,6 +41,38 @@ internal static class TerminationSignals
             AppDomain.CurrentDomain.ProcessExit += (_, _) => { if (s_ending) Thread.Sleep(TimeSpan.FromSeconds(5)); };
         }
     }
+
+    // The runtime's own callback for signals, called by its signal thread.
+    private static delegate* unmanaged<int, PosixSignal, int> s_onPosixSignal;
+
+    /// <summary>
+    /// The runtime gives the handlers of SIGINT, SIGQUIT and SIGTERM a thread of their own, and those of every other signal
+    /// to the thread pool. With all its threads blocked, an app that a SIGHUP ended before would then go on without its
+    /// terminal forever, only because it is profiled. .NET has no API for it, so its callback is wrapped to treat
+    /// SIGHUP as SIGTERM in that choice; the handlers still get SIGHUP.
+    /// </summary>
+    /// <returns>False where the runtime is not as expected, and under NativeAOT, which has no pointer to the callback: SIGHUP is then left alone, and ends the process without the files.</returns>
+    [DynamicDependency("OnPosixSignal", typeof(PosixSignalRegistration))]
+    private static bool NeedsNoThreadPool()
+    {
+        if (OperatingSystem.IsWindows()) return true; // the OS gives the handler a thread
+        try
+        {
+            var callback = typeof(PosixSignalRegistration).GetMethod("OnPosixSignal", BindingFlags.Static | BindingFlags.NonPublic, [typeof(int), typeof(PosixSignal)]);
+            if (callback is null || callback.ReturnType != typeof(int) || !callback.IsDefined(typeof(UnmanagedCallersOnlyAttribute), inherit: false)) return false;
+            s_onPosixSignal = (delegate* unmanaged<int, PosixSignal, int>)callback.MethodHandle.GetFunctionPointer();
+            SetPosixSignalHandler(&OnPosixSignal);
+            return true;
+        }
+        catch (Exception) { return false; }
+    }
+
+    [UnmanagedCallersOnly]
+    private static int OnPosixSignal(int number, PosixSignal signal) =>
+        s_onPosixSignal(number, signal == PosixSignal.SIGHUP ? PosixSignal.SIGTERM : signal);
+
+    [LibraryImport("libSystem.Native", EntryPoint = "SystemNative_SetPosixSignalHandler")]
+    private static partial void SetPosixSignalHandler(delegate* unmanaged<int, PosixSignal, int> handler);
 
     private static void OnSignal(PosixSignalContext context, bool last)
     {

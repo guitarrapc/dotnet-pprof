@@ -7,7 +7,7 @@ using DotNetPprof;
 var mode = args.FirstOrDefault() ?? "plain";
 using var stop = new CancellationTokenSource();
 PosixSignalRegistration[] Handle(bool cancel) =>
-    [.. new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM }.Select(s => PosixSignalRegistration.Create(s, c => { c.Cancel = cancel; stop.Cancel(); }))];
+    [.. new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM, PosixSignal.SIGHUP }.Select(s => PosixSignalRegistration.Create(s, c => { c.Cancel = cancel; stop.Cancel(); }))];
 
 // The app cancels the signal and shuts down by itself: its handler is registered before the profiler starts, or after.
 var handlers = mode == "handled-before" ? Handle(cancel: true) : [];
