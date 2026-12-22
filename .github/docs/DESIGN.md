@@ -54,7 +54,7 @@ Before optimizing further, decide whether the expected savings justify the added
 
 ### 6. Never break the app (DP-APP-SAFE)
 
-The profiler must never crash the app or change its exit code. Raise exceptions only when the caller starts profiling or explicitly calls `Stop`, so the caller can handle them. The `ProcessExit` handler writes profiles even when the app calls `Environment.Exit`. It catches all errors and reports them to stderr without rethrowing them. HTTP endpoints return 409 if another recording is in progress and 503 if profiling is unavailable.
+The profiler must never crash the app or change its exit code. Raise exceptions only when the caller starts profiling, so the caller can handle them. `Stop` and `Dispose` never throw. They report each failed profile in `PprofResult` and on stderr. The `ProcessExit` handler writes profiles even when the app calls `Environment.Exit`. It catches all errors and reports them to stderr without rethrowing them. HTTP endpoints return 409 if another recording is in progress and 503 if profiling is unavailable.
 
 Verify resource limits before using resources such as file descriptors and ring buffers.
 
@@ -121,7 +121,7 @@ dotnet-pprofは本番で動かすためのものなので、記録が計測対�
 
 ### 6. アプリを壊さない（DP-APP-SAFE）
 
-プロファイラーは、アプリをクラッシュさせたり、終了コードを変えたりしてはいけません。エラーは、呼び出し側がプロファイルを求めて例外を扱える開始時か、明示的な`Stop`で起こします。`ProcessExit`の安全網は`Environment.Exit`の後でもファイルを書き、すべてのエラーを握りつぶしてstderrに報告します。エンドポイントは、別のプロファイルの実行中は409、プロファイルできないときは503を返します。
+プロファイラーは、アプリをクラッシュさせたり、終了コードを変えたりしてはいけません。例外を投げるのは、呼び出し側が対処できる開始時だけです。`Stop`と`Dispose`は例外を投げず、失敗をプロファイルごとに`PprofResult`とstderrで報告します。`ProcessExit`の安全網は`Environment.Exit`の後でもファイルを書き、すべてのエラーを握りつぶしてstderrに報告します。エンドポイントは、別のプロファイルの実行中は409、プロファイルできないときは503を返します。
 
 リソースの上限（ファイルディスクリプタ、リングバッファ）は、使い切った後ではなく、使う前に確認します。
 
