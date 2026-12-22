@@ -158,6 +158,27 @@ public class NettraceTests
     }
 
     [Fact]
+    public void Events_dropped_outside_the_recording_do_not_count()
+    {
+        // The recording is from 100 to 200.
+        var bytes = Trace(end: true,
+            TimedEvents((1, 10, 1), (1, 50, 5),     // 3 dropped before it
+                (1, 120, 7),                        // 1 across its start: may be inside
+                (1, 150, 10),                       // 2 inside
+                (1, 210, 12),                       // 1 across its end: may be inside
+                (1, 220, 20)),                      // 7 after it
+            TimedEvents((2, 230, 4)));              // a thread with nothing before: 3 at any time until then
+        (long Lost, long Events) Count(RecordingWindow window)
+        {
+            var reader = new NettraceReader { Window = window };
+            reader.Read(new MemoryStream(bytes), null);
+            return (reader.LostEvents, reader.EventsInWindow);
+        }
+        Assert.Equal((1 + 2 + 1 + 3, 2), Count(new RecordingWindow(default, 100, 200)));
+        Assert.Equal((3 + 1 + 2 + 1 + 7 + 3, 7), Count(RecordingWindow.All));
+    }
+
+    [Fact]
     public void A_trace_cut_off_is_not_complete()
     {
         var bytes = Trace(end: false, Events((1, 1, 1), (1, 1, 3)));
@@ -177,8 +198,20 @@ public class NettraceTests
         w.Write("Nettrace"u8);
         w.Write(20);
         w.Write("!FastSerialization.1"u8);
+        // The header, with the clock's frequency.
+        w.Write([5, 5, 1]);
+        w.Write(4);
+        w.Write(4);
+        w.Write(5);
+        w.Write("Trace"u8);
+        w.Write((byte)6);
+        w.Write(new byte[24]);
+        w.Write(System.Diagnostics.Stopwatch.Frequency);
+        w.Write(8); // pointer size
+        w.Write(new byte[12]);
+        w.Write((byte)6);
         foreach (var (name, block) in blocks.Prepend(("MetadataBlock", Block(
-            (0, 0, 0, Metadata(1, "Microsoft-Windows-DotNETRuntime")), (0, 0, 0, Metadata(2, "Microsoft-Windows-DotNETRuntimeRundown"))))))
+            (0, 0, 0, 0, Metadata(1, "Microsoft-Windows-DotNETRuntime")), (0, 0, 0, 0, Metadata(2, "Microsoft-Windows-DotNETRuntimeRundown"))))))
         {
             w.Write([5, 5, 1]);
             w.Write(4);
@@ -209,17 +242,21 @@ public class NettraceTests
     }
 
     private static (string, byte[]) Events(params (int Metadata, long Thread, int Sequence)[] events) =>
-        ("EventBlock", Block(events.Select(e => (e.Metadata, e.Thread, e.Sequence, Array.Empty<byte>())).ToArray()));
+        ("EventBlock", Block(events.Select(e => (e.Metadata, e.Thread, e.Sequence, 0L, Array.Empty<byte>())).ToArray()));
+
+    /// <summary>Runtime events with their times.</summary>
+    private static (string, byte[]) TimedEvents(params (long Thread, long Time, int Sequence)[] events) =>
+        ("EventBlock", Block(events.Select(e => (1, e.Thread, e.Sequence, e.Time, Array.Empty<byte>())).ToArray()));
 
     /// <summary>An event block with uncompressed headers.</summary>
-    private static byte[] Block(params (int Metadata, long Thread, int Sequence, byte[] Payload)[] events)
+    private static byte[] Block(params (int Metadata, long Thread, int Sequence, long Time, byte[] Payload)[] events)
     {
         var m = new MemoryStream();
         var w = new BinaryWriter(m);
         w.Write((short)20);
         w.Write((short)0);
         w.Write(new byte[16]);
-        foreach (var (metadata, thread, sequence, payload) in events)
+        foreach (var (metadata, thread, sequence, time, payload) in events)
         {
             w.Write(0); // event size, not read
             w.Write(metadata);
@@ -228,7 +265,7 @@ public class NettraceTests
             w.Write(thread); // the thread that wrote it
             w.Write(0); // processor
             w.Write(0); // stack
-            w.Write(0L); // timestamp
+            w.Write(time);
             w.Write(new byte[32]);
             w.Write(payload.Length);
             w.Write(payload);

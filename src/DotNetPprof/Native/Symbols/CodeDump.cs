@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace DotNetPprof.Native.Symbols;
@@ -20,15 +21,20 @@ internal static class CodeDump
 
     public readonly record struct Function(ulong Start, ulong End, string Name);
 
+    /// <summary>A file written: the range it covers, the file offset of its start, and the functions whose code it has.</summary>
+    public readonly record struct Saved(string Path, ulong Start, ulong Limit, ulong Offset, IReadOnlyList<Function> Functions);
+
     /// <summary>
     /// Writes the code of <paramref name="functions"/> (one mapping's) to a file in <paramref name="directory"/>.
-    /// Returns the range the file covers and the file offset of its start, or null when nothing could be read.
+    /// Null when nothing could be read. The file's name has a hash of its content: another profile that sampled other
+    /// functions there, or a later recording that found other code at the address, gets a file of its own, and the file a
+    /// profile points at never changes.
     /// </summary>
     /// <param name="directory">Where the file goes (created if need be).</param>
     /// <param name="label">The mapping's name, for the file name.</param>
     /// <param name="functions">The functions to save, with the names the ELF symbols get.</param>
     /// <param name="bounds">The memory mapping the functions are in: the saved range is widened to whole pages inside it.</param>
-    public static (string Path, ulong Start, ulong Limit, ulong Offset)? Write(string directory, string label, IReadOnlyCollection<Function> functions,
+    public static Saved? Write(string directory, string label, IReadOnlyCollection<Function> functions,
         (ulong Start, ulong Limit) bounds)
     {
         var sorted = functions.Where(f => f.End > f.Start).OrderBy(f => f.Start).ToList();
@@ -47,7 +53,9 @@ internal static class CodeDump
         end = Math.Min((end + 0xFFF) & ~0xFFFUL, bounds.Limit);
 
         var code = new byte[end - start];
-        if (!ReadCode(start, code)) return null;
+        // A function on a page that cannot be read (freed meanwhile) is left out: its bytes would be zeros, which are instructions too.
+        foreach (var page in ReadCode(start, code)) sorted.RemoveAll(f => f.Start < page + PageSize && f.End > page);
+        if (sorted.Count == 0) return null;
 
         var machine = RuntimeInformation.ProcessArchitecture switch
         {
@@ -60,24 +68,39 @@ internal static class CodeDump
         Directory.CreateDirectory(directory);
         var name = new StringBuilder();
         foreach (var c in label) name.Append(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_');
-        var path = System.IO.Path.GetFullPath(System.IO.Path.Combine(directory, $"{name.ToString().Trim('_')}-{start:x}.elf"));
         var offset = 0x1000UL + (start & 0xFFF); // file offset and address agree modulo the page, as a loader wants
-        File.WriteAllBytes(path, Elf(machine, start, offset, code, sorted));
-        return (path, start, end, offset);
+        var elf = Elf(machine, start, offset, code, sorted);
+        var hash = Convert.ToHexStringLower(SHA256.HashData(elf).AsSpan(0, 8));
+        var path = System.IO.Path.GetFullPath(System.IO.Path.Combine(directory, $"{name.ToString().Trim('_')}-{start:x}-{hash}.elf"));
+        // Moved there whole: a pprof that reads the same file of an earlier profile sees no part of it.
+        var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+        try
+        {
+            File.WriteAllBytes(temp, elf);
+            File.Move(temp, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
+        }
+        return new Saved(path, start, end, offset, sorted);
     }
 
-    // Readable pages are copied; a page that cannot be read (freed meanwhile) stays zero.
-    private static bool ReadCode(ulong start, byte[] code)
+    private const int PageSize = 4096;
+
+    /// <summary>Copies the readable pages and returns the addresses of the others.</summary>
+    private static List<ulong> ReadCode(ulong start, byte[] code)
     {
-        var any = false;
-        const int chunk = 4096;
+        var unread = new List<ulong>();
         for (var o = 0; o < code.Length;)
         {
-            var n = (int)Math.Min(chunk - ((start + (ulong)o) & (chunk - 1)), (ulong)(code.Length - o));
-            if (Sampling.Linux.LinuxInterop.TryRead(start + (ulong)o, code.AsSpan(o, n))) any = true;
+            var address = start + (ulong)o;
+            var n = (int)Math.Min(PageSize - (address & (PageSize - 1)), (ulong)(code.Length - o));
+            if (!Sampling.Linux.LinuxInterop.TryRead(address, code.AsSpan(o, n))) unread.Add(address & ~(ulong)(PageSize - 1));
             o += n;
         }
-        return any;
+        return unread;
     }
 
     private static byte[] Elf(ushort machine, ulong address, ulong codeOffset, byte[] code, List<Function> functions)

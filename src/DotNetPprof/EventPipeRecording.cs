@@ -184,7 +184,9 @@ internal sealed class EventPipeRecording
                     try { result[kind] = (ConvertHook ?? ProfileConverter.Convert)(kind, log, lines, counted); }
                     catch (Exception e) { errors[kind] = e; }
                 }
-                var loss = EventPipeLoss.Read(_nettrace);
+                var loss = EventPipeLoss.Read(_nettrace, counted);
+                // The heap profile also reads the full GC that follows the recording, to the end of the trace.
+                var heapLoss = result.ContainsKey(ProfileKind.Heap) ? EventPipeLoss.Read(_nettrace, counted with { Stop = long.MaxValue }) : loss;
                 var tConverted = sw.Elapsed;
 
                 // Timings make the cost of a profile visible to whoever reads it (the pprof header).
@@ -194,7 +196,7 @@ internal sealed class EventPipeRecording
                     $"convert={(tConverted - tEtlx).TotalMilliseconds:0}ms nettrace={nettraceBytes / 1024}KB events={log.EventCount}";
                 foreach (var (kind, b) in result)
                 {
-                    loss.AddTo(b, kind);
+                    (kind == ProfileKind.Heap ? heapLoss : loss).AddTo(b, kind);
                     loss.AddNamesTo(b);
                     b.SetTime(window.StartTime, window.Duration);
                     b.AddComment(timings);

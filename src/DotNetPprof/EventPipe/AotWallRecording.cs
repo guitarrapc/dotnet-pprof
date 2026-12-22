@@ -20,12 +20,14 @@ internal sealed class AotWallRecording
     private const long SampleIntervalNanos = 1_000_000; // SampleProfiler samples every 1 ms
 
     private readonly EventPipeSession _session;
-    private readonly MemoryStream _trace = new();
+    // On disk, as the traces of JIT apps: a long recording of many threads would take gigabytes of the app's memory.
+    private readonly FileStream _trace;
     private readonly Task _copy;
     private readonly LinuxSymbolizer _symbolizer;
 
-    private AotWallRecording(EventPipeSession session, LinuxSymbolizer symbolizer)
+    private AotWallRecording(EventPipeSession session, FileStream trace, LinuxSymbolizer symbolizer)
     {
+        _trace = trace;
         _session = session;
         _symbolizer = symbolizer;
         _copy = session.EventStream.CopyToAsync(_trace);
@@ -50,7 +52,17 @@ internal sealed class AotWallRecording
                 "<EventSourceSupport>true</EventSourceSupport> (the DotNetPprof package sets it unless the project turns it off), " +
                 $"DOTNET_EnableDiagnostics not 0, and a writable temp directory ({Path.GetTempPath()}).", e);
         }
-        return new AotWallRecording(session, symbolizer);
+        try
+        {
+            var trace = new FileStream(Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{Environment.ProcessId}-{Guid.NewGuid():N}.nettrace"),
+                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 64 * 1024, FileOptions.DeleteOnClose);
+            return new AotWallRecording(session, trace, symbolizer);
+        }
+        catch
+        {
+            session.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -65,6 +77,11 @@ internal sealed class AotWallRecording
             await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
             await _copy.ConfigureAwait(false);
         }
+        catch
+        {
+            await ReleaseAsync().ConfigureAwait(false); // no profile will be made
+            throw;
+        }
         finally
         {
             // Released also when the stop fails, so no session is left running.
@@ -76,7 +93,15 @@ internal sealed class AotWallRecording
     public async Task AbortAsync()
     {
         try { await _session.StopAsync(CancellationToken.None).ConfigureAwait(false); }
-        finally { _session.Dispose(); }
+        finally { await ReleaseAsync().ConfigureAwait(false); }
+    }
+
+    // Ending the session ends its stream, and the copy with it; closing the trace deletes it.
+    private async Task ReleaseAsync()
+    {
+        _session.Dispose();
+        if (!_copy.IsCompleted) await Task.WhenAny(_copy, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+        await _trace.DisposeAsync().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -85,20 +110,21 @@ internal sealed class AotWallRecording
     /// </summary>
     public ProfileBuilder Convert(RecordingWindow window, string? codeDirectory = null)
     {
+        using var trace = _trace;
         _symbolizer.CodeDirectory = codeDirectory;
+        var stacks = new StackSet();
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack)>>();
-        var reader = new NettraceReader();
+        var reader = new NettraceReader { Window = window };
         _trace.Position = 0;
         reader.Read(_trace, (in TraceEventRecord e) =>
         {
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
-            // On Linux the trace's timestamps are CLOCK_MONOTONIC ticks, Stopwatch's clock (its header says the frequency).
-            if (reader.QpcFrequency == System.Diagnostics.Stopwatch.Frequency && !window.Contains(e.Timestamp)) return;
+            if (!reader.InWindow(e.Timestamp)) return;
             var tid = (int)e.ThreadId;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
             // EventPipe walks at most 100 frames: mark a stack that long as cut.
             var cut = e.Stack.Length >= ProfileConverter.EventPipeMaxStack;
-            list.Add((e.Timestamp, cut ? [.. e.Stack, SampleSet.TruncatedFrame] : e.Stack.ToArray()));
+            list.Add((e.Timestamp, stacks.Intern(cut ? [.. e.Stack, SampleSet.TruncatedFrame] : e.Stack.ToArray())));
         });
         // Each sample stands for the real time until the next sample of its thread, not a nominal 1 ms.
         var nanosPerTick = 1_000_000_000.0 / reader.QpcFrequency;

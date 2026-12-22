@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -73,8 +74,7 @@ public static class PprofEndpoints
         int Default(int seconds) => Math.Min(seconds, max);
 
         var group = endpoints.MapGroup(prefix);
-        var index = IndexHtml(on, max);
-        group.MapGet("/", () => Results.Content(index, "text/html; charset=utf-8"));
+        group.MapGet("/", (HttpContext ctx) => Results.Content(IndexHtml(ctx.Request, on, max), "text/html; charset=utf-8"));
         if (on.HasFlag(PprofEndpointProfiles.Cpu))
             group.MapGet("/profile", (HttpContext ctx, int? seconds, string? mode) =>
                 string.Equals(mode, "wall", StringComparison.OrdinalIgnoreCase)
@@ -236,20 +236,27 @@ public static class PprofEndpoints
         (PprofEndpointProfiles.Block, "block", 10, "Off-CPU: where threads block and for how long (Linux perf_event)"),
     ];
 
-    private static string IndexHtml(PprofEndpointProfiles on, int maxSeconds)
+    private static string IndexHtml(HttpRequest request, PprofEndpointProfiles on, int maxSeconds)
     {
+        // Where the browser found the page: the prefix of MapPprof, under the PathBase of the app.
+        var url = (request.PathBase + request.Path).ToUriComponent();
+        var path = url.TrimEnd('/');
+        // The links are relative, so they also work behind a proxy that puts something in front of the path. Without a slash at
+        // the end of the address they start at its last part: "pprof/profile" from /debug/pprof.
+        var links = url.EndsWith('/') || path.Length == 0 ? "" : "./" + path[(path.LastIndexOf('/') + 1)..] + "/";
+        (path, links) = (HtmlEncoder.Default.Encode(path), HtmlEncoder.Default.Encode(links));
         var rows = string.Concat(IndexRows.Where(r => on.HasFlag(r.Profile)).Select(r =>
         {
             var seconds = Math.Min(r.Seconds, maxSeconds);
-            return $"""<tr><td><a href="{r.Path}?seconds={seconds}">{r.Path}</a></td><td>{r.Description}, seconds={seconds}</td></tr>""" + "\n";
+            return $"""<tr><td><a href="{links}{r.Path}?seconds={seconds}">{r.Path}</a></td><td>{r.Description}, seconds={seconds}</td></tr>""" + "\n";
         }));
         var example = IndexRows.FirstOrDefault(r => on.HasFlag(r.Profile));
         var use = example.Path is null ? "" :
-            $"<p>Use: <code>go tool pprof -http=: http://HOST/debug/pprof/{example.Path}?seconds={Math.Min(example.Seconds, maxSeconds)}</code></p>";
+            $"<p>Use: <code>go tool pprof -http=: http://HOST{path}/{example.Path}?seconds={Math.Min(example.Seconds, maxSeconds)}</code></p>";
         return $"""
             <!DOCTYPE html>
-            <html><head><title>/debug/pprof</title></head><body>
-            <h1>/debug/pprof (.NET)</h1>
+            <html><head><title>{path}</title></head><body>
+            <h1>{path} (.NET)</h1>
             <table>
             {rows}</table>
             <p>At most seconds={maxSeconds}.</p>

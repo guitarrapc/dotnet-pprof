@@ -10,14 +10,17 @@ namespace DotNetPprof.BenchmarkDotNet;
 /// cannot hold, or only in case), a short hash of the full identity. One profile never overwrites another's.
 /// BenchmarkDotNet runs each class as a run of its own (BenchmarkRunner.Run with several types, BenchmarkSwitcher), all
 /// into one artifacts folder, so the names already taken in this process count too: the first benchmark keeps the
-/// short name, a later one with another identity gets the hash.
+/// short name, a later one with another identity gets the hash. A name that does not show its parameters whole
+/// (BenchmarkDotNet shortens long ones) always has the hash: two runs of one benchmark each, in two processes, would
+/// otherwise share it.
 /// </summary>
 internal static class BenchmarkFileNames
 {
     /// <param name="BaseName"><c>Type.Method[-params]</c>, before the characters a file name cannot hold are replaced.</param>
     /// <param name="Job">The job's id.</param>
-    /// <param name="Identity">What tells this benchmark apart from every other one of the run (full type name, ...).</param>
-    internal readonly record struct Case(string BaseName, string Job, string Identity);
+    /// <param name="Identity">What tells this benchmark apart from every other one of the run (full type name, whole parameters, ...).</param>
+    /// <param name="Shortened">The base name does not have the whole parameters.</param>
+    internal readonly record struct Case(string BaseName, string Job, string Identity, bool Shortened = false);
 
     // The names taken in this process, by any run, and the benchmark that has each.
     private static readonly Dictionary<string, string> Taken = new(StringComparer.OrdinalIgnoreCase);
@@ -39,20 +42,37 @@ internal static class BenchmarkFileNames
             .ToHashSet();
         var names = cases.Select(c => Sanitize(withJob.Contains(c) ? c.BaseName + "-" + c.Job : c.BaseName)).ToArray();
         var shared = names.GroupBy(n => n, comparer).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet(comparer);
+        // Whatever the identities miss (two parameters that say the same about themselves), each case still has its own:
+        // the second one of an identity is that, #2, on every run.
+        var seen = new Dictionary<string, int>();
         for (var i = 0; i < names.Length; i++)
-            if (shared.Contains(names[i]) || (taken.TryGetValue(names[i], out var owner) && owner != cases[i].Identity))
-                names[i] += "-" + Hash(cases[i].Identity);
-        for (var i = 0; i < names.Length; i++) taken[names[i]] = cases[i].Identity;
+        {
+            var identity = cases[i].Identity;
+            var count = seen[identity] = seen.GetValueOrDefault(identity) + 1;
+            if (count > 1) identity += "#" + count;
+            var name = names[i];
+            // The name is checked with its hash too, and the hash made longer: nothing is left to chance.
+            for (var bytes = cases[i].Shortened || shared.Contains(name) ? 4 : 0; ; bytes = bytes == 0 ? 4 : bytes * 2)
+            {
+                var candidate = bytes == 0 ? name : name + "-" + Hash(identity, bytes);
+                if (taken.TryAdd(candidate, identity) || taken[candidate] == identity)
+                {
+                    names[i] = candidate;
+                    break;
+                }
+            }
+        }
         return names;
     }
 
     public static string Sanitize(string name)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
+        // One form for equal text: macOS takes the two forms of an accented letter for one name.
+        return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Normalize();
     }
 
     // Stable across runs and machines, so the same benchmark gets the same file name each time (-diff_base).
-    private static string Hash(string identity) =>
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)).AsSpan(0, 4));
+    private static string Hash(string identity, int bytes) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)).AsSpan(0, Math.Min(bytes, SHA256.HashSizeInBytes)));
 }

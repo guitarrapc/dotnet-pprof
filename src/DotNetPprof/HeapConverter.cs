@@ -26,7 +26,10 @@ internal static class HeapConverter
             .AddComment("dotnet-pprof: heap = randomly sampled allocations (AllocationSampled, ~100 KB on average) of the recording still alive " +
                 "after the full GC at its end; the values are unbiased estimates of objects and bytes");
 
-        var all = new List<Sample>();
+        // The samples whose object is gone are only in the sums: what is kept is the live ones, not every sample.
+        var sums = new EstimateSums(4);
+        var stacks = new StackSet();
+        var all = 0;
         var live = new Dictionary<ulong, (Sample Sample, int Gen)>();
 
         // Ranges reported by the GC that is running.
@@ -56,11 +59,11 @@ internal static class HeapConverter
                     }
                     var typeName = allocation.TypeName;
                     var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
-                    var stack = ProfileConverter.Stack(b, lines, ev.CallStack(), leaf);
+                    var stack = stacks.Intern(ProfileConverter.Stack(b, lines, ev.CallStack(), leaf));
                     if (stack.Length == 0) continue;
                     var (objects, bytes) = ProfileConverter.AllocationEstimate(ProfileConverter.ObjectSize(ev));
-                    var sample = new Sample(stack, objects, bytes, all.Count);
-                    all.Add(sample);
+                    var sample = new Sample(stack, objects, bytes, all++);
+                    sums.Add(stack, objects, bytes, 0, 0);
                     // A new object at this address means the object tracked there before is gone.
                     // Small objects start in gen0; large and pinned ones live in heaps only a gen2 GC collects.
                     if (address != 0) live[address] = (sample, allocation.AllocationKind == GCAllocationKind.Small ? 0 : 2);
@@ -71,7 +74,7 @@ internal static class HeapConverter
                     inGC = true;
                     gcDepth = start.Depth;
                     gcType = (int)start.Type;
-                    gcStartSamples = all.Count;
+                    gcStartSamples = all;
                     break;
                 case GCBulkMovedObjectRangesTraceData m:
                     for (var i = 0; i < m.Count; i++)
@@ -95,18 +98,19 @@ internal static class HeapConverter
         if (inGC) EndGC();
 
         // Keyed by sample: one object can only be counted once.
-        var alive = live.Values.Select(v => v.Sample).Where(s => s.Index < beforeLastFullGC).ToHashSet(ReferenceEqualityComparer.Instance);
-        var sums = new EstimateSums(4);
-        foreach (var s in all)
-        {
-            var isLive = alive.Contains(s);
-            sums.Add(s.Stack, s.Objects, s.Bytes, isLive ? s.Objects : 0, isLive ? s.Bytes : 0);
-        }
+        var alive = live.Values.Select(v => v.Sample).Where(s => s.Index < beforeLastFullGC).DistinctBy(s => s.Index).ToList();
+        foreach (var s in alive) sums.Add(s.Stack, 0, 0, s.Objects, s.Bytes);
         sums.AddTo(b);
-        b.Quality!.Samples = all.Count;
-        b.AddComment($"dotnet-pprof heap: sampled={all.Count} alive={alive.Count} after_last_full_gc={all.Count - beforeLastFullGC} full_gcs={fullGCs}");
+        b.Quality!.Samples = all;
+        var unjudged = all - beforeLastFullGC;
+        b.AddComment($"dotnet-pprof heap: sampled={all} alive={alive.Count} after_last_full_gc={unjudged} full_gcs={fullGCs}");
         if (fullGCs == 0)
             b.AddIssue(QualityIssueKind.NoFullGc, "no full blocking GC was recorded, so inuse is empty", degrades: true, "dotnet-pprof: WARNING ");
+        // The recording ends before the full GC of its end starts, so every sample is older than that GC. (Where the trace's
+        // clock is not ours, the window is everything and samples can follow it.)
+        else if (unjudged > 0 && window != RecordingWindow.All)
+            b.AddIssue(QualityIssueKind.NoFullGc, $"the full GC at the end of the recording is not in the trace: whether {unjudged} of {all} sampled objects are still alive " +
+                "is not known, and inuse leaves them out", degrades: true, "dotnet-pprof: WARNING ");
         return b;
 
         void EndGC()

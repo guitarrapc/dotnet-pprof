@@ -48,7 +48,7 @@ internal sealed class NettraceReader
     private readonly Dictionary<int, EventMetadata> _metadata = new();
     private readonly Dictionary<int, ulong[]> _stacks = new();
     // The last event of each writing thread: the runtime numbers a thread's events from 1, the dropped ones included.
-    private readonly Dictionary<long, (int Sequence, bool Rundown)> _threads = new();
+    private readonly Dictionary<long, (int Sequence, bool Rundown, long Time)> _threads = new();
 
     public long QpcFrequency { get; private set; } = 1;
     public long SyncTimeQpc { get; private set; }
@@ -59,10 +59,23 @@ internal sealed class NettraceReader
     /// <summary>The events of the runtime's rundown (method and module names, written at the stop) among <see cref="EventCount"/>.</summary>
     public long RundownEventCount { get; private set; }
 
+    /// <summary>The time <see cref="LostEvents"/> and <see cref="EventsInWindow"/> are about. A trace of another clock counts whole.</summary>
+    public RecordingWindow Window { get; init; } = RecordingWindow.All;
+
+    /// <summary>The events inside <see cref="Window"/>, the rundown's aside.</summary>
+    public long EventsInWindow { get; private set; }
+
+    // The trace has its times in the ticks of its own clock, which is Stopwatch's on every OS (its header says the frequency).
+    private bool OurClock => QpcFrequency == System.Diagnostics.Stopwatch.Frequency;
+
+    /// <summary>Whether a time of the trace is inside <see cref="Window"/>.</summary>
+    public bool InWindow(long timestamp) => !OurClock || Window.Contains(timestamp);
+
     /// <summary>
     /// The events the runtime dropped because its buffer was full, the rundown's aside: the gaps in the threads'
     /// sequence numbers. Which events they were is not in the trace. Exact for each thread in the trace, and a lower bound for the
-    /// recording: a thread whose events were all dropped leaves nothing in it.
+    /// recording: a thread whose events were all dropped leaves nothing in it. A gap counts when a part of it is inside
+    /// <see cref="Window"/>: the events were dropped somewhere between the two around it.
     /// </summary>
     public long LostEvents { get; private set; }
 
@@ -161,23 +174,24 @@ internal sealed class NettraceReader
     {
         _stacks.Clear(); // the stack ids start over
         var r = new SpanReader(block);
-        r.Int64(); // timestamp
+        var time = r.Int64();
         var count = r.Int32();
         for (var i = 0; i < count; i++)
         {
             var thread = r.Int64();
             var sequence = r.Int32();
-            CountLost(thread, sequence, rundown: null);
+            CountLost(thread, sequence, time, rundown: null);
         }
     }
 
     /// <summary>Moves <paramref name="thread"/> to <paramref name="sequence"/>; the numbers skipped are dropped events.</summary>
     /// <param name="thread">The thread that wrote the events.</param>
     /// <param name="sequence">The number of the event read, or the thread's last number at a sequence point.</param>
+    /// <param name="time">When the event was written, or the time of the sequence point.</param>
     /// <param name="rundown">Whether the event read is one of the rundown; null at a sequence point.</param>
-    private void CountLost(long thread, int sequence, bool? rundown)
+    private void CountLost(long thread, int sequence, long time, bool? rundown)
     {
-        _threads.TryGetValue(thread, out var last); // a new thread: nothing written yet, 0
+        if (!_threads.TryGetValue(thread, out var last)) last.Time = long.MinValue; // a new thread: nothing written yet, 0
         var expected = rundown is null ? last.Sequence : last.Sequence + 1;
         var lost = unchecked(sequence - expected);
         // Going back: the id was given to a new thread, which counts from 1 again.
@@ -186,9 +200,9 @@ internal sealed class NettraceReader
         {
             // The rundown's own thread wrote nothing before: what it misses at its start is rundown too.
             if (last.Rundown || (rundown == true && last.Sequence == 0)) LostRundownEvents += lost;
-            else LostEvents += lost;
+            else if (!OurClock || (time >= Window.Start && last.Time <= Window.Stop)) LostEvents += lost;
         }
-        _threads[thread] = (sequence, rundown ?? last.Rundown);
+        _threads[thread] = (sequence, rundown ?? last.Rundown, time);
     }
 
     private void ReadEventBlock(ReadOnlySpan<byte> block, bool metadata, EventHandler? onEvent)
@@ -246,10 +260,11 @@ internal sealed class NettraceReader
             }
             var known = _metadata.TryGetValue(metadataId, out var meta);
             var rundown = known && meta!.Provider == RundownProvider;
-            CountLost(captureThreadId, sequence, rundown);
+            CountLost(captureThreadId, sequence, timestamp, rundown);
             if (!known) continue;
             EventCount++;
             if (rundown) RundownEventCount++;
+            else if (InWindow(timestamp)) EventsInWindow++;
             onEvent?.Invoke(new TraceEventRecord
             {
                 Metadata = meta!,

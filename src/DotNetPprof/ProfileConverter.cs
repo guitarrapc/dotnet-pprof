@@ -59,6 +59,7 @@ internal static class ProfileConverter
         // First every sample of every thread, so that each one can be weighted with the real interval.
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack, string State, bool Managed)>>();
         var stateCounts = new Dictionary<string, int>();
+        var stacks = new StackSet();
         foreach (var ev in log.Events)
         {
             if (ev.ProviderName != SampleProfilerProvider || !window.Contains(Ticks(ev))) continue;
@@ -71,7 +72,7 @@ internal static class ProfileConverter
             var managed = System.Convert.ToInt32(raw ?? 0) == 2;
             var stack = !wall && !managed ? [] : Stack(b, lines, ev.CallStack(), leaf: null, sampledIP: true);
             if (!byThread.TryGetValue(ev.ThreadID, out var list)) byThread[ev.ThreadID] = list = [];
-            list.Add(((long)(ev.TimeStampRelativeMSec * 1_000_000), stack, state, managed));
+            list.Add(((long)(ev.TimeStampRelativeMSec * 1_000_000), stacks.Intern(stack), string.Intern(state), managed));
         }
         long sampledNanos = 0, samples = 0;
         foreach (var (tid, list) in byThread)
@@ -151,29 +152,27 @@ internal static class ProfileConverter
 
     private static ProfileBuilder ConvertContention(TraceLog log, SourceLines lines, RecordingWindow window)
     {
-        var waits = new LockWaits(window);
-        // The stacks become locations after the pairing, for the waits that count.
         var b = new ProfileBuilder()
             .WithQuality(ProfileSource.Runtime)
             .AddSampleType("contentions", "count")
             .AddSampleType("delay", "nanoseconds")
             .AddComment("dotnet-pprof: Contention Start/Stop, every contention, stack at Start; a wait counts for its time inside the recording; " +
                 "one that began before it is not seen (the runtime writes no events for it)");
+        var waits = new LockWaits<TraceCallStack?>(window, b, stack => Stack(b, lines, stack, leaf: null), stack => MayGiveUp(Names(stack)));
         foreach (var ev in log.Events)
         {
             if (ev.ProviderName != RuntimeProvider) continue;
             switch (ev.EventName)
             {
                 case "Contention/Start":
-                    var callStack = ev.CallStack();
-                    waits.Start(ev.ThreadID, Ticks(ev), Stack(b, lines, callStack, leaf: null), MayGiveUp(Names(callStack)));
+                    waits.Start(ev.ThreadID, Ticks(ev), ev.CallStack());
                     break;
                 case "Contention/Stop":
                     waits.Stop(ev.ThreadID, Ticks(ev));
                     break;
             }
         }
-        waits.AddTo(b);
+        waits.Finish();
         return b;
 
         static IEnumerable<string> Names(TraceCallStack? stack)
@@ -222,7 +221,10 @@ internal static class ProfileConverter
         return fullName;
     }
 
-    /// <summary>Turns a TraceEvent call stack into pprof location ids, leaf first.</summary>
+    /// <summary>
+    /// Turns a TraceEvent call stack into pprof location ids, leaf first, and counts its frames for the quality of the
+    /// profile: call it only for an event that becomes a sample.
+    /// </summary>
     /// <param name="b">The profile the locations are added to.</param>
     /// <param name="lines">Source line lookup for the frames.</param>
     /// <param name="callStack">The stack of the event, leaf first; null gives only <paramref name="leaf"/>.</param>
@@ -276,7 +278,7 @@ internal static class ProfileConverter
 /// <summary>Fractional sample values summed per stack, written as one rounded sample each.</summary>
 internal sealed class EstimateSums(int values)
 {
-    private readonly Dictionary<ulong[], double[]> _sums = new(StackComparer.Instance);
+    private readonly Dictionary<ulong[], double[]> _sums = new(StackSet.Comparer);
     private readonly List<ulong[]> _order = [];
 
     public void Add(ulong[] stack, params ReadOnlySpan<double> add)
@@ -293,10 +295,24 @@ internal sealed class EstimateSums(int values)
     {
         foreach (var stack in _order) b.AddSample(stack, _sums[stack].Select(v => (long)Math.Round(v)).ToArray());
     }
+}
+
+/// <summary>One array for equal stacks, for what has to keep a stack per event: a thread samples the same few over and over.</summary>
+internal sealed class StackSet
+{
+    public static IEqualityComparer<ulong[]> Comparer { get; } = new StackComparer();
+
+    private readonly HashSet<ulong[]> _stacks = new(Comparer);
+
+    public ulong[] Intern(ulong[] stack)
+    {
+        if (_stacks.TryGetValue(stack, out var known)) return known;
+        _stacks.Add(stack);
+        return stack;
+    }
 
     private sealed class StackComparer : IEqualityComparer<ulong[]>
     {
-        public static readonly StackComparer Instance = new();
         public bool Equals(ulong[]? x, ulong[]? y) => x.AsSpan().SequenceEqual(y);
         public int GetHashCode(ulong[] stack)
         {

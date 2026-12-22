@@ -1,9 +1,11 @@
+using System.Globalization;
 using BenchmarkDotNet.Analysers;
 using BenchmarkDotNet.Configs;
 using BenchmarkDotNet.Diagnosers;
 using BenchmarkDotNet.Engines;
 using BenchmarkDotNet.Exporters;
 using BenchmarkDotNet.Loggers;
+using BenchmarkDotNet.Parameters;
 using BenchmarkDotNet.Reports;
 using BenchmarkDotNet.Running;
 using BenchmarkDotNet.Validators;
@@ -177,13 +179,16 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
     public IEnumerable<ValidationError> Validate(ValidationParameters validationParameters)
     {
         var benchmarks = validationParameters.Benchmarks.ToArray();
-        var names = BenchmarkFileNames.Assign(benchmarks.Select(b => new BenchmarkFileNames.Case(BaseName(b), b.Job.ResolvedId, Identity(b))).ToArray());
+        var names = BenchmarkFileNames.Assign(benchmarks.Select(NameCase).ToArray());
         for (var i = 0; i < benchmarks.Length; i++) _names[benchmarks[i]] = names[i];
         return [];
     }
 
-    private string FileName(BenchmarkCase benchmarkCase) =>
-        _names.TryGetValue(benchmarkCase, out var name) ? name : BenchmarkFileNames.Sanitize(BaseName(benchmarkCase));
+    internal string FileName(BenchmarkCase benchmarkCase) =>
+        _names.TryGetValue(benchmarkCase, out var name) ? name : _names[benchmarkCase] = BenchmarkFileNames.Assign([NameCase(benchmarkCase)])[0];
+
+    private static BenchmarkFileNames.Case NameCase(BenchmarkCase benchmarkCase) =>
+        new(BaseName(benchmarkCase), benchmarkCase.Job.ResolvedId, Identity(benchmarkCase), benchmarkCase.Parameters.Items.Any(IsShortened));
 
     private static string BaseName(BenchmarkCase benchmarkCase)
     {
@@ -195,5 +200,22 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
 
     // What tells two benchmarks apart: the full type name (namespace, nesting), the method, the parameters, the job.
     private static string Identity(BenchmarkCase benchmarkCase) =>
-        $"{benchmarkCase.Descriptor.Type.FullName}.{benchmarkCase.Descriptor.WorkloadMethod.Name}({benchmarkCase.Parameters.DisplayInfo})@{benchmarkCase.Job.ResolvedId}";
+        $"{benchmarkCase.Descriptor.Type.FullName}.{benchmarkCase.Descriptor.WorkloadMethod.Name}({string.Join(", ", benchmarkCase.Parameters.Items.Select(Whole))})@{benchmarkCase.Job.ResolvedId}";
+
+    // BenchmarkDotNet shows a long value as "xxxxx(...)xxxxx [61]".
+    private static bool IsShortened(ParameterInstance parameter) => parameter.ToDisplayText().Contains("(...)", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The parameter in full, not as it is displayed: its value as text, and the source code BenchmarkDotNet generates for it,
+    /// which is a literal, or the source of the values and the index in it (an array or an object says little as text).
+    /// </summary>
+    private static string Whole(ParameterInstance parameter)
+    {
+        var text = parameter.Value is IFormattable value ? value.ToString(null, CultureInfo.InvariantCulture) : parameter.Value?.ToString();
+        string? code = null;
+        // Not every value has source code (the in-process toolchains need none): the text has to do then.
+        try { code = parameter.ToSourceCode(); }
+        catch (Exception) { }
+        return $"{parameter.Name}={text}|{code}";
+    }
 }
