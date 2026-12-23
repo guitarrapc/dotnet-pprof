@@ -23,9 +23,10 @@ public static extern bool PostMessage(System.IntPtr window, uint message, System
 '@
 # The console window reports the process that it was made for, not conhost.
 $shell = (Get-CimInstance Win32_Process -Filter "ProcessId=$($check.ProcessId)").ParentProcessId
+# ([NullString]: PowerShell passes $null as an empty title, which no window has.)
 $handle = [IntPtr]::Zero
 $closed = $false
-while (($handle = [Native.Window]::FindWindowEx([IntPtr]::Zero, $handle, 'ConsoleWindowClass', $null)) -ne [IntPtr]::Zero) {
+while (($handle = [Native.Window]::FindWindowEx([IntPtr]::Zero, $handle, 'ConsoleWindowClass', [NullString]::Value)) -ne [IntPtr]::Zero) {
     $owner = [uint32]0
     [void][Native.Window]::GetWindowThreadProcessId($handle, [ref]$owner)
     if ($owner -in $window.Id, $shell, $check.ProcessId) { $closed = [Native.Window]::PostMessage($handle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } # WM_CLOSE

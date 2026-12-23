@@ -11,8 +11,6 @@ PosixSignalRegistration[] Handle(bool cancel) =>
 
 // The app cancels the signal and shuts down by itself: its handler is registered before the profiler starts, or after.
 var handlers = mode == "handled-before" ? Handle(cancel: true) : [];
-// The app starts to shut down, but leaves the signal to end the process.
-if (mode == "not-cancelled") handlers = Handle(cancel: false);
 
 using var profile = Pprof.Start(new()
 {
@@ -22,6 +20,8 @@ using var profile = Pprof.Start(new()
     Mutex = mode is "blocked-stderr" or "dispose-blocked-stderr" ? Path.Combine(Environment.ProcessPath!, "mutex.pb.gz") : "out/mutex.pb.gz",
 });
 if (mode == "handled-after") handlers = Handle(cancel: true);
+// The app starts to shut down, but leaves the signal to end the process.
+if (mode == "not-cancelled") handlers = Handle(cancel: false);
 
 Work.Spin(500);
 // Every thread of the pool is blocked, and more work waits before anything queued later.
@@ -69,6 +69,7 @@ if (mode == "exit-main-returns")
 }
 
 while (!stop.IsCancellationRequested) Work.Spin(20);
+Console.WriteLine("shutting down");
 Work.AfterSignal(500);
 Console.WriteLine("stopped by the app");
 foreach (var handler in handlers) handler.Dispose();
