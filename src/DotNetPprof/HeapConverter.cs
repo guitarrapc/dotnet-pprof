@@ -15,7 +15,7 @@ internal static class HeapConverter
 
     private const int BlockingGCType = 0; // GCType: 0 NonConcurrentGC, 1 BackgroundGC, 2 ForegroundGC
 
-    public static ProfileBuilder Convert(TraceLog log, SourceLines lines, RecordingWindow window)
+    public static ProfileBuilder Convert(TraceLog log, SourceLines lines, RecordingWindow window, int[] ownThreads)
     {
         var b = new ProfileBuilder()
             .WithQuality(ProfileSource.Runtime)
@@ -51,7 +51,7 @@ internal static class HeapConverter
                 case AllocationSampledTraceData allocation:
                 {
                     var address = (ulong)System.Convert.ToInt64(ev.PayloadByName("Address") ?? 0L);
-                    if (!window.Contains(ProfileConverter.Ticks(ev)))
+                    if (!window.Contains(ProfileConverter.Ticks(ev)) || ownThreads.Contains(ev.ThreadID))
                     {
                         // Not part of the profile, but it says that the object tracked at this address is gone.
                         live.Remove(address);

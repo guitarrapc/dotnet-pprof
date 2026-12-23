@@ -19,18 +19,21 @@ internal sealed class AotWallRecording
     private const string SampleProfilerProvider = "Microsoft-DotNETCore-SampleProfiler";
     private const long SampleIntervalNanos = 1_000_000; // SampleProfiler samples every 1 ms
 
-    private readonly EventPipeSession _session;
+    private readonly RuntimeSession _session;
     // On disk, as the traces of JIT apps: a long recording of many threads would take gigabytes of the app's memory.
     private readonly FileStream _trace;
     private readonly TraceCopy _copy;
+    // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
+    private readonly int[] _ownThreads;
     private readonly LinuxSymbolizer _symbolizer;
 
-    private AotWallRecording(EventPipeSession session, FileStream trace, LinuxSymbolizer symbolizer)
+    private AotWallRecording(RuntimeSession session, FileStream trace, LinuxSymbolizer symbolizer)
     {
         _trace = trace;
         _session = session;
         _symbolizer = symbolizer;
         _copy = new TraceCopy(session.EventStream, _trace);
+        _ownThreads = ProfilerThreads.Ids;
     }
 
     public static AotWallRecording Start()
@@ -39,11 +42,11 @@ internal sealed class AotWallRecording
             throw new ProfilerUnavailableException("under NativeAOT the wall profile needs Linux for now (it names addresses from ELF symbols).");
         var symbolizer = new LinuxSymbolizer();
         symbolizer.Snapshot();
-        EventPipeSession session;
+        RuntimeSession session;
         try
         {
-            session = new DiagnosticsClient(Environment.ProcessId).StartEventPipeSession(
-                [new EventPipeProvider(SampleProfilerProvider, EventLevel.Informational)], requestRundown: false, circularBufferMB: 256);
+            session = RuntimeClient.StartSession(Environment.ProcessId,
+                [new EventPipeProvider(SampleProfilerProvider, EventLevel.Informational)], requestRundown: false, bufferMB: 256);
         }
         catch (ServerNotAvailableException e)
         {
@@ -52,14 +55,16 @@ internal sealed class AotWallRecording
                 "<EventSourceSupport>true</EventSourceSupport> (the DotNetPprof package sets it unless the project turns it off), " +
                 $"DOTNET_EnableDiagnostics not 0, and a writable temp directory ({Path.GetTempPath()}).", e);
         }
+        FileStream? trace = null;
         try
         {
-            var trace = new FileStream(Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{Environment.ProcessId}-{Guid.NewGuid():N}.nettrace"),
+            trace = new FileStream(Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{Environment.ProcessId}-{Guid.NewGuid():N}.nettrace"),
                 FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read, 0, FileOptions.DeleteOnClose);
             return new AotWallRecording(session, trace, symbolizer);
         }
         catch
         {
+            trace?.Dispose();
             session.Dispose();
             throw;
         }
@@ -69,43 +74,45 @@ internal sealed class AotWallRecording
     /// Stops the recording only. The conversion (<see cref="Convert"/>) runs after every sampler has stopped, so
     /// it is not in this profile, and the conversion of the others is not either.
     /// </summary>
-    public async Task StopRecordingAsync()
+    public void StopRecording()
     {
         _symbolizer.Snapshot();
         try
         {
-            await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
-            await _copy.Completion.ConfigureAwait(false);
+            _session.Stop();
+            _copy.Completion.GetAwaiter().GetResult();
         }
         catch
         {
-            await ReleaseAsync().ConfigureAwait(false); // no profile will be made
+            Release(); // no profile will be made
             throw;
         }
         finally
         {
             // Released also when the stop fails, so no session is left running.
             _session.Dispose();
+            _copy.Dispose();
         }
     }
 
     /// <summary>Ends the session and drops what it recorded: no profile is made from it.</summary>
-    public async Task AbortAsync()
+    public void Abort()
     {
-        try { await _session.StopAsync(CancellationToken.None).ConfigureAwait(false); }
-        finally { await ReleaseAsync().ConfigureAwait(false); }
+        try { _session.Stop(); }
+        finally { Release(); }
     }
 
     // Ending the session ends its stream, and the copy with it; closing the trace deletes it.
-    private async Task ReleaseAsync()
+    private void Release()
     {
         _session.Dispose();
-        if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
-        await _trace.DisposeAsync().ConfigureAwait(false);
+        _copy.WaitForEnd(TimeSpan.FromSeconds(2));
+        _copy.Dispose();
+        _trace.Dispose();
     }
 
     /// <summary>
-    /// The wall profile of what <see cref="StopRecordingAsync"/> recorded, inside <paramref name="window"/>: the session
+    /// The wall profile of what <see cref="StopRecording"/> recorded, inside <paramref name="window"/>: the session
     /// takes a while to end, and its samples after the stop was asked for are left out.
     /// </summary>
     public ProfileBuilder Convert(RecordingWindow window, string? codeDirectory = null)
@@ -121,6 +128,7 @@ internal sealed class AotWallRecording
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
             if (!reader.InWindow(e.Timestamp)) return;
             var tid = (int)e.ThreadId;
+            if (_ownThreads.Contains(tid)) return;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
             // EventPipe walks at most 100 frames: mark a stack that long as cut.
             var cut = e.Stack.Length >= ProfileConverter.EventPipeMaxStack;

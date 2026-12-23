@@ -85,7 +85,7 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
                 _recording = null;
                 try
                 {
-                    var (profiles, errors) = recording.StopPartialAsync().GetAwaiter().GetResult();
+                    var (profiles, errors) = recording.StopPartial(System.Diagnostics.Stopwatch.GetTimestamp());
                     Save(parameters.BenchmarkCase.DisplayInfo, OutputDirectory(parameters), FileName(parameters.BenchmarkCase), profiles, errors);
                 }
                 catch (Exception e)

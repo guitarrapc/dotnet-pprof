@@ -79,7 +79,7 @@ opens() {
   done
 }
 if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
-  # signalled <signal> <way>: runs the exit check in the background, sends the signal once it is ready; sets $code and $ended_pid.
+  # signalled <signal> <way>: runs the exit check in the background, sends the signal once it is ready; sets $code.
   # Its own process group (set -m): a background job of a script ignores SIGINT otherwise.
   # A process that does not end is killed after 30 s: exit code 137.
   signalled() {
@@ -98,7 +98,6 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
     wait "$app_pid"
     code=$?
     set -e
-    ended_pid="$app_pid"
     app_pid=""
     if [ "$2" = blocked-stderr ]; then exec 9>&-; rm "$work/signal.err"; else cat "$work/signal.err" >>"$work/signal.log"; fi
   }
@@ -130,12 +129,45 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
   signalled TERM blocked-stderr
   ends 143
   signalled TERM blocked-pool
-  # It ends without a stop, so only its temporary files stay.
-  rm -f "/tmp/jit-$ended_pid.dump" "${TMPDIR:-/tmp}"/dotnet-pprof-"$ended_pid"-*
   ends 143
-  grep -q 'the profiles are not written' "$work/signal.log" || { cat "$work/signal.log"; fail "blocked-pool: the lost profiles are not reported"; }
+  opens "SIGTERM with a blocked thread pool"
   echo "ok: ended by the signal"
 fi
+
+# exits <way>: runs the exit check, which ends itself with exit code 9. Killed after 30 s: a hang must not stop the script.
+exits() {
+  rm -rf "$ended/out"
+  (cd "$ended" && exec dotnet "bin/$config/net10.0/ExitCheck.dll" "$1" >"$work/signal.log" 2>&1) &
+  app_pid=$!
+  for _ in $(seq 1 60); do kill -0 "$app_pid" 2>/dev/null || break; sleep 0.5; done
+  kill -KILL "$app_pid" 2>/dev/null || true
+  set +e
+  wait "$app_pid"
+  code=$?
+  set -e
+  app_pid=""
+  [ "$code" = 9 ] || { cat "$work/signal.log"; fail "$1: exit code was $code, expected 9"; }
+}
+echo "== A blocked thread pool: Environment.Exit and Stop write the files and end, and so does a new recording"
+for way in exit-blocked-pool dispose-blocked-pool; do
+  exits "$way"
+  opens "$way"
+  # The exit waits for the messages: both profiles that end without a rundown are reported, to the end of the line.
+  if [ "$way" = exit-blocked-pool ]; then
+    for k in allocs mutex; do
+      grep -q "the $k profile .* is degraded: .*some methods unnamed" "$work/signal.log" || { cat "$work/signal.log"; fail "$way: the $k profile is not reported"; }
+    done
+  fi
+done
+echo "== A blocked stderr: Stop returns, also in a ProcessExit handler of the app"
+for way in dispose-blocked-stderr exit-blocked-stderr; do
+  exits "$way"
+  go tool pprof -top "$ended/out/allocs.pb.gz" >/dev/null || fail "allocs.pb.gz after $way does not open"
+done
+echo "== Environment.Exit on another thread, while Main disposes the profile and returns"
+exits exit-main-returns
+opens "Environment.Exit while Main returns"
+echo "ok: the files open and the exit code is $code"
 
 echo "== Ctrl+C typed in a terminal (on Windows a console event, which kill cannot send)"
 # scenetake runs the exit check in a pseudo-terminal (ConPTY on Windows), waits for its output and presses the key.

@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using DotNetPprof.EventPipe;
 using Microsoft.Diagnostics.NETCore.Client;
 
 namespace DotNetPprof.Native;
@@ -40,7 +41,7 @@ internal static class ClrCodeMap
             }
             try
             {
-                new DiagnosticsClient(Environment.ProcessId).EnablePerfMap(PerfMapType.JitDump);
+                RuntimeClient.EnableJitDump();
             }
             catch (Exception e)
             {
@@ -61,7 +62,7 @@ internal static class ClrCodeMap
         {
             if (--s_users > 0 || !s_enabledByUs) return;
             s_enabledByUs = false;
-            try { new DiagnosticsClient(Environment.ProcessId).DisablePerfMap(); }
+            try { RuntimeClient.DisableJitDump(); }
             // At process exit the runtime has closed its diagnostics port: the file is still ours to delete.
             catch (ServerNotAvailableException) { }
             // Still on: the runtime goes on writing the file, and the next recording needs it.

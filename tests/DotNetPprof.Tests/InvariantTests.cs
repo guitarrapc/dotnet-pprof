@@ -132,8 +132,11 @@ public sealed class OutputInvariantTests : IDisposable
 
     private sealed class FullDisk(int room) : MemoryStream
     {
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
-            Length + buffer.Length > room ? throw new IOException("No space left on device (test)") : base.WriteAsync(buffer, cancellationToken);
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (Length + count > room) throw new IOException("No space left on device (test)");
+            base.Write(buffer, offset, count);
+        }
     }
 
     [Fact]
@@ -150,6 +153,73 @@ public sealed class OutputInvariantTests : IDisposable
         var whole = new MemoryStream();
         await new TraceCopy(new MemoryStream([1, 2, 3]), whole).Completion;
         Assert.Equal([1, 2, 3], whole.ToArray());
+    }
+
+    [Fact]
+    public void EventReaderNeedsNoThreadPoolAndIsInNoProfile()
+    {
+        // The runtime's sampler sees every managed thread, on every OS: the reader too, unless it is left out by its id.
+        var all = "";
+        var withoutOwn = "";
+        EventPipeRecording.ConvertHook = (kind, log, lines, window) =>
+        {
+            all = Text(ProfileConverter.Convert(kind, log, lines, window));
+            withoutOwn = Text(ProfileConverter.Convert(kind, log, lines, window, ProfilerThreads.Ids));
+            return new ProfileBuilder();
+        };
+        // A reader that waits for the whole recording, as one of a quiet app does.
+        using var events = new BlockedStream();
+        using var other = new TraceCopy(events, Stream.Null);
+        Assert.False(events.OnThreadPool);
+        var recording = EventPipeRecording.Start([ProfileKind.Wall], Environment.ProcessId);
+        var start = Stopwatch.GetTimestamp();
+        Thread.Sleep(300);
+        recording.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
+        Assert.Contains(nameof(BlockedStream), all);
+        Assert.DoesNotContain(nameof(BlockedStream), withoutOwn);
+        Assert.Contains(nameof(EventReaderNeedsNoThreadPoolAndIsInNoProfile), withoutOwn);
+
+        // The recording's own conversion leaves its reader out by itself.
+        EventPipeRecording.ConvertHook = null;
+        recording = EventPipeRecording.Start([ProfileKind.Wall], Environment.ProcessId);
+        start = Stopwatch.GetTimestamp();
+        Thread.Sleep(300);
+        var (profiles, _) = recording.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
+        var own = Text(profiles[ProfileKind.Wall]);
+        Assert.Contains(nameof(EventReaderNeedsNoThreadPoolAndIsInNoProfile), own);
+        Assert.DoesNotContain(nameof(TraceCopy), own);
+
+        static string Text(ProfileBuilder b)
+        {
+            using var gz = new GZipStream(new MemoryStream(b.ToGzipBytes()), CompressionMode.Decompress);
+            return string.Join('\n', Profile.Parser.ParseFrom(gz).StringTable);
+        }
+    }
+
+    /// <summary>A session that sends nothing until it is disposed.</summary>
+    private sealed class BlockedStream : MemoryStream
+    {
+        private readonly ManualResetEventSlim _reading = new(), _end = new();
+        private bool _onThreadPool;
+
+        public bool OnThreadPool
+        {
+            get
+            {
+                Assert.True(_reading.Wait(TimeSpan.FromSeconds(30)));
+                return _onThreadPool;
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            _onThreadPool = Thread.CurrentThread.IsThreadPoolThread;
+            _reading.Set();
+            _end.Wait();
+            return 0;
+        }
+
+        protected override void Dispose(bool disposing) => _end.Set();
     }
 
     [Fact]
@@ -402,14 +472,18 @@ public sealed class WindowInvariantTests : IDisposable
             late = ProfileConverter.Convert(kind, log, lines, window with { Stop = long.MaxValue - 1 }).Quality;
             return ProfileConverter.Convert(kind, log, lines, window);
         };
-        var stop = false;
-        var allocating = new Thread(() => { while (!Volatile.Read(ref stop)) GC.KeepAlive(new byte[50_000]); });
-        var session = Pprof.Start(new() { Heap = Path.Combine(_dir, "heap.pb.gz") });
-        allocating.Start();
-        Thread.Sleep(100);
-        var output = Assert.Single(session.Stop().Outputs);
-        Volatile.Write(ref stop, true);
-        allocating.Join();
+        // 50 MB at a sample per 100 KB on average. Not another thread that allocates all the time: on a busy machine it may
+        // not run between the GC and the end of the session.
+        static void Allocate() { for (var i = 0; i < 1000; i++) GC.KeepAlive(new byte[50_000]); }
+        EventPipeRecording.AfterFullGcHook = Allocate;
+        PprofOutput output;
+        try
+        {
+            var session = Pprof.Start(new() { Heap = Path.Combine(_dir, "heap.pb.gz") });
+            Allocate();
+            output = Assert.Single(session.Stop().Outputs);
+        }
+        finally { EventPipeRecording.AfterFullGcHook = null; }
         Assert.DoesNotContain(output.Quality!.Issues, i => i.Kind == QualityIssueKind.NoFullGc);
         Assert.True(Assert.Single(late!.Issues, i => i.Kind == QualityIssueKind.NoFullGc).Degrades);
     }

@@ -29,15 +29,17 @@ internal sealed class EventPipeRecording
     private const long KwDotnetTraceDefault = 0x14C14FCCBD;
 
     private readonly ProfileKind[] _kinds;
-    private readonly EventPipeSession _session;
+    private readonly RuntimeSession _session;
     private readonly FileStream _file;
     private readonly TraceCopy _copy;
+    // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
+    private readonly int[] _ownThreads;
     private readonly string _nettrace;
     private readonly TimeSpan _startCost;
     private readonly bool _inProcess;
     private int _stopped;
 
-    private EventPipeRecording(ProfileKind[] kinds, EventPipeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess)
+    private EventPipeRecording(ProfileKind[] kinds, RuntimeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess)
     {
         _inProcess = inProcess;
         _kinds = kinds;
@@ -46,6 +48,7 @@ internal sealed class EventPipeRecording
         _nettrace = nettrace;
         _startCost = startCost;
         _copy = new TraceCopy(session.EventStream, file);
+        _ownThreads = inProcess ? ProfilerThreads.Ids : []; // another process has other threads, maybe with the same ids
     }
 
     /// <summary>
@@ -64,13 +67,13 @@ internal sealed class EventPipeRecording
 
         var sw = Stopwatch.StartNew();
         var nettrace = Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{pid}-{Guid.NewGuid():N}.nettrace");
-        EventPipeSession? session = null;
+        RuntimeSession? session = null;
+        FileStream? file = null;
         try
         {
             try
             {
-                session = new DiagnosticsClient(pid)
-                    .StartEventPipeSession(Providers(kinds), requestRundown: true, circularBufferMB: TestBufferMB ?? 256);
+                session = RuntimeClient.StartSession(pid, Providers(kinds), requestRundown: true, bufferMB: TestBufferMB ?? 256);
             }
             catch (ServerNotAvailableException e)
             {
@@ -80,11 +83,12 @@ internal sealed class EventPipeRecording
                     $"({Path.GetTempPath()}) is writable (for a read-only root filesystem, mount a writable /tmp).", e);
             }
             // No buffer: a full disk shows at the write, not when the file is closed.
-            var file = new FileStream(nettrace, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, bufferSize: 0);
+            file = new FileStream(nettrace, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, bufferSize: 0);
             return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, sw.Elapsed, inProcess);
         }
         catch
         {
+            file?.Dispose();
             session?.Dispose();
             TryDelete(nettrace);
             throw;
@@ -94,10 +98,13 @@ internal sealed class EventPipeRecording
     /// <summary>Tests only: replaces ProfileConverter.Convert, to make one kind fail.</summary>
     internal static Func<ProfileKind, TraceLog, SourceLines, RecordingWindow, ProfileBuilder>? ConvertHook;
 
+    /// <summary>Tests only: runs after the full GC of the heap profile, while the session still records.</summary>
+    internal static Action? AfterFullGcHook;
+
     /// <summary>Tests only: the size of the runtime's event buffer, to make it drop events.</summary>
     internal static int? TestBufferMB;
 
-    /// <summary>The source lines of the JIT code seen in the trace, set by <see cref="StopAsync"/>.</summary>
+    /// <summary>The source lines of the JIT code seen in the trace, set by <see cref="Stop"/>.</summary>
     public SourceLines? Lines { get; private set; }
 
     /// <summary>The profile kinds this session records.</summary>
@@ -115,7 +122,7 @@ internal sealed class EventPipeRecording
     /// The time the profiles cover. The session records past its end (the runtime needs a moment to stop, and the heap
     /// profile's full GC comes after it), and those events are left out of the values.
     /// </param>
-    public async Task<(IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors)> StopAsync(RecordingWindow window)
+    public (IReadOnlyDictionary<ProfileKind, ProfileBuilder> Profiles, IReadOnlyDictionary<ProfileKind, Exception> Errors) Stop(RecordingWindow window)
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
@@ -136,78 +143,76 @@ internal sealed class EventPipeRecording
                         // The heap profile counts what survives this full, blocking GC: its survival events
                         // tell which sampled allocations are still alive.
                         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+                        AfterFullGcHook?.Invoke();
                     }
-                    // ConfigureAwait(false) throughout: Stop and Dispose wait for this synchronously, so a continuation
-                    // posted to the caller's SynchronizationContext (a UI thread) would never run.
-                    await _session.StopAsync(CancellationToken.None).ConfigureAwait(false);
-                    await _copy.Completion.ConfigureAwait(false);
+                    // Nothing here is asynchronous: the thread pool may run nothing (ProfilerThreads.Run).
+                    _session.Stop();
+                    _copy.Completion.GetAwaiter().GetResult();
                 }
-                catch (ServerNotAvailableException)
+                catch (Exception e) when (e is ServerNotAvailableException or TimeoutException)
                 {
                     // At process exit (Environment.Exit, end of Main without Dispose) the runtime has already
                     // closed its diagnostics port: the session cannot be stopped, so no rundown happens.
                     // Keep what was recorded so far; methods compiled before the start may stay unnamed.
                     degraded = true;
-                    await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+                    _copy.WaitForEnd(TimeSpan.FromSeconds(2));
                     if (_copy.WriteError is { } error) throw error;
                 }
-                await _file.FlushAsync().ConfigureAwait(false);
+                _file.Flush();
             }
             finally
             {
                 // After a failed stop the copy may still run: ending the session ends its stream, and the copy with it.
                 _session.Dispose();
-                if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
-                await _file.DisposeAsync().ConfigureAwait(false);
+                _copy.WaitForEnd(TimeSpan.FromSeconds(2));
+                _copy.Dispose();
+                _file.Dispose();
             }
             var tStopped = sw.Elapsed;
 
-            return await Task.Run(() =>
+            if (_kinds.Length == 0)
             {
-                if (_kinds.Length == 0)
-                {
-                    Lines = new SourceLines(_nettrace);
-                    return ((IReadOnlyDictionary<ProfileKind, ProfileBuilder>)new Dictionary<ProfileKind, ProfileBuilder>(),
-                        (IReadOnlyDictionary<ProfileKind, Exception>)new Dictionary<ProfileKind, Exception>());
-                }
-                var nettraceBytes = new FileInfo(_nettrace).Length;
-                etlx = TraceLog.CreateFromEventPipeDataFile(_nettrace);
-                var tEtlx = sw.Elapsed;
-                using var log = new TraceLog(etlx);
-                // The trace has its times in the ticks of its own clock, which is Stopwatch's on every OS (its header says the frequency).
-                var counted = NettraceReader.ReadQpcFrequency(_nettrace) == Stopwatch.Frequency ? window : RecordingWindow.All;
+                Lines = new SourceLines(_nettrace);
+                return ((IReadOnlyDictionary<ProfileKind, ProfileBuilder>)new Dictionary<ProfileKind, ProfileBuilder>(),
+                    (IReadOnlyDictionary<ProfileKind, Exception>)new Dictionary<ProfileKind, Exception>());
+            }
+            var nettraceBytes = new FileInfo(_nettrace).Length;
+            etlx = TraceLog.CreateFromEventPipeDataFile(_nettrace);
+            var tEtlx = sw.Elapsed;
+            using var log = new TraceLog(etlx);
+            // The trace has its times in the ticks of its own clock, which is Stopwatch's on every OS (its header says the frequency).
+            var counted = NettraceReader.ReadQpcFrequency(_nettrace) == Stopwatch.Frequency ? window : RecordingWindow.All;
 
-                var result = new Dictionary<ProfileKind, ProfileBuilder>();
-                var errors = new Dictionary<ProfileKind, Exception>();
-                var lines = Lines = new SourceLines(_nettrace);
-                // One failed conversion must not take the other profiles of the same trace with it.
-                foreach (var kind in _kinds)
-                {
-                    try { result[kind] = (ConvertHook ?? ProfileConverter.Convert)(kind, log, lines, counted); }
-                    catch (Exception e) { errors[kind] = e; }
-                }
-                var loss = EventPipeLoss.Read(_nettrace, counted);
-                // The heap profile also reads the full GC that follows the recording, to the end of the trace.
-                var heapLoss = result.ContainsKey(ProfileKind.Heap) ? EventPipeLoss.Read(_nettrace, counted with { Stop = long.MaxValue }) : loss;
-                var tConverted = sw.Elapsed;
+            var result = new Dictionary<ProfileKind, ProfileBuilder>();
+            var errors = new Dictionary<ProfileKind, Exception>();
+            var lines = Lines = new SourceLines(_nettrace);
+            // One failed conversion must not take the other profiles of the same trace with it.
+            foreach (var kind in _kinds)
+            {
+                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, _ownThreads); }
+                catch (Exception e) { errors[kind] = e; }
+            }
+            var loss = EventPipeLoss.Read(_nettrace, counted);
+            // The heap profile also reads the full GC that follows the recording, to the end of the trace.
+            var heapLoss = result.ContainsKey(ProfileKind.Heap) ? EventPipeLoss.Read(_nettrace, counted with { Stop = long.MaxValue }) : loss;
+            var tConverted = sw.Elapsed;
 
-                // Timings make the cost of a profile visible to whoever reads it (the pprof header).
-                var timings =
-                    $"dotnet-pprof timings: start={_startCost.TotalMilliseconds:0}ms record={window.Duration.TotalMilliseconds:0}ms " +
-                    $"stop={tStopped.TotalMilliseconds:0}ms etlx={(tEtlx - tStopped).TotalMilliseconds:0}ms " +
-                    $"convert={(tConverted - tEtlx).TotalMilliseconds:0}ms nettrace={nettraceBytes / 1024}KB events={log.EventCount}";
-                foreach (var (kind, b) in result)
-                {
-                    (kind == ProfileKind.Heap ? heapLoss : loss).AddTo(b, kind);
-                    loss.AddNamesTo(b);
-                    b.SetTime(window.StartTime, window.Duration);
-                    b.AddComment(timings);
-                    if (degraded)
-                        b.AddIssue(QualityIssueKind.NoRundown, "stopped at process exit without rundown; the end may be cut and some methods unnamed",
-                            degrades: true, "dotnet-pprof: WARNING ");
-                }
-                return ((IReadOnlyDictionary<ProfileKind, ProfileBuilder>)result, (IReadOnlyDictionary<ProfileKind, Exception>)errors);
-            }).ConfigureAwait(false);
+            // Timings make the cost of a profile visible to whoever reads it (the pprof header).
+            var timings =
+                $"dotnet-pprof timings: start={_startCost.TotalMilliseconds:0}ms record={window.Duration.TotalMilliseconds:0}ms " +
+                $"stop={tStopped.TotalMilliseconds:0}ms etlx={(tEtlx - tStopped).TotalMilliseconds:0}ms " +
+                $"convert={(tConverted - tEtlx).TotalMilliseconds:0}ms nettrace={nettraceBytes / 1024}KB events={log.EventCount}";
+            foreach (var (kind, b) in result)
+            {
+                (kind == ProfileKind.Heap ? heapLoss : loss).AddTo(b, kind);
+                loss.AddNamesTo(b);
+                b.SetTime(window.StartTime, window.Duration);
+                b.AddComment(timings);
+                if (degraded)
+                    b.AddIssue(QualityIssueKind.NoRundown, "stopped at process exit without rundown; the end may be cut and some methods unnamed",
+                        degrades: true, "dotnet-pprof: WARNING ");
+            }
+            return ((IReadOnlyDictionary<ProfileKind, ProfileBuilder>)result, (IReadOnlyDictionary<ProfileKind, Exception>)errors);
         }
         finally
         {
@@ -220,19 +225,20 @@ internal sealed class EventPipeRecording
     /// Ends the session and deletes its trace without converting it: no full GC (heap), no ETLX, no profile.
     /// Nothing happens when the recording is already stopped.
     /// </summary>
-    public async Task AbortAsync()
+    public void Abort()
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
         try
         {
-            try { await _session.StopAsync(CancellationToken.None).ConfigureAwait(false); }
-            catch (ServerNotAvailableException) { /* at process exit: the session ends with the process */ }
+            try { _session.Stop(); }
+            catch (Exception e) when (e is ServerNotAvailableException or TimeoutException) { /* at process exit: the session ends with the process */ }
         }
         finally
         {
             _session.Dispose();
-            if (!_copy.Completion.IsCompleted) await Task.WhenAny(_copy.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
-            await _file.DisposeAsync().ConfigureAwait(false);
+            _copy.WaitForEnd(TimeSpan.FromSeconds(2));
+            _copy.Dispose();
+            _file.Dispose();
             TryDelete(_nettrace);
         }
     }
