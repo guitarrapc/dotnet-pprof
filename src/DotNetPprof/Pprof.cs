@@ -161,7 +161,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private volatile int _exitThread; // the thread that ends the process, once it waits for the files
     // Set when the files are in place (or failed), before the messages about them.
     private readonly TaskCompletionSource<PprofResult> _files = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    // Set after those messages.
+    // Set after those messages, or when stderr did not take them in time.
     private readonly TaskCompletionSource<PprofResult> _reported = new(TaskCreationOptions.RunContinuationsAsynchronously);
     // Set last: what the callers of Stop wait for.
     private readonly TaskCompletionSource<PprofResult> _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -263,8 +263,11 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
             AppDomain.CurrentDomain.ProcessExit -= _onProcessExit;
         }
         _files.SetResult(result);
-        // After the release: a stderr that blocks (a full pipe) does not keep the profiler busy.
-        foreach (var output in result.Outputs) Report(output);
+        // After the release, and on a thread of their own: a stderr that blocks (a full pipe nobody reads) keeps neither
+        // the profiler busy nor a caller of Stop waiting, which may be a ProcessExit handler of the app.
+        var messages = result.Outputs.SelectMany(Messages).ToArray();
+        if (messages.Length > 0)
+            ProfilerThreads.Run("dotnet-pprof report", () => { foreach (var message in messages) Report(message); return true; }).Wait(MessageTimeout);
         _reported.SetResult(result);
         // When the process is ending, the caller waited for the same files as the exit, and is often Main: it would return
         // at the same moment as the exit goes on, and its result could become the exit code. So the exit goes first.
@@ -307,15 +310,16 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         return new PprofResult(outputs);
     }
 
-    private static void Report(PprofOutput output)
+    /// <summary>What stderr has to say about an output: nothing when it was written and is not degraded.</summary>
+    private static IEnumerable<string> Messages(PprofOutput output)
     {
         var kind = output.Kind.ToString().ToLowerInvariant();
-        if (output.Error is { } error) Report($"dotnet-pprof: could not write the {kind} profile to {output.Path}: {error.GetType().Name}: {error.Message}");
+        if (output.Error is { } error) yield return $"dotnet-pprof: could not write the {kind} profile to {output.Path}: {error.GetType().Name}: {error.Message}";
         if (output.StaleFileError is { } stale)
-            Report($"dotnet-pprof: {output.Path} is a file of an earlier recording, not of this one: it could not be deleted ({stale.GetType().Name}: {stale.Message})");
+            yield return $"dotnet-pprof: {output.Path} is a file of an earlier recording, not of this one: it could not be deleted ({stale.GetType().Name}: {stale.Message})";
         else if (output.Quality is { Level: QualityLevel.Degraded } quality)
-            Report($"dotnet-pprof: the {kind} profile {output.Path} is degraded: " +
-                string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
+            yield return $"dotnet-pprof: the {kind} profile {output.Path} is degraded: " +
+                string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message));
     }
 
     private static void Report(string message)

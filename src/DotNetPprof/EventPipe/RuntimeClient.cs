@@ -86,9 +86,10 @@ internal static class RuntimeClient
         payload.CopyTo(message, HeaderSize);
 
         var path = Port();
-        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        Socket? socket = null;
         try
         {
+            socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified); // fails without a free file descriptor
             socket.Connect(new UnixDomainSocketEndPoint(path));
             var stream = new NetworkStream(socket, ownsSocket: true);
             stream.Write(message);
@@ -104,7 +105,7 @@ internal static class RuntimeClient
         }
         catch (Exception e)
         {
-            socket.Dispose();
+            socket?.Dispose();
             if (e is SocketException or IOException) throw new ServerNotAvailableException($"The diagnostics port {path} did not answer: {e.Message}", e);
             throw;
         }
