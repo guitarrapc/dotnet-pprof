@@ -111,15 +111,20 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
     if go tool pprof -comments "$ended/out/allocs.pb.gz" | grep -q 'without rundown'; then fail "the recording was not stopped before the exit"; fi
     echo "ok: the files open and the exit code is $code"
   done
-  # The app's handler comes before the profiler's, registered before Pprof.Start or after: it does not wait for the files.
-  for way in handled-before handled-after; do
-    echo "== The app handles SIGTERM itself, $way (the recording goes on to its end)"
-    signalled TERM "$way"
-    ends 0
-    opens "$way"
-    if grep -q 'the recording ends here' "$work/signal.log"; then cat "$work/signal.log"; fail "the profiler did not leave the signal to the app"; fi
-    expect "$ended/out/cpu.pb.gz" 'Work\.AfterSignal'
-  done
+  echo "== The app handles SIGTERM itself, handler registered after Pprof.Start (the recording goes on to its end)"
+  signalled TERM handled-after
+  ends 0
+  opens handled-after
+  if grep -q 'the recording ends here' "$work/signal.log"; then cat "$work/signal.log"; fail "the profiler did not leave the signal to the app"; fi
+  expect "$ended/out/cpu.pb.gz" 'Work\.AfterSignal'
+  # .NET calls that handler after the profiler's, which cannot know that the signal will be cancelled.
+  echo "== The app handles SIGTERM itself, handler registered before Pprof.Start (the files first, then its shutdown)"
+  signalled TERM handled-before
+  ends 0
+  opens handled-before
+  grep -q 'the recording ends here' "$work/signal.log" || { cat "$work/signal.log"; fail "nothing says that the recording ended at the signal"; }
+  grep -q 'stopped by the app' "$work/signal.log" || { cat "$work/signal.log"; fail "the app did not shut down by itself"; }
+  echo "ok: the app shut down by itself and the files open"
   echo "== The app sees SIGINT, does not cancel it and returns from Main while the files are written"
   signalled INT not-cancelled
   ends 130
@@ -202,8 +207,8 @@ EOF
 ctrl_c plain "mutex.pb.gz"
 opens "Ctrl+C"
 echo "ok: Ctrl+C writes the files"
-ctrl_c handled-before "stopped by the app"
-opens "Ctrl+C (handled-before)"
+ctrl_c handled-after "stopped by the app"
+opens "Ctrl+C (handled-after)"
 expect "$ended/out/cpu.pb.gz" 'Work\.AfterSignal'
 if [ "$terminal_shell" = pwsh ]; then
   # Windows holds the second Ctrl+C back until the handler of the first returned: the files are written.

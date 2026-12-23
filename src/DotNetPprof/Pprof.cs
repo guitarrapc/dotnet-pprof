@@ -114,9 +114,10 @@ public static class Pprof
         try
         {
             recording.CodeDirectory = codeDirectory;
+            // Before the session: its wait for a signal comes before the session's own work on ProcessExit.
+            TerminationSignals.Watch();
             var session = new PprofSession(recording, targets);
             _current = session;
-            TerminationSignals.Watch();
             return session;
         }
         catch
@@ -147,8 +148,10 @@ public static class Pprof
 /// reported on stderr and in the <see cref="PprofResult"/> that Stop and StopAsync return: check it, not whether the
 /// file exists. Relative paths are made absolute at the start.
 /// <para>Ctrl+C (SIGINT) and SIGTERM end the recording and write the files too, and then end the process as they do
-/// without the profiler. An app that handles the signal itself (Console.CancelKeyPress, the generic host) and cancels it
-/// comes first: nothing is written then, and the recording goes on until the app stops it or exits.</para>
+/// without the profiler. An app that cancels the signal to shut down by itself (Console.CancelKeyPress, the generic host)
+/// keeps recording through its shutdown when its handler was registered after the first <see cref="Pprof.Start(PprofOptions)"/>.
+/// .NET calls a handler registered before it later: the recording ends at the signal and the files are written, then
+/// that handler runs. So start the profile first.</para>
 /// </remarks>
 public sealed class PprofSession : IDisposable, IAsyncDisposable
 {
@@ -185,8 +188,8 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// A signal is about to end the process, and no handler of the app cancelled it (<see cref="TerminationSignals"/>):
-    /// writes the files first.
+    /// A signal that no handler has cancelled so far (<see cref="TerminationSignals"/>): writes the files, because the
+    /// process may end after it.
     /// </summary>
     internal void OnSignal(PosixSignal signal)
     {
