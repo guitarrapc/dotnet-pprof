@@ -16,7 +16,7 @@
 #define MAX_FRAMES 1000
 #define STACK_BYTES 16384 // of a stack, copied at once
 #define RING_BYTES (16u << 20)
-#define LIST_NANOS 10000000 // between two lists of the threads
+#define LIST_NANOS 10000000 // between two lists of the threads, up to 5 times this when a list takes long
 #define QUIET_LOOKS 16
 
 enum {
@@ -238,12 +238,17 @@ static void *run(void *argument) {
     dpp_time_constraint_policy policy = { (uint32_t)from_ns(s->period_ns), (uint32_t)from_ns(200000), (uint32_t)from_ns(500000), 1 };
     thread_policy_set(self, DPP_THREAD_TIME_CONSTRAINT_POLICY, (int32_t *)&policy, DPP_COUNT(policy, int32_t));
 
-    uint64_t began = mach_absolute_time(), listed = 0;
+    uint64_t began = mach_absolute_time(), listed = 0, list_every = LIST_NANOS;
     uint32_t random = (uint32_t)began | 1;
     double average = 0;
     while (!atomic_load_explicit(&s->stop, memory_order_relaxed)) {
         uint64_t tick = mach_absolute_time();
-        if (listed == 0 || to_ns(tick - listed) >= LIST_NANOS) { list_threads(s, self, listed == 0); listed = tick; }
+        if (listed == 0 || to_ns(tick - listed) >= list_every) {
+            list_threads(s, self, listed == 0);
+            listed = tick;
+            uint64_t took = to_ns(mach_absolute_time() - tick); // at most about 1/100 of a core, but often enough to see new threads
+            list_every = took * 100 < LIST_NANOS ? LIST_NANOS : took * 100 > 5 * LIST_NANOS ? 5 * LIST_NANOS : took * 100;
+        }
         for (uint32_t i = 0; i < s->count; i++) {
             // A thread that did nothing for a while is looked at in one of 8 ticks, chosen at random: that a program has
             // hundreds of waiting threads must not cost much. When it wakes up it gets fewer samples at first, not wrong ones.
@@ -252,8 +257,10 @@ static void *run(void *argument) {
         }
         s->stats.ticks++;
         // The time to the next tick is random (exponential, at most 4 periods): so it says nothing about where in its work
-        // a thread is, whatever rhythm the work has. The period grows so that the ticks stay below 1/20 of a core.
-        average += ((double)to_ns(mach_absolute_time() - tick) - average) / 64;
+        // a thread is, whatever rhythm the work has. The period grows so that the ticks stay below 1/20 of a core. A tick
+        // that took much longer than usual was interrupted: that is not its cost.
+        double cost = (double)to_ns(mach_absolute_time() - tick), usual = 4 * average + 200000;
+        average += ((cost < usual ? cost : usual) - average) / 64;
         double period = s->period_ns; if (average * 20 > period) period = average * 20;
         random = next_random(random);
         double wait = period * -log_uniform(random); if (wait > 4 * period) wait = 4 * period;
