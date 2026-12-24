@@ -63,6 +63,7 @@ typedef struct {
     _Atomic int32_t hold_count;   // how often the thread was suspended before the loop's own time
     _Atomic uint64_t verdict;     // the hold that the watching thread took last and resumed
     _Atomic uint64_t verdict_time;
+    _Atomic uint64_t verdict_from; // the thread may have been suspended since: it was resumed while the loop was still in its call
     _Atomic uint64_t idle_until;  // mach time: the loop holds no thread before, so the watching thread may sleep as long
     uint64_t hold_number;
     uint32_t period_ns;
@@ -256,7 +257,7 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     atomic_store(&s->hold_since, start);
     atomic_store(&s->hold, word | PENDING);
     int suspended = thread_suspend(k->port) == 0, mine = 0;
-    uint64_t resumed_at = 0;
+    uint64_t resumed_at = 0, rescued_ns = 0;
     uint64_t stopped = mach_absolute_time();
     uint32_t frames = 0;
     if (!suspended) mine = atomic_compare_exchange_strong(&s->hold, &expected, 0);
@@ -283,11 +284,15 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
         // The watching thread took it and resumed the thread, because this one stood still.
         while ((atomic_load(&s->verdict) & ~3ull) != word) mach_wait_until(mach_absolute_time() + from_ns(20000));
         end = atomic_load(&s->verdict_time);
+        // Resumed while this thread was still in its call: the hold counts from the last moment at which the thread
+        // was seen to run, which is too long rather than too short.
+        uint64_t from = atomic_load(&s->verdict_from);
+        if (from < stopped) { rescued_ns = to_ns(end - from); stopped = end; }
         s->stats.rescued++;
         frames = 0;
     }
     if (!suspended) { s->stats.failed++; return; }
-    uint64_t held = end > stopped ? to_ns(end - stopped) : 0, wait = to_ns(stopped - start);
+    uint64_t held = rescued_ns != 0 ? rescued_ns : end > stopped ? to_ns(end - stopped) : 0, wait = stopped > start ? to_ns(stopped - start) : 0;
     s->stats.held_total_ns += held;
     if (held > s->stats.held_max_ns) s->stats.held_max_ns = held;
     if (wait > s->stats.wait_max_ns) s->stats.wait_max_ns = wait;
@@ -320,6 +325,7 @@ static void *watch(void *argument) {
     dpp_port self = pthread_mach_thread_np(pthread_self());
     real_time(self, WATCH_NANOS);
     atomic_store(&s->watcher_port, self);
+    uint64_t asked = 0, asked_at = 0; // the hold whose thread was not suspended at the last look
     while (!atomic_load_explicit(&s->watcher_stop, memory_order_relaxed)) {
         // Not while the loop sleeps: waking 1000 times a second cost 3.5 % of a core on an Intel Mac.
         uint64_t next = mach_absolute_time() + from_ns(WATCH_NANOS), idle = atomic_load(&s->idle_until);
@@ -335,9 +341,10 @@ static void *watch(void *argument) {
         // suspended now is resumed here (a resume would else do nothing, or end a suspension that is somebody else's).
         // The hold stays, and the next look asks again: the loop can wait in its call for long before the thread is
         // suspended (a 0.9 s hold was seen when the hold was given up at this point).
-        if ((hold & 3) != HELD && (!suspended_times(port, &count) || count <= before)) continue;
+        if ((hold & 3) != HELD && (!suspended_times(port, &count) || count <= before)) { asked = hold; asked_at = now; continue; }
         if (!atomic_compare_exchange_strong(&s->hold, &hold, 0)) continue; // the loop went on
         thread_resume(port);
+        atomic_store(&s->verdict_from, (hold & 3) != PENDING ? ~0ull : asked == hold ? asked_at : since);
         atomic_store(&s->verdict_time, mach_absolute_time());
         atomic_store(&s->verdict, hold & ~3ull);
     }
