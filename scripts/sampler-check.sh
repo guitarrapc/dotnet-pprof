@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Compares the cpu profile of samples/SamplerCheck with the CPU time the OS counted for each function.
 #   scripts/sampler-check.sh [runtime|auto|os] [scenario,...]
+# CHECK=1: fail when a profile that says Ok has a function of 100 ms or more outside 0.75 to 1.3 of its CPU time
+#          (an Ok must mean that; scenarios made of functions under a millisecond are not for this).
+# KEEP=1:  leave the profiles in the temporary directory and print it.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 sampler="${1:-auto}"
 out="$(mktemp -d)"
 dotnet build "$root/samples/SamplerCheck" -c Release --nologo -v q -o "$out/bin" >/dev/null
-dotnet "$out/bin/SamplerCheck.dll" "$out" --sampler "$sampler" ${2:+--scenario "$2"} | cut -c1-110
+dotnet "$out/bin/SamplerCheck.dll" "$out" --sampler "$sampler" ${2:+--scenario "$2"} | tee "$out/said.txt" | cut -c1-110
+bad=0
 for expected in "$out"/*.expected.txt; do
   name="$(basename "$expected" .expected.txt)"
   profile="$out/$name.cpu.pb.gz"
@@ -21,9 +25,15 @@ for expected in "$out"/*.expected.txt; do
       *) got="$(awk -v f="Work.$fn" '$NF == f { sub(/ms$/, "", $4); print $4; exit }' <<<"$top")" ;;
     esac
     awk -v f="$fn" -v r="$ref" -v g="${got:-0}" 'BEGIN { printf "%-24s %10.0f %10.0f %8s\n", f, r, g, (r >= 5 ? sprintf("%.2f", g / r) : "-") }'
+    if [ -n "${CHECK:-}" ] && [ "$fn" != "[process]" ] && grep -q "^$name: Ok" "$out/said.txt" &&
+       ! awk -v r="$ref" -v g="${got:-0}" 'BEGIN { exit !(r < 100 || (g >= 0.75 * r && g <= 1.3 * r)) }'; then
+      echo "FAIL: $name is Ok, but $fn has ${got:-0} ms in the profile for $ref ms of CPU time"
+      bad=1
+    fi
   done <"$expected"
   go tool pprof -comments "$profile" 2>/dev/null | grep '^dotnet-pprof cpu:' || true
   awk -v f="[cpu time without a sample]" '$NF == "sample]" { print "unsampled:", $4 }' <<<"$top"
   echo "top: $(awk 'f && NF { print $2, $NF; exit } /flat%/ { f = 1 }' <(go tool pprof -top -unit=ms "$profile" 2>/dev/null))"
 done
 [ -n "${KEEP:-}" ] && echo "kept: $out" || rm -rf "$out"
+exit "$bad"

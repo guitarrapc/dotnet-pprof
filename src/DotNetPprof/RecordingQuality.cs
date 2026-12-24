@@ -35,7 +35,7 @@ public enum QualityIssueKind
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
     /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows, macOS, a BenchmarkDotNet benchmark).
-    /// A function that runs for less than about a millisecond at a time can be misplaced. With
+    /// The share of a function is approximate where code runs for a few milliseconds or less at a time. With
     /// <see cref="QualityIssue.Degrades"/> the share of any function, the top entry included, can be far from the
     /// time it used: the CPU time that the OS counted for each thread could not be read for the recording, or it is a
     /// benchmark's. Without, the amounts of a cpu profile are the OS's CPU time.
@@ -108,22 +108,27 @@ public enum QualityIssueKind
 /// <summary>What a cpu or wall profile from the runtime's SampleProfiler says about itself (<see cref="QualityIssueKind.RuntimeSampler"/>).</summary>
 internal static class RuntimeSamplerNote
 {
-    // What cannot be corrected, on every OS (measured, .NET 10): of two functions of 0.2 and 0.6 ms called in turn,
-    // the first had 0 to 5 % of its CPU time in the profile; a P/Invoke of 0.03 % of a benchmark's time showed as 7 %.
+    // What cannot be corrected, on every OS (measured, .NET 10, profile over the function's own CPU time):
+    // - functions that run for 300 ms or more at a time: 0.94 to 1.09 (Linux, Windows; one thread or as many as cores).
+    // - work in pieces of 1.5 ms between waits: 0.64 to 1.10; a web API, 1 to 2 ms per function: 0.56 to 1.08;
+    //   async methods of 0.6 to 1.7 ms on the thread pool: 0.30 to 1.32 (Windows, desktop PC).
+    // - of two functions of 0.2 and 0.6 ms called in turn, the first had 0 to 6 % of its CPU time; a P/Invoke of
+    //   0.03 % of a benchmark's time showed as 7 %.
+    // - more busy threads than cores, pieces of 1.5 ms: 0.25 to 1.67.
     private const string ShortCode =
-        "The runtime stops a thread only at certain points of its code (safe points), so a function that runs for less than about a millisecond " +
-        "at a time can lose its time to its caller or to the code next to it, and a short call into native code (P/Invoke) can show " +
-        "many times its real share. Time such code itself before acting on it (or use the OS sampler: Linux, in the process itself, with perf_event allowed)";
+        "The share of a function is APPROXIMATE: the runtime stops a thread only at certain points of its code (safe points), so the time of code that runs for a few milliseconds or less " +
+        "at a time can be at the code next to it or at its caller. Measured: a function that runs for 300 ms or more at a time has 0.94 to 1.09 of its CPU time, " +
+        "work in pieces of 1 to 2 ms 0.3 to 1.3, a function under a millisecond can have none, and a short call into native code (P/Invoke) many times its share. " +
+        "Time such code itself before acting on it (or use the OS sampler: Linux, in the process itself, with perf_event allowed)";
 
     private const string Corrected =
         "cpu: the total and the time of each thread are the CPU time that the OS counted; which function a thread was in is what the .NET runtime's SampleProfiler sampled. " + ShortCode;
 
-    // Measured with three times as many busy threads as cores, each in three functions by turns of 1.5 ms:
-    // the functions at 0.7 to 0.9 of their CPU time, a call that only reads a clock at 17 to 22 % of the profile.
+    // Not a degradation of its own: how much of the CPU time was used that way did not tell right values from wrong
+    // ones (as many busy threads as logical cores: 15 to 20 % and right; a loaded web API: 12 to 14 % and off).
     private const string Contested =
-        "APPROXIMATE cpu: the threads waited for cores while they used {0:0} % of the CPU time, and then the .NET runtime's SampleProfiler finds a thread less often where it computes " +
-        "and more often where it can be stopped (a safe point, or the return from a native call, however short). " +
-        "The total and the time of each thread are the CPU time that the OS counted; within a thread, the share of a function can be off by a third, and a call that costs nothing can show. " + ShortCode;
+        " In this recording the threads waited for cores while they used {0:0} % of the CPU time: the runtime then finds a thread where it can be stopped more often than where it computes, " +
+        "and work in pieces of 1 to 2 ms was at 0.25 to 1.67 of its CPU time when measured.";
 
     // What was measured without the OS's CPU time (.NET 10): the idle finalizer thread (0 ms of CPU) as the top entry,
     // and three times as many busy threads as cores as 1.9 (Windows) to 3.5 (macOS, Linux) times the CPU time used.
@@ -135,7 +140,7 @@ internal static class RuntimeSamplerNote
     private const string Sparse =
         "APPROXIMATE cpu: the CPU time of the threads could be read only every {0:0} ms on average, not every {1} ms (reading it is slow on this OS or with this many threads, or the cores were busy). " +
         "The total and the time of each thread are the CPU time that the OS counted, and a function that runs for a long time has its own; " +
-        "work in pieces of a few milliseconds between waits can be at half of its CPU time, and a native call that blocks can show with CPU time it did not use. " + ShortCode;
+        "work in pieces of a few milliseconds between waits was at 0.44 to 0.94 of its CPU time when measured, and a native call that blocks at 13 to 27 % of the profile for 1 % of the CPU time. " + ShortCode;
 
     private const string Wall =
         "wall: sampled by the .NET runtime's SampleProfiler. " + ShortCode;
@@ -165,11 +170,11 @@ internal static class RuntimeSamplerNote
             $"and for {share * 100:0} % of the CPU time of the threads it sampled it has no sample that could take it (work in bursts shorter than its 1 ms between samples, or in native code under a wait)"));
 
     /// <summary>
-    /// The threads waited for cores for a good part of their time: the CPU time of each is right, where in the thread
-    /// it was used is less so for this share of it.
+    /// As <see cref="AddCorrected"/>, for a recording whose threads waited for cores for a good part of their time:
+    /// it says so, with what was measured in that state.
     /// </summary>
     public static void AddContested(Proto.ProfileBuilder profile, double share) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Contested, share * 100), degrades: true);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + string.Format(CultureInfo.InvariantCulture, Contested, share * 100), degrades: false);
 
     /// <summary>The CPU time of the threads was read too seldom to follow threads that work in short pieces.</summary>
     public static void AddSparse(Proto.ProfileBuilder profile, double everyMs) =>

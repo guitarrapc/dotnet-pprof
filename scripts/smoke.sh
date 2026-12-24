@@ -366,7 +366,7 @@ if [ "$(uname -s)" = Linux ]; then
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf" --cpu-only --no-block >/dev/null
       go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler, because" \
         || fail "jit cpu without perf_event: no fallback note: $(go tool pprof -comments "$work/check-noperf/cpu.pb.gz")"
-      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "a function that runs for less than about a millisecond" \
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "The share of a function is APPROXIMATE" \
         || fail "jit cpu without perf_event: nothing says what the runtime's sampler cannot place"
       echo "ok: without perf_event the jit cpu profile falls back and says so"
       # Its amounts are the CPU time that the OS counted for each thread, as with the OS sampler.
@@ -485,5 +485,10 @@ echo "ok: the app's own msdia140.dll is kept, TraceEvent's files are not copied"
 dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/keep" -p:DotNetPprofKeepTraceEventNative=true --nologo -v q
 [ -f "$pkg/keep/amd64/msdia140.dll" ] || fail "DotNetPprofKeepTraceEventNative=true does not keep TraceEvent's files"
 echo "ok: DotNetPprofKeepTraceEventNative=true keeps them"
+
+# The cpu profile of the runtime's sampler, with the CPU time the OS counted per thread: a profile that says Ok has
+# each function at its own CPU time, on every OS (one that says Degraded is not held to it).
+CHECK=1 "$root/scripts/sampler-check.sh" runtime ordinary,idle || fail "a cpu profile of the runtime's sampler says Ok and is off"
+echo "ok: an Ok cpu profile of the runtime's sampler has each function at its CPU time"
 
 echo "All smoke checks passed on $(uname -s) $(uname -m)"

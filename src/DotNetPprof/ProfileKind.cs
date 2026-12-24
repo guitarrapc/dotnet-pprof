@@ -48,7 +48,7 @@ public enum CpuSampler
     /// <summary>
     /// The .NET runtime's SampleProfiler (EventPipe) for where each thread was, with source lines, and the CPU time
     /// that the OS counted for the thread for how much it used. Totals and functions that run for milliseconds are
-    /// right; a function that runs for less than about a millisecond at a time can be misplaced, and native code has
+    /// right; the share of a function is approximate where code runs for a few milliseconds or less at a time, and native code has
     /// no frames of its own (<see cref="QualityIssueKind.RuntimeSampler"/>). JIT only.
     /// </summary>
     Runtime,

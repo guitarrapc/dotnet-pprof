@@ -185,10 +185,10 @@ internal static class CpuTimeShares
     //
     // When the threads wait for cores, the samples themselves are no longer spread like the CPU time: the runtime
     // needs longer to stop all threads, and a thread goes on until the next place where it can be held, a safe point
-    // or its return from a native call, however short the call. Measured with three times as many busy threads as
-    // cores, each in three functions by turns of 1.5 ms: the functions at 0.7 to 0.9 of their CPU time, and the call
-    // that reads a clock between them at 17 to 22 % of the profile. How much CPU time was used that way is
-    // "contested": the CPU time of a thread that got clearly less of it than its samples stand for.
+    // or its return from a native call, however short the call. Measured with more busy threads than cores, each in
+    // functions by turns of 1.5 ms: 0.25 to 1.67 of their CPU time. How much CPU time was used that way is
+    // "contested": the CPU time of a thread that got less than half of what its samples stand for. The profile says
+    // it; it does not tell a right profile from a wrong one (measured), so nothing is decided by it.
     private static double Give(ReadOnlySpan<Sample> samples, double[] nanos, int first, int end, double cpu, double span, bool shortOfCores, ref double contested)
     {
         double managed = 0, other = 0, waits = 0;

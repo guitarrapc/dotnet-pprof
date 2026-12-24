@@ -184,10 +184,10 @@ internal static class ProfileConverter
             RuntimeSamplerNote.AddUncorrected(b, uncorrected / total);
         else if (total > 0 && unplaced > UnplacedLimit * total)
             RuntimeSamplerNote.AddUnplaced(b, unplaced / total);
-        else if (total > 0 && contested > ContestedLimit * total)
-            RuntimeSamplerNote.AddContested(b, contested / total);
         else if (cpu.Ticks.Count > 1 && Stopwatch.GetElapsedTime(cpu.Ticks[0], cpu.Ticks[^1]).TotalMilliseconds / (cpu.Ticks.Count - 1) is var every && every > SparseLimit * EventPipe.ThreadCpuLog.IntervalMs)
             RuntimeSamplerNote.AddSparse(b, every);
+        else if (total > 0 && contested > ContestedLimit * total)
+            RuntimeSamplerNote.AddContested(b, contested / total); // said, and not a degradation of its own
         else
             RuntimeSamplerNote.AddCorrected(b);
         return b;
@@ -213,8 +213,8 @@ internal static class ProfileConverter
     private const double UnplacedLimit = 0.10;
 
     /// <summary>
-    /// The share of a cpu profile that may be CPU time of threads that waited for cores much of the time: there the
-    /// samples are not spread over a thread's code as its CPU time is.
+    /// From this share of a cpu profile on, the profile says that it is CPU time of threads that waited for cores much
+    /// of the time: there the samples are not spread over a thread's code as its CPU time is.
     /// </summary>
     private const double ContestedLimit = 0.10;
 

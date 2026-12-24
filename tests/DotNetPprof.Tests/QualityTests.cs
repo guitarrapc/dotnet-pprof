@@ -89,7 +89,7 @@ public sealed class QualityTests : IDisposable
         var issue = Assert.Single(output.Quality!.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
         Assert.False(issue.Degrades);
         Assert.StartsWith($"{kind}: ", issue.Message);
-        Assert.Contains("a function that runs for less than about a millisecond", issue.Message);
+        Assert.Contains("The share of a function is APPROXIMATE", issue.Message);
         Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);
     }
 
@@ -172,7 +172,7 @@ public sealed class QualityTests : IDisposable
         // The reason once for both, not once per benchmark.
         var reason = Assert.Single(diagnoser.DegradedLines());
         Assert.StartsWith("2 profiles are degraded (marked above): APPROXIMATE for a benchmark: ", reason);
-        Assert.Contains("a short call into native code (P/Invoke) can show many times its real share", reason);
+        Assert.Contains("a short call into native code (P/Invoke) many times its share", reason);
         Assert.Contains(reason, text);
     }
 
