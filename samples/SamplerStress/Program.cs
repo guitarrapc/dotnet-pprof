@@ -256,8 +256,11 @@ static unsafe partial class Stress
     {
         var still = workers.Where(w => w.LastChange != 0 && Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10).ToList();
         Console.WriteLine($"DIAGNOSE ({sampler}): {still.Count} of {workers.Count} workers without a step for 10 s: {string.Join(' ', still.GroupBy(w => w.Name).Select(g => $"{g.Key}:{g.Count()}"))}");
+        var at = workers.ToDictionary(w => w, w => Interlocked.Read(ref w.Steps));
         for (var round = 0; round < 3; round++)
         {
+            if (round > 0) Console.WriteLine($"DIAGNOSE round {round}: moved in the last 3 s, by kind: {string.Join(' ', workers.GroupBy(w => w.Name).Select(g => $"{g.Key}:{g.Count(w => Interlocked.Read(ref w.Steps) != at[w])}/{g.Count()}"))}");
+            foreach (var w in workers) at[w] = Interlocked.Read(ref w.Steps);
             foreach (var w in still.Take(12))
             {
                 var handle = WindowsInterop.OpenThread(0x0002 | 0x0040 | 0x0800, 0, w.Tid); // suspend/resume, query
@@ -328,14 +331,18 @@ static unsafe partial class Stress
                     continue;
                 }
                 using var source = new WindowsCpuSource(long.Parse(sampler) * 1_000_000) { IncompleteHook = Where };
+                var began = Stopwatch.GetTimestamp();
                 source.Start();
+                if (Stopwatch.GetElapsedTime(began).TotalSeconds > 2) Console.WriteLine($"DIAGNOSE: the start of recording {recordings} took {Stopwatch.GetElapsedTime(began).TotalSeconds:0.0} s");
                 source.OpenWindow(Stopwatch.GetTimestamp());
                 // Short recordings and long ones: the start and the stop are part of the test.
                 if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                 frozen = Check(workers);
                 if (frozen != "") { var now = source.Statistics; Console.WriteLine($"DIAGNOSE: this recording: {now.Ticks} ticks, {now.Samples} samples, failed {now.Failed}, rescued {now.Rescued}, exact {now.Exact}"); Diagnose(workers, sampler); }
                 source.CloseWindow(Stopwatch.GetTimestamp());
+                began = Stopwatch.GetTimestamp();
                 var set = source.Stop();
+                if (Stopwatch.GetElapsedTime(began).TotalSeconds > 2) Console.WriteLine($"DIAGNOSE: the stop of recording {recordings} took {Stopwatch.GetElapsedTime(began).TotalSeconds:0.0} s");
                 var s = source.Statistics;
                 totals.Ticks += s.Ticks; totals.Samples += s.Samples; totals.Lost += s.Lost; totals.Failed += s.Failed; totals.Rescued += s.Rescued;
                 totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy; totals.Woken += s.Woken;
@@ -391,16 +398,23 @@ static unsafe partial class Stress
         return workers.Select((w, i) => (w.Name, Rate: (Interlocked.Read(ref w.Steps) - before[i]) / clock.Elapsed.TotalSeconds)).GroupBy(x => x.Name).ToDictionary(g => g.Key, g => g.Sum(x => x.Rate));
     }
 
+    private static long s_lastCheck;
+
     private static string Check(List<Worker> workers)
     {
         var now = Stopwatch.GetTimestamp();
+        var frozen = "";
+        var moved = 0;
         foreach (var w in workers)
         {
             var steps = Interlocked.Read(ref w.Steps);
-            if (steps != w.LastSteps || w.LastChange == 0) (w.LastSteps, w.LastChange) = (steps, now);
-            else if (Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10) return w.Name;
+            if (steps != w.LastSteps || w.LastChange == 0) { (w.LastSteps, w.LastChange) = (steps, now); moved++; }
+            else if (frozen == "" && Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10) frozen = w.Name;
         }
-        return "";
+        var gap = s_lastCheck == 0 ? 0 : Stopwatch.GetElapsedTime(s_lastCheck, now).TotalSeconds;
+        if (frozen != "" || gap > 5) Console.WriteLine($"DIAGNOSE: {gap:0.0} s since the last check, {moved} of {workers.Count} workers have moved since then; frozen: '{frozen}'");
+        s_lastCheck = now;
+        return frozen;
     }
 
     private static readonly Dictionary<string, int> s_where = [];
