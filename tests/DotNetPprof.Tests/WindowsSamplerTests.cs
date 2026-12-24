@@ -216,9 +216,7 @@ public partial class WindowsSamplerTests
         var used = (process.TotalProcessorTime - before).TotalMilliseconds;
         source.CloseWindow(Stopwatch.GetTimestamp());
         var total = source.Stop().Stacks.Sum(s => s.Value) / 1e6;
-        // Less the sampler's own threads, whose loop may use a quarter of a core while one is idle; the OS counts steps of
-        // 15.6 ms. Without the threads that ended before a sample, next to nothing would be left.
-        Assert.InRange(total, used * 0.6 - 50, used * 1.1 + 50);
+        Assert.InRange(total, used * 0.75 - 50, used * 1.1 + 50); // less the sampler's own threads; the OS counts steps of 15.6 ms
     }
 
     [Fact]

@@ -339,7 +339,7 @@ static unsafe partial class Stress
                 // Short recordings and long ones: the start and the stop are part of the test.
                 if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                 frozen = Check(workers);
-                if (frozen != "") { var now = source.Statistics; Console.WriteLine($"DIAGNOSE: this recording: {now.Ticks} ticks, {now.Samples} samples, failed {now.Failed}, rescued {now.Rescued}, exact {now.Exact}"); Diagnose(workers, sampler); }
+                if (frozen != "") { var now = source.Statistics; Console.WriteLine($"DIAGNOSE: this recording: {now.Ticks} ticks, {now.Samples} samples, failed {now.Failed}, rescued {now.Rescued}"); Diagnose(workers, sampler); }
                 source.CloseWindow(Stopwatch.GetTimestamp());
                 began = Stopwatch.GetTimestamp();
                 var set = source.Stop();
@@ -630,7 +630,7 @@ static partial class Exits
 /// number for every part of the work; a sampler in step with the waits of the app does not.
 /// "sleep": the wait is a timer (Thread.Sleep). "event": another thread wakes them, at moments of its own.
 /// "idle": they wait for a second, so the app does next to nothing: what does the sampler cost then?
-/// "busy" as a fourth argument: every core has a thread that never waits, so that the sampler does not spin.
+/// "busy" as a fourth argument: every core has a thread that never waits.
 /// </summary>
 static unsafe class Phase
 {
@@ -702,8 +702,8 @@ static unsafe class Phase
         var bursts = workers.Sum(w => Volatile.Read(ref w.Count));
         // The first 100 us are not counted: a thread is seen only some ten microseconds after it has started.
         var mean = bins.Skip(2).Average();
-        Console.WriteLine($"{wait}{(busy ? ", every core busy" : "")}: {statistics.Ticks} looks, {statistics.Exact} of them at moments of their own, {statistics.Samples} samples, " +
-            $"{statistics.Woken} left out as just woken, a timer takes {statistics.Clock / 10.0:0} us, {bursts} times at work, {outside} samples outside the work; the process used {cpu.TotalMilliseconds:0} ms of CPU time in {seconds} s");
+        Console.WriteLine($"{wait}{(busy ? ", every core busy" : "")}: {statistics.Ticks} looks, {statistics.Samples} samples, " +
+            $"{statistics.Woken} left out as just woken, {bursts} times at work, {outside} samples outside the work; the process used {cpu.TotalMilliseconds:0} ms of CPU time in {seconds} s");
         Console.WriteLine("microseconds since the thread woke: looks that saw it there, and against the mean (1.00 everywhere: no bias)");
         for (var i = 0; i < bins.Length; i++)
             Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
