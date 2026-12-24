@@ -49,4 +49,6 @@ jobs:
       - name: OS sampler (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        run: ./scripts/sampler-check.sh os
+        run: |
+          sudo sysctl -q kernel.perf_event_paranoid=1
+          ./scripts/sampler-check.sh os
