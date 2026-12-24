@@ -752,6 +752,8 @@ static unsafe class Long
             lines.Add((clock.Elapsed.TotalSeconds, process.HandleCount, process.PrivateMemorySize64 / 1048576.0));
             Console.WriteLine($"{(sampler ? "recording" : "no sampler")}, after {lines[^1].Seconds,5:0} s: {Interlocked.Read(ref started),7} threads have ended, handles {lines[^1].Handles}, private {lines[^1].Private:0.0} MB, GC heap {GC.GetTotalMemory(false) / 1048576.0:0.0} MB, the sampler holds {source?.Held}");
         }
+        // The handles of the process say little: the runtime closes those of its own ended threads when it likes.
+        var held = source?.Held ?? default;
         source?.CloseWindow(Stopwatch.GetTimestamp());
         var samples = source?.Stop().Samples;
         Volatile.Write(ref stop, true);
@@ -760,6 +762,8 @@ static unsafe class Long
         var from = lines[lines.Count / 4];
         var grown = lines[^1].Handles - from.Handles;
         Console.WriteLine($"{samples} samples; handles grew by {grown} from {from.Seconds:0} s to the end, private memory by {lines[^1].Private - from.Private:0.0} MB");
-        return grown > 100 ? 3 : 0;
+        if (held.Listed + held.Retiring <= 200) return 0;
+        Console.WriteLine($"WRONG: the sampler holds the handles of {held.Listed} + {held.Retiring} threads, of which some 20 are alive");
+        return 3;
     }
 }
