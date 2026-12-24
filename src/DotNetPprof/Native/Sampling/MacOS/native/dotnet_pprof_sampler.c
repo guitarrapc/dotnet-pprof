@@ -243,7 +243,9 @@ static void *run(void *argument) {
 
     uint64_t began = mach_absolute_time(), listed = 0, list_every = LIST_NANOS;
     uint32_t random = (uint32_t)began | 1;
-    double average = 0;
+    double average = 0; // the CPU time of a tick
+    dpp_thread_extended_info info; uint64_t cpu, own = 0;
+    if (look(self, &info, &cpu)) own = cpu;
     while (!atomic_load_explicit(&s->stop, memory_order_relaxed)) {
         uint64_t tick = mach_absolute_time();
         if (listed == 0 || to_ns(tick - listed) >= list_every) {
@@ -260,17 +262,18 @@ static void *run(void *argument) {
         }
         s->stats.ticks++;
         // The time to the next tick is random (exponential, at most 4 periods): so it says nothing about where in its work
-        // a thread is, whatever rhythm the work has. The period grows so that the ticks stay below 1/20 of a core. A tick
-        // that took much longer than usual was interrupted: that is not its cost.
-        double cost = (double)to_ns(mach_absolute_time() - tick), usual = 4 * average + 200000;
-        average += ((cost < usual ? cost : usual) - average) / 64;
+        // a thread is, whatever rhythm the work has. The period grows so that the ticks take about 1/20 of a core: this
+        // thread's own CPU time counts, not how long the tick took, because it can be interrupted.
+        if (look(self, &info, &cpu)) {
+            average += ((double)(cpu - own) - average) / (s->stats.ticks < 64 ? (double)s->stats.ticks : 64);
+            own = cpu;
+        }
         double period = s->period_ns; if (average * 20 > period) period = average * 20;
         random = next_random(random);
         double wait = period * -log_uniform(random); if (wait > 4 * period) wait = 4 * period;
         uint64_t next = tick + from_ns((uint64_t)wait);
         if (next > mach_absolute_time()) mach_wait_until(next);
     }
-    dpp_thread_extended_info info; uint64_t cpu;
     for (uint32_t i = 0; i < s->count; i++) { // the last CPU times
         known_t *k = &s->known[i];
         if (look(k->port, &info, &cpu)) {
