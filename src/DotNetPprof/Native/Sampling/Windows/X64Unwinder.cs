@@ -314,6 +314,7 @@ internal sealed unsafe class X64Unwinder
     {
         if (leaf && Prolog(r, pc, region)) return true;
         // A stub of the runtime (a call through an interface or a delegate): it jumps on, with nothing on the stack.
+        if (leaf && IsTailJump(pc) && Load(r[Rsp], out var jumper) && AfterCall(jumper)) return Pop(r, Rip);
         if (leaf && IsStub(pc, region) && Load(r[Rsp], out var direct) && AfterCall(direct)) return Pop(r, Rip);
         if (!_generated.TryGetValue(pc, out var frame))
         {
@@ -429,6 +430,13 @@ internal sealed unsafe class X64Unwinder
             }
         }
         return null;
+    }
+
+    /// <summary>The jump of a tail call, right after the frame was freed.</summary>
+    private static bool IsTailJump(ulong pc)
+    {
+        Span<byte> code = stackalloc byte[5];
+        return TryRead(pc - 4, code) && code[4] is 0xE9 or 0xEB && (code[..3] is [0x48, 0x83, 0xC4] || code[3] is >= 0x58 and <= 0x5F);
     }
 
     private bool IsStub(ulong pc, Region region)

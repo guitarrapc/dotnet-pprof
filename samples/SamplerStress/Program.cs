@@ -175,6 +175,7 @@ static unsafe partial class Checks
         var reference = new X64Unwinder();
         long same = 0, longer = 0, different = 0, leafOnly = 0;
         var examples = new Dictionary<string, int>();
+        var dumps = new List<(string Key, string Text)>();
         var mine = new ulong[1024];
         void Compare(NativeRecord* record)
         {
@@ -202,6 +203,8 @@ static unsafe partial class Checks
             var shape = table == null ? "no table" : Convert.ToHexString(new ReadOnlySpan<byte>((void*)(its + table[2]), 16)) + $" at +{at - its - table[0]:x} of {table[1] - table[0]:x}";
             var key = $"{(n == count ? "stops" : "wrong")} above frame {(n == 1 ? "0" : "1+")}: code {Convert.ToHexString(bytes, 0, 8)} | {Convert.ToHexString(bytes, 8, 16)} | {shape}";
             examples[key] = examples.GetValueOrDefault(key) + 1;
+            if (examples[key] == 1 && dumps.Count < 60 && table != null)
+                dumps.Add((key, $"DUMP {key} at {at:x} method {its + table[0]:x} rsp {registers[4]:x} rbp {registers[5]:x} {Convert.ToHexString(new ReadOnlySpan<byte>((void*)(its + table[0]), (int)Math.Min(table[1] - table[0], 9000)))}"));
         }
         Thread.Sleep(2000);
         using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Compare })
@@ -217,6 +220,7 @@ static unsafe partial class Checks
         var all = Math.Max(1, same + longer + different);
         Console.WriteLine($"{all} stacks: {100.0 * same / all:0.00} % the same, {100.0 * longer / all:0.00} % stop too early, {100.0 * different / all:0.00} % have a wrong caller ({leafOnly} right above the leaf)");
         foreach (var (what, n) in examples.OrderByDescending(e => e.Value).Take(25)) Console.WriteLine($"  {n,6} {what}");
+        foreach (var (key, text) in dumps.OrderByDescending(d => examples[d.Key]).Take(6)) Console.WriteLine(text);
         return 0;
     }
 
