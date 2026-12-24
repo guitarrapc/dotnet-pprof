@@ -28,6 +28,7 @@ internal sealed class ThreadCpuLog : IDisposable
     private readonly List<long> _ticks = [];
     private readonly Dictionary<int, ThreadCpu> _threads = [];
     private readonly Dictionary<int, long> _now = [];
+    private readonly HashSet<int> _sessionThreads = [];
     private readonly ManualResetEventSlim _stop = new();
     private readonly Lock _gate = new();
     private Thread? _reader;
@@ -60,8 +61,17 @@ internal sealed class ThreadCpuLog : IDisposable
     /// <summary>Tests only: as on an OS where the CPU time of a thread cannot be read.</summary>
     internal static bool TestUnavailable;
 
-    /// <summary>Starts reading the threads of the process, or null where the OS has no way that we know.</summary>
-    public static ThreadCpuLog? Start(int pid)
+    /// <summary>
+    /// The threads that appeared between <see cref="Prepare"/> and <see cref="Begin"/>, while the runtime started its
+    /// session: its own threads that take and write the samples are among them.
+    /// </summary>
+    public IReadOnlySet<int> SessionThreads => _sessionThreads;
+
+    /// <summary>
+    /// A first look at the threads of the process, before the runtime's session starts, or null where the OS has no
+    /// way that we know to read a thread's CPU time. Nothing is read in between until <see cref="Begin"/>.
+    /// </summary>
+    public static ThreadCpuLog? Prepare(int pid)
     {
         if (TestUnavailable) return null;
         IThreadCpuSource? source = null;
@@ -75,12 +85,25 @@ internal sealed class ThreadCpuLog : IDisposable
         if (source is null) return null;
         var log = new ThreadCpuLog(source);
         log.Read(Stopwatch.GetTimestamp());
+        return log;
+    }
+
+    /// <summary>The runtime's session runs: the readings begin.</summary>
+    public void Begin()
+    {
+        HashSet<int> before;
+        lock (_gate) before = [.. _threads.Keys];
+        Read(Stopwatch.GetTimestamp());
+        lock (_gate)
+        {
+            if (_ticks.Count >= 2) // both readings worked
+                foreach (var tid in _threads.Keys) if (!before.Contains(tid)) _sessionThreads.Add(tid);
+        }
         // Above the app's threads: with more busy threads than cores, which is when the readings matter most, a
         // reader of normal priority waits for a core like the others, and the readings come many intervals apart.
-        log._reader = new Thread(log.Loop) { IsBackground = true, Name = "dotnet-pprof cpu time", Priority = ThreadPriority.Highest };
-        try { log._reader.UnsafeStart(); }
-        catch (OutOfMemoryException) { log._reader = null; } // no thread to be had: the readings at the start and the end remain
-        return log;
+        _reader = new Thread(Loop) { IsBackground = true, Name = "dotnet-pprof cpu time", Priority = ThreadPriority.Highest };
+        try { _reader.UnsafeStart(); }
+        catch (OutOfMemoryException) { _reader = null; } // no thread to be had: the readings at the start and the end remain
     }
 
     private void Loop()
@@ -129,6 +152,7 @@ internal sealed class ThreadCpuLog : IDisposable
             // A thread is named a moment after it starts, so the name from its first reading can be the process's.
             foreach (var (tid, thread) in _threads)
                 if (thread.Values[^1].Nanos != Gone && _source.Name(tid) is { } name) thread.Name = name;
+            _source.Finish(_threads);
         }
         _source.Dispose();
     }
@@ -184,6 +208,9 @@ internal interface IThreadCpuSource : IDisposable
 
     /// <summary>The name of a thread that the last reading had, where the OS knows one.</summary>
     string? Name(int tid);
+
+    /// <summary>After the last reading: the values that could only be put into nanoseconds now.</summary>
+    void Finish(IReadOnlyDictionary<int, ThreadCpu> threads) { }
 }
 
 /// <summary>/proc/&lt;pid&gt;/task/&lt;tid&gt;/schedstat: the nanoseconds the scheduler had the thread on a CPU.</summary>
@@ -219,35 +246,125 @@ internal sealed class LinuxThreadCpu(int pid) : IThreadCpuSource
 }
 
 /// <summary>
-/// GetThreadTimes on a handle per thread. The handles are kept, so a thread that ended still has its last value (and
-/// its id is not given to another thread); which threads there are is asked every 100 ms only, which is the costly part.
+/// QueryThreadCycleTime on a handle per thread. GetThreadTimes moves in steps of 15.6 ms, which is most of the time
+/// between two readings: a thread that works for 2 ms had 0 or 15.6 ms there. The cycles are exact; what a cycle is in
+/// nanoseconds comes at the end from the process's own totals (the sum of GetThreadTimes over the sum of the cycles).
+/// The handles are kept, so a thread that ended still has its last value, and its id is not given to another thread.
+/// Which threads there are comes from a snapshot of this one process (PssCaptureSnapshot: 0.3 to 0.5 ms; listing them
+/// with Process.Threads walks every process of the machine and took 18.6 ms on a desktop PC).
 /// </summary>
-internal sealed partial class WindowsThreadCpu(int pid) : IThreadCpuSource
+internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
 {
     private const uint ThreadQueryLimitedInformation = 0x0800;
+    private const uint ProcessQueryInformation = 0x0400, ProcessVmRead = 0x0010;
+    private const uint PssCaptureThreads = 0x80;
+    private const int PssWalkThreads = 3;
+    private const int ThreadEntrySize = 120, ThreadEntryThreadId = 20; // PSS_THREAD_ENTRY, 64-bit
     private static readonly TimeSpan ListEvery = TimeSpan.FromMilliseconds(100);
+    // Below this much CPU time, the 15.6 ms steps of the totals are too much of them.
+    private static readonly TimeSpan EnoughToScale = TimeSpan.FromMilliseconds(500);
 
+    private readonly int _pid;
+    private readonly nint _process;
     private readonly Dictionary<int, nint> _handles = [];
+    private readonly Dictionary<int, (long Cycles, long Nanos)> _first = [];
     private long _listed;
+    private int _readings;
 
-    public void Read(Dictionary<int, long> nanos)
+    public WindowsThreadCpu(int pid)
     {
-        if (_listed == 0 || Stopwatch.GetElapsedTime(_listed) >= ListEvery)
+        _pid = pid;
+        _process = OpenProcess(ProcessQueryInformation | ProcessVmRead, 0, (uint)pid);
+    }
+
+    public void Read(Dictionary<int, long> cycles)
+    {
+        // The first readings are the ones that tell which threads the runtime started for its session.
+        if (_readings++ < 3 || Stopwatch.GetElapsedTime(_listed) >= ListEvery)
         {
             _listed = Stopwatch.GetTimestamp();
-            using var process = Process.GetProcessById(pid);
-            foreach (ProcessThread thread in process.Threads)
+            if (!ListFromSnapshot())
             {
-                if (_handles.ContainsKey(thread.Id)) continue;
-                var handle = OpenThread(ThreadQueryLimitedInformation, 0, (uint)thread.Id);
-                if (handle != 0) _handles[thread.Id] = handle;
+                using var process = Process.GetProcessById(_pid);
+                foreach (ProcessThread thread in process.Threads) Open(thread.Id);
             }
         }
         foreach (var (tid, handle) in _handles)
-            if (GetThreadTimes(handle, out _, out _, out var kernel, out var user) != 0) nanos[tid] = (kernel + user) * 100;
+            if (QueryThreadCycleTime(handle, out var c) != 0) cycles[tid] = (long)c;
     }
 
-    public unsafe string? Name(int tid)
+    private bool ListFromSnapshot()
+    {
+        if (_process == 0 || nint.Size != 8) return false;
+        try
+        {
+            if (PssCaptureSnapshot(_process, PssCaptureThreads, 0, out var snapshot) != 0) return false;
+            try
+            {
+                if (PssWalkMarkerCreate(0, out var marker) != 0) return false;
+                try
+                {
+                    var entry = stackalloc byte[ThreadEntrySize];
+                    var any = false;
+                    while (PssWalkSnapshot(snapshot, PssWalkThreads, marker, entry, ThreadEntrySize) == 0)
+                    {
+                        Open(*(int*)(entry + ThreadEntryThreadId));
+                        any = true;
+                    }
+                    return any;
+                }
+                finally { PssWalkMarkerFree(marker); }
+            }
+            finally { PssFreeSnapshot(GetCurrentProcess(), snapshot); }
+        }
+        catch (EntryPointNotFoundException) { return false; } // before Windows 8.1
+    }
+
+    private void Open(int tid)
+    {
+        if (_handles.ContainsKey(tid)) return;
+        var handle = OpenThread(ThreadQueryLimitedInformation, 0, (uint)tid);
+        if (handle == 0) return;
+        _handles[tid] = handle;
+        if (QueryThreadCycleTime(handle, out var cycles) != 0 && GetThreadTimes(handle, out _, out _, out var kernel, out var user) != 0)
+            _first[tid] = ((long)cycles, (kernel + user) * 100);
+    }
+
+    public void Finish(IReadOnlyDictionary<int, ThreadCpu> threads)
+    {
+        // Nanoseconds per cycle, from everything the threads used since each was first seen.
+        double cycles = 0, nanos = 0;
+        foreach (var (tid, handle) in _handles)
+        {
+            if (!_first.TryGetValue(tid, out var first)) continue;
+            if (QueryThreadCycleTime(handle, out var c) == 0 || GetThreadTimes(handle, out _, out _, out var kernel, out var user) == 0) continue;
+            cycles += (long)c - first.Cycles;
+            nanos += (kernel + user) * 100 - first.Nanos;
+        }
+        var perCycle = cycles > 0 && nanos >= EnoughToScale.TotalNanoseconds ? nanos / cycles : Calibrate();
+        foreach (var thread in threads.Values)
+            for (var i = 0; i < thread.Values.Count; i++)
+                if (thread.Values[i].Nanos != ThreadCpuLog.Gone)
+                    thread.Values[i] = (thread.Values[i].Reading, (long)(thread.Values[i].Nanos * perCycle));
+    }
+
+    // For a process that used too little CPU to tell: the cycles of this thread while it spins for a known time. The
+    // fewest nanoseconds per cycle of several short spins is the one that nothing interrupted.
+    private static double Calibrate()
+    {
+        double most = 0;
+        for (var round = 0; round < 8; round++)
+        {
+            QueryThreadCycleTime(GetCurrentThread(), out var c0);
+            var start = Stopwatch.GetTimestamp();
+            while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < 1) { }
+            QueryThreadCycleTime(GetCurrentThread(), out var c1);
+            most = Math.Max(most, (c1 - c0) / Stopwatch.GetElapsedTime(start).TotalNanoseconds);
+        }
+        return most > 0 ? 1 / most : 0;
+    }
+
+    public string? Name(int tid)
     {
         try
         {
@@ -262,22 +379,50 @@ internal sealed partial class WindowsThreadCpu(int pid) : IThreadCpuSource
     {
         foreach (var handle in _handles.Values) CloseHandle(handle);
         _handles.Clear();
+        if (_process != 0) CloseHandle(_process);
     }
+
+    [LibraryImport("kernel32")]
+    private static partial nint GetCurrentThread();
+
+    [LibraryImport("kernel32")]
+    private static partial nint GetCurrentProcess();
+
+    [LibraryImport("kernel32", SetLastError = true)]
+    private static partial nint OpenProcess(uint access, int inherit, uint processId);
 
     [LibraryImport("kernel32", SetLastError = true)]
     private static partial nint OpenThread(uint access, int inherit, uint threadId);
+
+    [LibraryImport("kernel32")]
+    private static partial int QueryThreadCycleTime(nint thread, out ulong cycles);
 
     [LibraryImport("kernel32", SetLastError = true)]
     private static partial int GetThreadTimes(nint thread, out long creation, out long exit, out long kernel, out long user);
 
     [LibraryImport("kernel32")]
-    private static unsafe partial int GetThreadDescription(nint thread, out char* description);
+    private static partial int GetThreadDescription(nint thread, out char* description);
 
     [LibraryImport("kernel32")]
     private static partial nint LocalFree(nint memory);
 
     [LibraryImport("kernel32")]
     private static partial int CloseHandle(nint handle);
+
+    [LibraryImport("kernel32")]
+    private static partial int PssCaptureSnapshot(nint process, uint flags, uint contextFlags, out nint snapshot);
+
+    [LibraryImport("kernel32")]
+    private static partial int PssFreeSnapshot(nint process, nint snapshot);
+
+    [LibraryImport("kernel32")]
+    private static partial int PssWalkMarkerCreate(nint allocator, out nint marker);
+
+    [LibraryImport("kernel32")]
+    private static partial int PssWalkMarkerFree(nint marker);
+
+    [LibraryImport("kernel32")]
+    private static partial int PssWalkSnapshot(nint snapshot, int kind, nint marker, byte* buffer, int length);
 }
 
 /// <summary>

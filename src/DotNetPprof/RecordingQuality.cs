@@ -121,7 +121,7 @@ internal static class RuntimeSamplerNote
     // What was measured without the OS's CPU time (.NET 10): the idle finalizer thread (0 ms of CPU) as the top entry,
     // and three times as many busy threads as cores as 1.9 (Windows) to 3.5 (macOS, Linux) times the CPU time used.
     private const string Uncorrected =
-        "APPROXIMATE cpu: sampled by the .NET runtime's SampleProfiler alone, {0}. " +
+        "APPROXIMATE cpu: sampled by the .NET runtime's SampleProfiler, {0}. " +
         "The share of a function, the top entry included, can be far from the CPU time it used: a thread that only waits can show as busy, " +
         "with more busy threads than cores the total is too high, and time in native code is missing. " + ShortCode;
 
@@ -135,14 +135,25 @@ internal static class RuntimeSamplerNote
     public static void AddCorrected(Proto.ProfileBuilder profile) =>
         profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected, degrades: false);
 
+    /// <summary>A cpu profile whose amounts are the sampler's own count: the OS's CPU time per thread could not be read.</summary>
+    public static void AddUncorrected(Proto.ProfileBuilder profile) =>
+        Degrade(profile, "because the CPU time that the OS counted for each thread could not be read");
+
+    /// <summary>The same for a share of the profile: its threads were in no reading of the CPU time.</summary>
+    public static void AddUncorrected(Proto.ProfileBuilder profile, double share) =>
+        Degrade(profile, string.Create(CultureInfo.InvariantCulture,
+            $"because the OS had no CPU time for the threads of {share * 100:0} % of it (threads that live for a few milliseconds)"));
+
     /// <summary>
-    /// A cpu profile whose amounts are the sampler's own count, wholly (<paramref name="share"/> is null: the OS's CPU
-    /// time per thread could not be read) or for that share of its total.
+    /// The OS counted CPU time for sampled threads, but for a share of it the runtime had taken no sample of the thread
+    /// nearby that could have it: where that time was spent is not in the profile.
     /// </summary>
-    public static void AddUncorrected(Proto.ProfileBuilder profile, double? share) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, share is { } s
-            ? string.Create(CultureInfo.InvariantCulture, $"because the OS had no CPU time for the threads of {s * 100:0} % of it (threads that live for a few milliseconds)")
-            : "because the CPU time that the OS counted for each thread could not be read"), degrades: true);
+    public static void AddUnplaced(Proto.ProfileBuilder profile, double share) =>
+        Degrade(profile, string.Create(CultureInfo.InvariantCulture,
+            $"and for {share * 100:0} % of the CPU time of the threads it sampled it has no sample that could take it (work in bursts shorter than its 1 ms between samples, or in native code under a wait)"));
+
+    private static void Degrade(Proto.ProfileBuilder profile, string reason) =>
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, reason), degrades: true);
 
     public static void AddWall(Proto.ProfileBuilder profile) =>
         profile.AddIssue(QualityIssueKind.RuntimeSampler, Wall, degrades: false);

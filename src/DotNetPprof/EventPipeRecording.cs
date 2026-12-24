@@ -40,7 +40,7 @@ internal sealed class EventPipeRecording
     private int _stopped;
     private readonly ThreadCpuLog? _cpu;
 
-    private EventPipeRecording(ProfileKind[] kinds, RuntimeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess, int pid)
+    private EventPipeRecording(ProfileKind[] kinds, RuntimeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess, ThreadCpuLog? cpu)
     {
         _inProcess = inProcess;
         _kinds = kinds;
@@ -50,7 +50,8 @@ internal sealed class EventPipeRecording
         _startCost = startCost;
         _copy = new TraceCopy(session.EventStream, file);
         _ownThreads = inProcess ? ProfilerThreads.Ids : []; // another process has other threads, maybe with the same ids
-        if (kinds.Contains(ProfileKind.Cpu)) _cpu = ThreadCpuLog.Start(pid);
+        _cpu = cpu;
+        _cpu?.Begin();
     }
 
     /// <summary>
@@ -71,8 +72,11 @@ internal sealed class EventPipeRecording
         var nettrace = Path.Combine(Path.GetTempPath(), $"dotnet-pprof-{pid}-{Guid.NewGuid():N}.nettrace");
         RuntimeSession? session = null;
         FileStream? file = null;
+        ThreadCpuLog? cpu = null;
         try
         {
+            // Before the session, to know which threads the runtime starts for it.
+            if (kinds.Contains(ProfileKind.Cpu)) cpu = ThreadCpuLog.Prepare(pid);
             try
             {
                 session = RuntimeClient.StartSession(pid, Providers(kinds), requestRundown: true, bufferMB: TestBufferMB ?? 256);
@@ -86,10 +90,11 @@ internal sealed class EventPipeRecording
             }
             // No buffer: a full disk shows at the write, not when the file is closed.
             file = new FileStream(nettrace, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, bufferSize: 0);
-            return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, sw.Elapsed, inProcess, pid);
+            return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, sw.Elapsed, inProcess, cpu);
         }
         catch
         {
+            cpu?.Stop();
             file?.Dispose();
             session?.Dispose();
             TryDelete(nettrace);
@@ -198,7 +203,7 @@ internal sealed class EventPipeRecording
             // One failed conversion must not take the other profiles of the same trace with it.
             foreach (var kind in _kinds)
             {
-                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, kind == ProfileKind.Cpu && counted == window ? _cpu : null, _ownThreads); }
+                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, kind == ProfileKind.Cpu && counted == window ? _cpu : null, _inProcess ? [.. _ownThreads.Union(ProfilerThreads.Ids)] : _ownThreads); }
                 catch (Exception e) { errors[kind] = e; }
             }
             var loss = EventPipeLoss.Read(_nettrace, counted);

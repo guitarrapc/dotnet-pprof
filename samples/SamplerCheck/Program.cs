@@ -16,7 +16,7 @@ var dir = args.Length > 0 ? args[0] : "out";
 Directory.CreateDirectory(dir);
 string Arg(string name, string fallback) { var i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback; }
 var sampler = Arg("--sampler", "auto") switch { "runtime" => CpuSampler.Runtime, "os" => CpuSampler.Os, _ => CpuSampler.Auto };
-var wanted = Arg("--scenario", "ordinary,parallel,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
+var wanted = Arg("--scenario", "ordinary,parallel,bursts,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
 
 // Before any recording: what one cheap native call costs.
 var tinyNativeUnits = Timed.Calibrate(() => Work.TinyNative(), 2_000_000);
@@ -25,6 +25,14 @@ var leafOneUnits = Timed.Calibrate(Work.LeafOne, 20_000);
 var leafThreeUnits = Timed.Calibrate(Work.LeafThree, 20_000);
 var small = new (string Name, Action Body)[] { ("SmallSort", Work.SmallSort), ("SmallJson", Work.SmallJson), ("SmallHash", Work.SmallHash), ("SmallStrings", Work.SmallStrings) };
 var smallUnits = small.Select(x => Timed.Calibrate(x.Body, 3000)).ToArray();
+
+// How many calls of the small functions make about half a millisecond.
+var burstCalls = small.Take(3).Select(x =>
+{
+    var start = Stopwatch.GetTimestamp();
+    for (var i = 0; i < 200; i++) x.Body();
+    return Math.Max(1, (int)(100 / Stopwatch.GetElapsedTime(start).TotalMilliseconds));
+}).ToArray();
 
 var scenarios = new Dictionary<string, Action>
 {
@@ -72,6 +80,19 @@ var scenarios = new Dictionary<string, Action>
             Work.SmallStrings();
         }
         for (var i = 0; i < small.Length; i++) Timed.Add(small[i].Name, (long)(smallUnits[i] * calls));
+    }),
+    // Work in bursts, as a lightly loaded server has it: a few milliseconds of work (one part of it in native
+    // code), then a wait for the next request. Most of the time the threads wait.
+    ["bursts"] = () => OnThreads(4, _ =>
+    {
+        using var next = new AutoResetEvent(false);
+        for (var end = Stopwatch.GetTimestamp() + 4 * Stopwatch.Frequency; Stopwatch.GetTimestamp() < end;)
+        {
+            Timed.Run("BurstJson", () => Work.BurstJson(burstCalls[1]));
+            Timed.Run("BurstSort", () => Work.BurstSort(burstCalls[0]));
+            Timed.Run("BurstHash", () => Work.BurstHash(burstCalls[2]));
+            next.WaitOne(20);
+        }
     }),
     // A loop that computes for about half a millisecond and then makes one cheap native call.
     ["pinvoke"] = () => OnThread(() =>
@@ -319,6 +340,15 @@ static partial class Work
     private static readonly int[] SmallData = new int[2000];
     private static readonly Order[] SmallOrders = Orders.AsSpan(0, 40).ToArray();
     private static readonly byte[] SmallBytes = new byte[32 * 1024];
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void BurstSort(int calls) { for (var i = 0; i < calls; i++) SmallSort(); }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void BurstJson(int calls) { for (var i = 0; i < calls; i++) SmallJson(); }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void BurstHash(int calls) { for (var i = 0; i < calls; i++) SmallHash(); }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static void SmallSort()
