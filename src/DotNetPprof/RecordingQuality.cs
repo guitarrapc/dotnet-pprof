@@ -132,6 +132,11 @@ internal static class RuntimeSamplerNote
         "The share of a function, the top entry included, can be far from the CPU time it used: a thread that only waits can show as busy, " +
         "with more busy threads than cores the total is too high, and time in native code is missing. " + ShortCode;
 
+    private const string Sparse =
+        "APPROXIMATE cpu: the CPU time of the threads could be read only every {0:0} ms on average, not every {1} ms (reading it is slow on this OS or with this many threads, or the cores were busy). " +
+        "The total and the time of each thread are the CPU time that the OS counted, and a function that runs for a long time has its own; " +
+        "work in pieces of a few milliseconds between waits can be at half of its CPU time, and a native call that blocks can show with CPU time it did not use. " + ShortCode;
+
     private const string Wall =
         "wall: sampled by the .NET runtime's SampleProfiler. " + ShortCode;
 
@@ -165,6 +170,10 @@ internal static class RuntimeSamplerNote
     /// </summary>
     public static void AddContested(Proto.ProfileBuilder profile, double share) =>
         profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Contested, share * 100), degrades: true);
+
+    /// <summary>The CPU time of the threads was read too seldom to follow threads that work in short pieces.</summary>
+    public static void AddSparse(Proto.ProfileBuilder profile, double everyMs) =>
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Sparse, everyMs, EventPipe.ThreadCpuLog.IntervalMs), degrades: true);
 
     private static void Degrade(Proto.ProfileBuilder profile, string reason) =>
         profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, reason), degrades: true);

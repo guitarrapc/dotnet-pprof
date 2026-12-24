@@ -186,6 +186,8 @@ internal static class ProfileConverter
             RuntimeSamplerNote.AddUnplaced(b, unplaced / total);
         else if (total > 0 && contested > ContestedLimit * total)
             RuntimeSamplerNote.AddContested(b, contested / total);
+        else if (cpu.Ticks.Count > 1 && Stopwatch.GetElapsedTime(cpu.Ticks[0], cpu.Ticks[^1]).TotalMilliseconds / (cpu.Ticks.Count - 1) is var every && every > SparseLimit * EventPipe.ThreadCpuLog.IntervalMs)
+            RuntimeSamplerNote.AddSparse(b, every);
         else
             RuntimeSamplerNote.AddCorrected(b);
         return b;
@@ -215,6 +217,14 @@ internal static class ProfileConverter
     /// samples are not spread over a thread's code as its CPU time is.
     /// </summary>
     private const double ContestedLimit = 0.10;
+
+    /// <summary>
+    /// How many times its usual interval the CPU time may be read apart on average (reading is slow with many threads
+    /// and on macOS, and late when the cores are busy). Measured on macOS with a reading every 50 to 60 ms: work of
+    /// 1.5 ms pieces between waits at 0.44 to 0.94 of its CPU time, and a native call that blocks for 3 ms at a time
+    /// at 13 to 27 % of the profile; with a reading every 20 ms (Linux, Windows) 0.77 to 1.01 and 2 to 4 %.
+    /// </summary>
+    private const double SparseLimit = 2;
 
     /// <summary>The share of a cpu profile that may be the sampler's own count and not the OS's CPU time.</summary>
     private const double UncorrectedLimit = 0.05;
