@@ -38,6 +38,7 @@ internal sealed unsafe class X64Unwinder
     private readonly byte[] _code = new byte[512];
     private readonly HashSet<ulong> _seen = [];
     private readonly Stack<ulong> _ways = new();
+    private readonly List<ulong> _switches = [];
     private long _cleared = Environment.TickCount64;
 
     private byte* _stack;
@@ -312,7 +313,16 @@ internal sealed unsafe class X64Unwinder
     private bool StepGenerated(ulong* r, ulong pc, Region region, bool leaf)
     {
         if (leaf && Prolog(r, pc, region)) return true;
-        if (!_generated.TryGetValue(pc, out var frame)) _generated[pc] = frame = NextEpilog(pc, region);
+        // A stub of the runtime (a call through an interface or a delegate): it jumps on, with nothing on the stack.
+        if (leaf && IsStub(pc, region) && Load(r[Rsp], out var direct) && AfterCall(direct)) return Pop(r, Rip);
+        if (!_generated.TryGetValue(pc, out var frame))
+        {
+            _switches.Clear();
+            frame = NextEpilog(pc, region) ?? FrameFromStart(pc, region);
+            // The code behind a jump table is one of its cases.
+            for (var i = 0; frame is null && i < _switches.Count && i < 8; i++) frame = NextEpilog(_switches[i], region);
+            _generated[pc] = frame;
+        }
         if (frame is not null)
         {
             var at = (frame.FromFrame ? r[Rbp] : r[Rsp]) + (ulong)(long)frame.Add;
@@ -409,10 +419,61 @@ internal sealed unsafe class X64Unwinder
                 }
                 if (code[0] is >= 0x70 and <= 0x7F) _ways.Push(next + (ulong)(long)(sbyte)code[1]);
                 else if (code[0] == 0x0F && code[1] is >= 0x80 and <= 0x8F) _ways.Push(next + (ulong)(long)BinaryPrimitives.ReadInt32LittleEndian(code[2..]));
-                else if (X64Code.JumpsAway(code)) break; // a switch: where to is not in the code
+                else if (X64Code.JumpsAway(code))
+                {
+                    _switches.Add(next);
+                    break;
+                }
                 code = code[length..];
                 at = next;
             }
+        }
+        return null;
+    }
+
+    private bool IsStub(ulong pc, Region region)
+    {
+        var length = (int)Math.Min(96, region.End - pc);
+        if (length < 16 || !TryRead(pc, _code.AsSpan(0, length))) return false;
+        var code = _code.AsSpan(0, length);
+        for (var i = 0; i < 16 && code.Length >= 16; i++)
+        {
+            if (X64Code.JumpsAway(code)) return true;
+            var next = X64Code.Length(code);
+            if (next == 0 || code[0] is 0xE8 or 0xE9 or 0xEB or 0xC3 or 0xCC || X64Code.BeginsFrame(code)) return false;
+            code = code[next..];
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The frame of a method that never returns (it only throws), from its beginning: pushes and <c>sub rsp</c>. Methods
+    /// begin at a multiple of 16, and the instructions from there must come to the address exactly.
+    /// </summary>
+    private X64Code.Frame? FrameFromStart(ulong pc, Region region)
+    {
+        const int Back = 512;
+        Span<byte> bytes = stackalloc byte[Back + 16 + 32];
+        var from = Math.Max(region.Start, (pc - Back) & ~15UL);
+        bytes = bytes[..(int)Math.Min((ulong)bytes.Length, region.End - from)];
+        if (!TryRead(from, bytes)) return null;
+        for (var start = (pc - 1) & ~15UL; start >= from && start < pc; start -= 16)
+        {
+            var i = (int)(start - from);
+            var end = (int)(pc - from);
+            if (!X64Code.BeginsFrame(bytes[i..])) continue;
+            var pops = new List<byte>();
+            while (i < end && (bytes[i] is >= 0x50 and <= 0x57 || (bytes[i] == 0x41 && bytes[i + 1] is >= 0x50 and <= 0x57)))
+            {
+                var extended = bytes[i] == 0x41;
+                pops.Insert(0, (byte)((bytes[extended ? i + 1 : i] & 7) + (extended ? 8 : 0)));
+                i += extended ? 2 : 1;
+            }
+            var allocated = 0;
+            if (bytes[i..] is [0x48, 0x83, 0xEC, var small, ..]) allocated = (sbyte)small;
+            else if (bytes[i..] is [0x48, 0x81, 0xEC, ..]) allocated = BinaryPrimitives.ReadInt32LittleEndian(bytes[(i + 3)..]);
+            while (i < end && X64Code.Length(bytes[i..]) is var length and > 0) i += length;
+            if (i == end) return new X64Code.Frame(false, allocated, [.. pops]);
         }
         return null;
     }

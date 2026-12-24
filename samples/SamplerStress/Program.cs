@@ -198,7 +198,9 @@ static unsafe partial class Checks
             var at = n > 0 ? mine[n - 1] : 0;
             var bytes = new byte[24];
             WindowsInterop.TryRead(at - 8, bytes);
-            var key = $"{(n == count ? "stops" : "wrong")} above frame {(n == 1 ? "0" : "1+")}: code {Convert.ToHexString(bytes, 0, 8)} | {Convert.ToHexString(bytes, 8, 16)}";
+            var table = RtlLookupFunctionEntry(n <= 1 ? at : at - 1, out var its, null);
+            var shape = table == null ? "no table" : Convert.ToHexString(new ReadOnlySpan<byte>((void*)(its + table[2]), 16)) + $" at +{at - its - table[0]:x} of {table[1] - table[0]:x}";
+            var key = $"{(n == count ? "stops" : "wrong")} above frame {(n == 1 ? "0" : "1+")}: code {Convert.ToHexString(bytes, 0, 8)} | {Convert.ToHexString(bytes, 8, 16)} | {shape}";
             examples[key] = examples.GetValueOrDefault(key) + 1;
         }
         Thread.Sleep(2000);
