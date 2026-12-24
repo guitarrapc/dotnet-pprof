@@ -45,6 +45,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         public ulong Sampled;       // those that samples in the window have
         public ulong Total => End.GetValueOrDefault() is var end && end > Baseline ? end - Baseline : 0;
         public string? Name;
+        public long Looks;          // samples taken of it
         public bool Counted;        // it ended, or the recording did, while the window was open: its CPU time is the window's
 
         // The samples whose values are not given yet.
@@ -61,6 +62,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     // Of the threads that are done, in cycles. Nothing is kept per thread that has ended: an app can start and end
     // threads for as long as it is recorded.
     private ulong _total, _without, _counted;
+    private ulong _atTicks; // of threads that were often found just woken: see QualityIssueKind.StartsAtClockTicks
     private readonly Stack<int> _freeSlots = new();
     private readonly List<ThreadState> _retiring = [];
     private readonly HashSet<int> _listed = [];
@@ -228,6 +230,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         var cycles = record->Cycles - since;
         thread.Last = record->Cycles;
         thread.Sampled += cycles;
+        thread.Looks++;
         RecordHook?.Invoke(record);
         var sp = record->Registers[4];
         var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
@@ -336,6 +339,11 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         if (_set.LossRatio > 0)
             _set.Note(QualityIssueKind.RecordsLost,
                 $"{lost} samples ({_set.LossRatio:P2}) found no room, because the reader could not keep up: their CPU time is with the next sample of the thread", degrades: _set.LossRatio > 0.01);
+        if (_atTicks > total / 20)
+            _set.Note(QualityIssueKind.StartsAtClockTicks,
+                $"{100.0 * _atTicks / total:0} % of the CPU time is of threads that often began to run at a tick of the system clock (after a Sleep, a timer, a wait with a timeout). " +
+                "The sampler looks at those same ticks: what such a thread does in its first half millisecond after the wait is nearly unseen, and that CPU time is with the functions that run after it. " +
+                "Functions that run for a millisecond or more at a time are right", degrades: false);
         if (_unlisted > 0)
             _set.Note(QualityIssueKind.ThreadsNotSampled, $"{_unlisted} threads were not sampled (more than {MaxThreads} at once): their CPU time is in the frame [cpu time without a sample]", degrades: true);
         if (without > total / 10 && Nanos(without) > 10_000_000)
@@ -359,6 +367,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         if (thread.Own) return;
         _total += thread.Total;
         _without += thread.Total - Math.Min(thread.Total, thread.Sampled);
+        // The slot is still the thread's: the loop has let go of it, or has ended.
+        if (thread.Slot >= 0 && _native->Slots[thread.Slot].Woken is var woken and >= 20 && woken * 20 > woken + (ulong)thread.Looks) _atTicks += thread.Total;
         if (thread.Name is { } name) _set.NameThread(thread.Tid, name);
         if (thread.Total > thread.Sampled && Nanos(thread.Total - thread.Sampled) is var rest and > 0)
             _set.AddMeasured(thread.Tid, [SampleSet.WithoutSampleFrame], 1, rest);

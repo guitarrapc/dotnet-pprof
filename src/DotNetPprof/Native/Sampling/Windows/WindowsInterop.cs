@@ -72,6 +72,7 @@ internal struct NativeSlot
     public uint Tid;
     public ulong StackLow, StackHigh;
     public ulong SeenCycles;
+    public ulong Woken;
 }
 
 /// <summary>Record in native/dotnet_pprof_sampler.c; the copied stack follows it.</summary>

@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [check, check b]
+        run: [check, check b, check c, mem 1]
         options: [0]
     runs-on: windows-latest
     timeout-minutes: 20

@@ -103,6 +103,13 @@ public enum QualityIssueKind
     /// disk, no access): <c>-disasm</c> has no code for them. The values are right.
     /// </summary>
     CodeNotSaved,
+    /// <summary>
+    /// Threads of the app often began to run at a tick of the system clock (after a <c>Sleep</c>, a timer, a wait with a
+    /// timeout), and the Windows sampler looks at the threads at those same ticks: what such a thread does in its first
+    /// half millisecond after the wait is nearly unseen, and its CPU time is with the functions that run after it.
+    /// Functions that run for a millisecond or more at a time are right, and so is the total, so it does not degrade the profile.
+    /// </summary>
+    StartsAtClockTicks,
 }
 
 /// <summary>What a cpu or wall profile from the runtime's SampleProfiler says about itself (<see cref="QualityIssueKind.RuntimeSampler"/>).</summary>

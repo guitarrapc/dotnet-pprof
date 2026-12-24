@@ -67,6 +67,7 @@ typedef struct
     u32 tid;
     u64 stack_low, stack_high; // found at the first sample
     u64 seen_cycles;           // at the last tick
+    u64 woken;                 // looks that left it out, as it had only just been woken
 } Slot;
 
 // Followed by the copied stack, from the stack pointer up.
@@ -320,7 +321,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             // then was not running at the moment of the look; without this, whatever a thread does first after a wait had
             // up to three times its CPU time (and with it, it has too little: see above).
             QueryPerformanceCounter(&now);
-            if ((i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; continue; }
+            if ((i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; slot->woken++; continue; }
             sample(s, slot, second, period, context);
         }
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);
