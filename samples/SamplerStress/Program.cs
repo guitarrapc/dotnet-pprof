@@ -249,7 +249,27 @@ static class AsyncWork
 
 static unsafe partial class Stress
 {
-    private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; }
+    private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; public uint Tid; }
+
+    // A worker without a step for 10 s: does it stand still because something left it suspended, and does it go on later?
+    private static void Diagnose(List<Worker> workers, string sampler)
+    {
+        var still = workers.Where(w => w.LastChange != 0 && Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10).ToList();
+        Console.WriteLine($"DIAGNOSE ({sampler}): {still.Count} of {workers.Count} workers without a step for 10 s: {string.Join(' ', still.GroupBy(w => w.Name).Select(g => $"{g.Key}:{g.Count()}"))}");
+        for (var round = 0; round < 3; round++)
+        {
+            foreach (var w in still.Take(12))
+            {
+                var handle = WindowsInterop.OpenThread(0x0002 | 0x0040 | 0x0800, 0, w.Tid); // suspend/resume, query
+                var count = handle == 0 ? uint.MaxValue : SuspendThread(handle);
+                if (handle != 0 && count != uint.MaxValue) ResumeThread(handle);
+                WindowsInterop.QueryThreadCycleTime(handle, out var cycles);
+                Console.WriteLine($"DIAGNOSE round {round}: {w.Name} tid {w.Tid} steps {Interlocked.Read(ref w.Steps)} suspended {count} times before this, cycles {cycles}");
+                if (handle != 0) WindowsInterop.CloseHandle(handle);
+            }
+            Thread.Sleep(3000);
+        }
+    }
 
     public static int Run(int seconds, bool native, string sampler = "1")
     {
@@ -273,7 +293,7 @@ static unsafe partial class Stress
         Add("deep", 2, () => Deep(2000));
 
         var stop = false;
-        var threads = workers.Select(w => new Thread(() => { while (!Volatile.Read(ref stop)) { w.Step(); Interlocked.Increment(ref w.Steps); } }, 4 << 20) { IsBackground = true, Name = "w " + w.Name }).ToArray();
+        var threads = workers.Select(w => new Thread(() => { w.Tid = WindowsInterop.GetCurrentThreadId(); while (!Volatile.Read(ref stop)) { w.Step(); Interlocked.Increment(ref w.Steps); } }, 4 << 20) { IsBackground = true, Name = "w " + w.Name }).ToArray();
         var frozen = "";
         // The watch must not need the runtime: it is a managed thread too, so the caller of this program has a time limit.
         foreach (var t in threads) t.Start();
@@ -294,6 +314,7 @@ static unsafe partial class Stress
                 {
                     if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                     frozen = Check(workers);
+                    if (frozen != "") Diagnose(workers, sampler);
                     recordings++;
                     if (recordings % 16 == 0) Console.WriteLine($"{recordings} stretches: {Memory()}");
                     continue;
@@ -312,6 +333,7 @@ static unsafe partial class Stress
                 // Short recordings and long ones: the start and the stop are part of the test.
                 if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                 frozen = Check(workers);
+                if (frozen != "") { var now = source.Statistics; Console.WriteLine($"DIAGNOSE: this recording: {now.Ticks} ticks, {now.Samples} samples, failed {now.Failed}, rescued {now.Rescued}, exact {now.Exact}"); Diagnose(workers, sampler); }
                 source.CloseWindow(Stopwatch.GetTimestamp());
                 var set = source.Stop();
                 var s = source.Statistics;
