@@ -14,6 +14,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them
 //   SamplerStress stress <seconds>   every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
+//   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 var mode = args.Length > 0 ? args[0] : "stress";
 var seconds = args.Length > 1 ? int.Parse(args[1]) : 30;
@@ -23,6 +24,8 @@ return mode switch
     "unwind" => Checks.Unwind(),
     "walk" => Checks.Walk(seconds),
     "stress" => Stress.Run(seconds, native: true),
+    "exit" => Exits.Run(seconds),
+    "exit-child" => Exits.Child(args[1]),
     "managed" => Stress.Run(seconds, native: false),
     _ => 1,
 };
@@ -456,4 +459,64 @@ static unsafe partial class Stress
     [LibraryImport("kernel32")] private static partial uint SuspendThread(nint thread);
     [LibraryImport("kernel32")] private static partial uint ResumeThread(nint thread);
     [LibraryImport("kernel32")] private static partial int GetThreadContext(nint thread, void* context);
+}
+
+static partial class Exits
+{
+    private static readonly string[] s_ways = ["ExitProcess", "Exit", "return", "FailFast", "TerminateProcess"];
+
+    /// <summary>
+    /// ExitProcess ends the other threads first and only then the caller. A caller that the sampler had asked to stop at
+    /// that moment would stay stopped, as nobody is left to resume it. Dispose ends the sampler before an ordinary exit;
+    /// here it never does.
+    /// </summary>
+    public static int Run(int times)
+    {
+        var hung = 0;
+        foreach (var way in s_ways)
+        {
+            int ways = 0, next = 0;
+            var slowest = 0L;
+            var runners = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
+            {
+                while (Interlocked.Increment(ref next) <= times)
+                {
+                    var clock = Stopwatch.StartNew();
+                    using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["exit-child", way]) { RedirectStandardError = true, RedirectStandardOutput = true })!;
+                    child.ErrorDataReceived += (_, _) => { };
+                    child.OutputDataReceived += (_, _) => { };
+                    child.BeginErrorReadLine();
+                    child.BeginOutputReadLine();
+                    if (!child.WaitForExit(20_000)) { Interlocked.Increment(ref ways); child.Kill(); }
+                    else lock (s_ways) slowest = Math.Max(slowest, clock.ElapsedMilliseconds);
+                }
+            })).ToArray();
+            foreach (var r in runners) r.Start();
+            foreach (var r in runners) r.Join();
+            Console.WriteLine($"{way,-17} {times} times, hung {ways}, slowest of the others {slowest} ms");
+            hung += ways;
+        }
+        return hung == 0 ? 0 : 2;
+    }
+
+    public static int Child(string way)
+    {
+        var source = new WindowsCpuSource(1_000_000);
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        for (var i = 0; i < 3; i++) new Thread(() => { while (true) { } }) { IsBackground = true }.Start();
+        var clock = Stopwatch.StartNew();
+        while (clock.ElapsedMilliseconds < 100) { }
+        switch (way)
+        {
+            case "ExitProcess": ExitProcess(0); break;
+            case "Exit": Environment.Exit(0); break;
+            case "FailFast": Environment.FailFast("test"); break;
+            case "TerminateProcess": Process.GetCurrentProcess().Kill(); break;
+        }
+        GC.KeepAlive(source);
+        return 0;
+    }
+
+    [LibraryImport("kernel32")] private static partial void ExitProcess(uint code);
 }
