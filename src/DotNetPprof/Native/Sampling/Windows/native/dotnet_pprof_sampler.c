@@ -253,6 +253,7 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
 #define EXACT_SHARE 4
 #define IDLE_CHECK 1000000 // 100 ms in 100 ns
 #define LONGEST_CLOCK 20000 // 2 ms: with a coarser clock the spin would cost too much
+#define QUIET_LOOKS 64      // after so many looks in which no thread of the app had run, the loop does not spin: an app that waits costs nothing
 
 static u64 next_random(u64 *random)
 {
@@ -303,7 +304,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     i64 share = MACHINE_SHARE / s->processors;
     i64 interval, guard, target, checked;
     u64 used, idle = 0, idle_before = 0, kernel, user;
-    int exact = 0;
+    int exact = 0, spun = 0, quiet = 0;
     if (share > LEAST_SHARE) share = LEAST_SHARE;
     if (share < MOST_SHARE) share = MOST_SHARE;
     QueryPerformanceFrequency(&frequency);
@@ -331,10 +332,12 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         due = random_time(&random, period);
         // Every time on another core: where all are busy, the thread that has to make room is not always the same one.
         SetThreadIdealProcessor(CURRENT_THREAD, (u32)(s->ticks % s->processors));
-        if (exact)
+        if (exact && quiet < QUIET_LOOKS)
         {
-            target += due * frequency / 10000000;
             QueryPerformanceCounter(&now);
+            if (!spun) target = now;
+            spun = 1;
+            target += due * frequency / 10000000;
             if (target < now) target = now;
             if (target - now > guard)
             {
@@ -354,6 +357,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         else if (due >= SHORTEST_WAIT)
         {
             waited = 1;
+            spun = 0;
             due = -due;
             if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
             woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
@@ -363,10 +367,12 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         else
         {
             if (WaitForSingleObject(s->stop, 0) == 0) break;
+            spun = 0;
             QueryPerformanceCounter(&asked);
             do QueryPerformanceCounter(&before); while ((before - asked) * 10000000 / frequency < due);
         }
         s->ticks++;
+        quiet++;
         count = __atomic_load_n(&s->slot_count, __ATOMIC_ACQUIRE);
         for (i = 0; i < count; i++)
         {
@@ -376,6 +382,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             if (state == SLOT_RETIRE) { __atomic_store_n(&slot->state, SLOT_FREE, __ATOMIC_RELEASE); continue; }
             if (state != SLOT_LIVE || !QueryThreadCycleTime(slot->thread, &first)) continue;
             if (first == slot->seen_cycles) continue; // it has not run since the last tick
+            quiet = 0;
             seen = slot->seen_cycles;
             slot->seen_cycles = first;
             // On a CPU at this moment? Then its cycles go on. A thread that ran and waits now would show its wait.
@@ -402,7 +409,6 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             int free = tenths >= (exact ? 5 : 10);
             if (s->options & 1) free = 0;
             if (s->options & 2) free = 1;
-            if (free && !exact) target = now;
             exact = free;
             idle_before = idle;
             checked = now;
