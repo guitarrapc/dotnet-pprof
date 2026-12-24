@@ -1,0 +1,38 @@
+# TEMPORARY. To be removed before a merge.
+name: Windows sampler (temporary)
+on:
+  push:
+    branches: [claude/project-thread-h7i2if]
+permissions:
+  contents: read
+jobs:
+  phase:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [phase, check]
+        options: [0, 1]
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - shell: bash
+        run: |
+          run="${{ matrix.run }}"
+          export DPP_OPTIONS=${{ matrix.options }}
+          if [[ "$run" == overhead* ]]; then
+            dotnet build benchmarks/Overhead -c Release -p:PublishAot=false --nologo -v q -o ovh
+            for i in 1 2 3; do dotnet ovh/Overhead.dll --seconds 3 --runs 5 --threads ${run#* } --scenario "cpu"; done; exit
+          fi
+          if [[ "$run" == phase ]]; then
+            dotnet build samples/SamplerStress -c Release --nologo -v q -o out
+            for a in "sleep" "event" "idle" "sleep busy"; do timeout -k 5 120 ./out/SamplerStress.exe phase 40 $a; done; exit
+          fi
+          for i in 1 2 3 4; do ./scripts/sampler-check.sh os wakes,busy,bursts,blocking,leaves,parallel; done

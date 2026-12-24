@@ -17,3 +17,4 @@ SetThreadPriority
 GetLastError
 QueryPerformanceFrequency
 SetThreadIdealProcessor
+GetSystemTimes

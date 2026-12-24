@@ -18,6 +18,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s (macOS: 40 s)
 //   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
+//   SamplerStress phase <seconds> [sleep|event|idle] [busy]  how long after a thread woke do the looks of the sampler see it?
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 //   SamplerStress none <seconds>     the same work without a sampler: what the runtime does on its own
 var mode = args.Length > 0 ? args[0] : "stress";
@@ -32,6 +33,7 @@ return mode switch
     "exit-child" => Exits.Child(args[1], sampler: args is not [.., "none"]),
     "managed" => Stress.Run(seconds, native: false),
     "none" => Stress.Run(seconds, native: false, "none"),
+    "phase" => Phase.Run(seconds, args.Length > 2 ? args[2] : "sleep", args is [.., "busy"]),
     _ => 1,
 };
 
@@ -616,4 +618,93 @@ static partial class Exits
     [LibraryImport("kernel32")] private static partial void ExitProcess(uint code);
     [LibraryImport("libSystem")] private static partial void _exit(int code);
     [LibraryImport("libSystem")] private static unsafe partial int execve(nint path, nint* arguments, nint* environment);
+}
+
+/// <summary>
+/// Two threads wait and then work for 1.5 ms, again and again. Every look of the sampler that finds one of them at work
+/// is counted by the time since that thread woke. Looks at moments that have nothing to do with the app give the same
+/// number for every part of the work; a sampler in step with the waits of the app does not.
+/// "sleep": the wait is a timer (Thread.Sleep). "event": another thread wakes them, at moments of its own.
+/// "idle": they wait for a second, so the app does next to nothing: what does the sampler cost then?
+/// "busy" as a fourth argument: every core has a thread that never waits, so that the sampler does not spin.
+/// </summary>
+static unsafe class Phase
+{
+    private const int History = 256, WorkMicros = 1500, BinMicros = 50;
+    private sealed class Worker { public uint Tid; public readonly long[] Starts = new long[History]; public long Count; }
+
+    public static int Run(int seconds, string wait, bool busy)
+    {
+        var stop = false;
+        var workers = Enumerable.Range(0, 2).Select(_ => new Worker()).ToArray();
+        using var signal = new SemaphoreSlim(0);
+        var work = Stopwatch.Frequency * WorkMicros / 1_000_000;
+        var threads = workers.Select(w => new Thread(() =>
+        {
+            w.Tid = WindowsInterop.GetCurrentThreadId();
+            while (!Volatile.Read(ref stop))
+            {
+                if (wait == "sleep") Thread.Sleep(5); else if (wait == "idle") Thread.Sleep(1000); else signal.Wait();
+                var start = Stopwatch.GetTimestamp();
+                Volatile.Write(ref w.Starts[w.Count % History], start);
+                Volatile.Write(ref w.Count, w.Count + 1);
+                while (Stopwatch.GetTimestamp() - start < work) { }
+            }
+        }) { IsBackground = true }).ToList();
+        if (wait == "event")
+            threads.Add(new Thread(() =>
+            {
+                // It spins, so that the moment has nothing to do with the clock of the timers.
+                var random = new Random(1);
+                while (!Volatile.Read(ref stop))
+                {
+                    var until = Stopwatch.GetTimestamp() + Stopwatch.Frequency * random.Next(3000, 8000) / 1_000_000;
+                    while (Stopwatch.GetTimestamp() < until) { }
+                    signal.Release(workers.Length);
+                }
+            }) { IsBackground = true });
+        if (busy)
+            for (var i = 0; i < Environment.ProcessorCount; i++) threads.Add(new Thread(() => { while (!Volatile.Read(ref stop)) { } }) { IsBackground = true });
+        foreach (var t in threads) t.Start();
+        Thread.Sleep(500);
+
+        var bins = new long[WorkMicros / BinMicros];
+        long outside = 0;
+        void Look(NativeRecord* record)
+        {
+            foreach (var w in workers)
+            {
+                if (w.Tid != record->Tid) continue;
+                long best = 0;
+                for (var i = 0; i < History; i++)
+                    if (Volatile.Read(ref w.Starts[i]) is var start && start <= record->Time && start > best) best = start;
+                var micros = (record->Time - best) * 1_000_000 / Stopwatch.Frequency;
+                if (best != 0 && micros < WorkMicros) bins[micros / BinMicros]++; else outside++;
+            }
+        }
+        NativeSampler statistics;
+        var cpu = Environment.CpuUsage.TotalTime;
+        using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Look })
+        {
+            source.Start();
+            source.OpenWindow(Stopwatch.GetTimestamp());
+            Thread.Sleep(seconds * 1000);
+            source.CloseWindow(Stopwatch.GetTimestamp());
+            source.Stop();
+            statistics = source.Statistics;
+        }
+        cpu = Environment.CpuUsage.TotalTime - cpu;
+        Volatile.Write(ref stop, true);
+        var bursts = workers.Sum(w => Volatile.Read(ref w.Count));
+        // The first 100 us are not counted: a thread is seen only some ten microseconds after it has started.
+        var mean = bins.Skip(2).Average();
+        Console.WriteLine($"{wait}{(busy ? ", every core busy" : "")}: {statistics.Ticks} looks, {statistics.Exact} of them at moments of their own, {statistics.Samples} samples, " +
+            $"{statistics.Woken} left out as just woken, a timer takes {statistics.Clock / 10.0:0} us, {bursts} times at work, {outside} samples outside the work; the process used {cpu.TotalMilliseconds:0} ms of CPU time in {seconds} s");
+        Console.WriteLine("microseconds since the thread woke: looks that saw it there, and against the mean (1.00 everywhere: no bias)");
+        for (var i = 0; i < bins.Length; i++)
+            Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
+        double Part(int from, int to) => bins.Skip(from / BinMicros).Take((to - from) / BinMicros).Sum() / (double)((to - from) / BinMicros) / mean;
+        Console.WriteLine($"by parts: 100 to 500 us {Part(100, 500):0.00}, 500 to 1000 us {Part(500, 1000):0.00}, 1000 to 1500 us {Part(1000, 1500):0.00}");
+        return 0;
+    }
 }

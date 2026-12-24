@@ -37,6 +37,7 @@ IMPORT int WINAPI SetThreadPriority(HANDLE, int);
 IMPORT u32 WINAPI SetThreadIdealProcessor(HANDLE, u32);
 IMPORT u32 WINAPI GetLastError(void);
 IMPORT int WINAPI QueryPerformanceFrequency(i64 *);
+IMPORT int WINAPI GetSystemTimes(u64 *idle, u64 *kernel, u64 *user);
 
 #define CURRENT_PROCESS ((HANDLE)(i64)-1)
 #define CURRENT_THREAD ((HANDLE)(i64)-2)
@@ -96,6 +97,7 @@ typedef struct
     u32 max_stack;
     volatile u32 slot_count;
     u32 processors;
+    u32 options;         // EXPERIMENT: 1 never at moments of its own, 2 always
     i64 cycles_per_ms;   // of QueryThreadCycleTime
     // LdrLockLoaderLock and LdrUnlockLoaderLock of ntdll.dll.
     int (WINAPI *lock_loader)(u32 flags, u32 *disposition, u64 *cookie);
@@ -112,6 +114,8 @@ typedef struct
     volatile u64 held_total, held_max, wait_total, wait_max;
     volatile u64 busy;                 // ticks of the clock spent outside the wait
     volatile u64 woken;                // threads left out, as they had only just been woken
+    volatile u64 exact;                // looks at a moment of their own
+    volatile u64 clock;                // the least time that a timer takes, in 100 ns
 } Sampler;
 
 static HANDLE take(HANDLE volatile *held) { return __atomic_exchange_n(held, (HANDLE)0, __ATOMIC_SEQ_CST); }
@@ -131,7 +135,7 @@ static void longest(volatile u64 *max, volatile u64 *total, u64 ticks)
 }
 
 // The window. Returns 0 when the thread could not be stopped or read (it is ending).
-static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_bytes, u32 *flags)
+static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_bytes, u32 *flags, i64 *stopped)
 {
     i64 t0, t1, t2;
     u64 low = slot->stack_low, high = slot->stack_high, got = 0;
@@ -146,6 +150,7 @@ static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_by
     // It returns when the thread has really stopped: SuspendThread only asks for it.
     ok = GetThreadContext(slot->thread, context);
     QueryPerformanceCounter(&t1);
+    *stopped = t1;
     if (ok)
     {
         u64 sp = ((u64 *)(context + CONTEXT_REGS))[REG_SP];
@@ -211,14 +216,13 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
         u64 cookie = 0;
         int taken;
         if (s->lock_loader(LOCK_TRY_ONLY, &disposition, &cookie) < 0 || disposition != LOCK_TAKEN) { s->failed++; return; }
-        taken = capture(s, slot, context, (u8 *)(record + 1), &record->stack_bytes, &record->flags);
+        taken = capture(s, slot, context, (u8 *)(record + 1), &record->stack_bytes, &record->flags, &record->time);
         s->unlock_loader(0, cookie);
         if (!taken) { s->failed++; return; }
         // The first sample of a thread, or one that runs on another stack now (a fiber).
         if (regs[REG_SP] >= slot->stack_low && regs[REG_SP] < slot->stack_high) break;
         if (!find_stack(slot, regs[REG_SP])) break;
     }
-    QueryPerformanceCounter(&record->time);
     record->tid = slot->tid;
     record->cycles = cycles;
     record->interval = interval;
@@ -239,16 +243,53 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
 #define WAKE_MICROSECONDS 30 // from the interrupt to the first look
 #define SHORTEST_WAIT 6000   // 0.6 ms in 100 ns: a timer of Windows cannot wait for less than 0.5 ms
 
+// A timer of Windows ends at an interrupt of the clock, and at such an interrupt Windows also wakes the threads of the app
+// whose waits are over. A look right after the timer therefore sees what such a thread does in its first half millisecond
+// far too seldom or too often (measured: 0.1 to 2 times as often as the rest), and no rule for the threads that it finds
+// just woken puts that right. A look at a moment of its own does: the timer ends one interval of the clock earlier, and
+// the loop spins up to the moment, a quarter of a millisecond on average. That is CPU time, and at this priority it would
+// be taken from the app where every core is busy. So the loop does it while a core is idle, and may then use a quarter
+// of a core: the more looks, the less it matters that its own interrupts wake waiting threads as well.
+#define EXACT_SHARE 4
+#define IDLE_CHECK 1000000 // 100 ms in 100 ns
+#define LONGEST_CLOCK 20000 // 2 ms: with a coarser clock the spin would cost too much
+#define QUIET_LOOKS 64      // after so many looks in which no thread of the app had run, the loop does not spin: an app that waits costs nothing
+
+static u64 next_random(u64 *random)
+{
+    *random ^= *random << 13; *random ^= *random >> 7; *random ^= *random << 17;
+    return *random;
+}
+
 // The time to the next look, exponentially distributed: then at every moment the next look is as near as at any other,
-// whatever the app does in step with a clock, with this loop, or with a wait that has just ended.
+// whatever the app does in step with a clock or with this loop.
 static i64 random_time(u64 *random, i64 mean)
 {
-    u32 zeros;
-    i64 fraction;
-    *random ^= *random << 13; *random ^= *random >> 7; *random ^= *random << 17;
-    zeros = (u32)__builtin_clzll(*random | 1);
-    fraction = (i64)((*random << zeros << 1) >> 54); // of 1024
+    u64 value = next_random(random);
+    u32 zeros = (u32)__builtin_clzll(value | 1);
+    i64 fraction = (i64)((value << zeros << 1) >> 54); // of 1024
     return mean * ((i64)(zeros + 1) * 1024 - fraction) / 1024 * 693 / 1000; // -ln of a number from 0 to 1
+}
+
+// How long the shortest timer takes, in ticks of the performance counter: the time from one interrupt of the clock to the
+// next. The median of some: one that ended late is followed by a short one. 0 where the clock is too coarse.
+static i64 clock_interval(HANDLE timer, i64 frequency)
+{
+    i64 last = 0, at, one = -1, gaps[9];
+    int n, m;
+    for (n = 0; n < 10; n++)
+    {
+        if (!SetWaitableTimer(timer, &one, 0, 0, 0, 0) || WaitForSingleObject(timer, 100) != 0) return 0;
+        QueryPerformanceCounter(&at);
+        if (n > 0)
+        {
+            if ((at - last) * 10000000 / frequency > 5 * LONGEST_CLOCK) return 0;
+            for (m = n - 1; m > 0 && gaps[m - 1] > at - last; m--) gaps[m] = gaps[m - 1];
+            gaps[m] = at - last;
+        }
+        last = at;
+    }
+    return gaps[4] * 10000000 / frequency > LONGEST_CLOCK ? 0 : gaps[4];
 }
 
 // Runs until the stop event is set. 0, or the error of the call that failed.
@@ -261,7 +302,9 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     u32 result = 0;
     i64 frequency, busy = 0; // CPU cycles per look, on average
     i64 share = MACHINE_SHARE / s->processors;
-    u64 used;
+    i64 interval, guard, target, checked;
+    u64 used, idle = 0, idle_before = 0, kernel, user;
+    int exact = 0, spun = 0, quiet = 0;
     if (share > LEAST_SHARE) share = LEAST_SHARE;
     if (share < MOST_SHARE) share = MOST_SHARE;
     QueryPerformanceFrequency(&frequency);
@@ -272,20 +315,49 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     SetThreadPriority(CURRENT_THREAD, THREAD_PRIORITY_TIME_CRITICAL);
     handles[0] = s->stop;
     handles[1] = timer;
+    interval = clock_interval(timer, frequency);
+    guard = interval + interval / 8;
+    s->clock = (u64)(interval * 10000000 / frequency);
+    GetSystemTimes(&idle_before, &kernel, &user);
+    QueryPerformanceCounter(&checked);
+    target = checked;
     for (;;)
     {
         i64 due, asked, before, now, period = s->period;
-        int waited;
-        i64 least = busy * 10000 / s->cycles_per_ms * share;
+        int waited = 0;
+        i64 least = busy * 10000 / s->cycles_per_ms * (exact ? EXACT_SHARE : share);
         u32 i, count, woke;
         u64 own;
         if (period < least) period = least;
         due = random_time(&random, period);
-        waited = due >= SHORTEST_WAIT;
         // Every time on another core: where all are busy, the thread that has to make room is not always the same one.
         SetThreadIdealProcessor(CURRENT_THREAD, (u32)(s->ticks % s->processors));
-        if (waited)
+        if (exact && quiet < QUIET_LOOKS)
         {
+            QueryPerformanceCounter(&now);
+            if (!spun) target = now;
+            spun = 1;
+            target += due * frequency / 10000000;
+            if (target < now) target = now;
+            if (target - now > guard)
+            {
+                due = -((target - now - guard) * 10000000 / frequency);
+                if (due > -1) due = -1;
+                if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
+                woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
+                if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
+                QueryPerformanceCounter(&now);
+                // Too late for that moment: then at another one, and not at this interrupt.
+                if (now > target) target = now + (i64)(next_random(&random) % (u64)guard);
+            }
+            else if (WaitForSingleObject(s->stop, 0) == 0) break;
+            do { __builtin_ia32_pause(); QueryPerformanceCounter(&before); } while (before < target);
+            s->exact++;
+        }
+        else if (due >= SHORTEST_WAIT)
+        {
+            waited = 1;
+            spun = 0;
             due = -due;
             if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
             woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
@@ -295,10 +367,12 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         else
         {
             if (WaitForSingleObject(s->stop, 0) == 0) break;
+            spun = 0;
             QueryPerformanceCounter(&asked);
             do QueryPerformanceCounter(&before); while ((before - asked) * 10000000 / frequency < due);
         }
         s->ticks++;
+        quiet++;
         count = __atomic_load_n(&s->slot_count, __ATOMIC_ACQUIRE);
         for (i = 0; i < count; i++)
         {
@@ -308,14 +382,15 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             if (state == SLOT_RETIRE) { __atomic_store_n(&slot->state, SLOT_FREE, __ATOMIC_RELEASE); continue; }
             if (state != SLOT_LIVE || !QueryThreadCycleTime(slot->thread, &first)) continue;
             if (first == slot->seen_cycles) continue; // it has not run since the last tick
+            quiet = 0;
             seen = slot->seen_cycles;
             slot->seen_cycles = first;
             // On a CPU at this moment? Then its cycles go on. A thread that ran and waits now would show its wait.
             if (!QueryThreadCycleTime(slot->thread, &second)) continue;
             if (second == first) { s->off_cpu++; continue; }
-            // The clock interrupt that ended our wait wakes threads of the app whose timers are due as well. One that has run
-            // no longer than since then was not running at the moment of the look; without this, whatever a thread does
-            // first after a wait had up to three times its CPU time. The next look can be as near as any: it is not lost.
+            // Right after a timer: the interrupt that ended it woke threads of the app as well. One that has run no longer
+            // than since then was not running at the moment of the look; without this, whatever a thread does first after
+            // a wait had up to three times its CPU time (and with it, it has too little: see above).
             QueryPerformanceCounter(&now);
             if (waited && (i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; continue; }
             sample(s, slot, second, period, context);
@@ -326,6 +401,18 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         QueryThreadCycleTime(CURRENT_THREAD, &own);
         busy += ((i64)(own - used) - busy) / 16;
         used = own;
+        // Is a core idle? Of the whole machine: the spin must not take time from another program either. Once it spins,
+        // it stays with it down to half a core, as a part of what is missing then is its own.
+        if (guard && (now - checked) * 10000000 / frequency >= IDLE_CHECK && GetSystemTimes(&idle, &kernel, &user))
+        {
+            i64 tenths = (i64)(idle - idle_before) * 10 / ((now - checked) * 10000000 / frequency);
+            int free = tenths >= (exact ? 5 : 10);
+            if (s->options & 1) free = 0;
+            if (s->options & 2) free = 1;
+            exact = free;
+            idle_before = idle;
+            checked = now;
+        }
     }
     CloseHandle(timer);
     return result;

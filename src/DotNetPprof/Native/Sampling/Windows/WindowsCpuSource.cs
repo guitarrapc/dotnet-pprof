@@ -116,6 +116,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
         _native->Processors = s_processors;
+        _native->Options = uint.Parse(Environment.GetEnvironmentVariable("DPP_OPTIONS") ?? "0"); // EXPERIMENT
         _native->CyclesPerMillisecond = Math.Max(1, (long)(1e6 / s_nanosPerCycle.Value));
         _native->LockLoader = lockLoader;
         _native->UnlockLoader = unlockLoader;
@@ -147,8 +148,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     public string CpuComment =>
         "dotnet-pprof: on-CPU, sampled by the OS (Windows): at random moments the threads that are on a CPU are stopped for some microseconds; " +
         "CPU time of each thread from its cycle counter, user and kernel mode; stacks by unwind tables; " +
-        "a function that runs for less than about 1 ms at a time right after a wait is approximate; " +
-        $"the threads were looked at {Statistics.Ticks} times: a function that ran at only a few of those moments can be far off by chance";
+        $"the threads were looked at {Statistics.Ticks} times: a function that ran at only a few of those moments can be far off by chance; " +
+        $"{Statistics.Exact} of the looks were at moments of their own, the others right after an interrupt of the clock, as no core was idle: " +
+        "those see too seldom or too often what a thread does in the first millisecond after a wait";
 
     public void OpenWindow(long start)
     {
