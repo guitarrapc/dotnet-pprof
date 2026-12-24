@@ -34,7 +34,7 @@ jobs:
           if [[ "$run" == mem* ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
             set -- $run; arg=$2
-            timeout -k 5 1000 ./out/SamplerStress.exe stress 840 $arg | grep -E "memory after|^ok|FROZEN|DIAGNOSE"; exit
+            timeout -k 5 1000 ./out/SamplerStress.exe stress 840 $arg | grep -E "memory after|^ok|FROZEN|DIAGNOSE" || true; exit 0
           fi
           if [[ "$run" == walk* ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out

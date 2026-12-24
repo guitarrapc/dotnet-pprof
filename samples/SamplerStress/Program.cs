@@ -255,6 +255,7 @@ static unsafe partial class Stress
     private static void Diagnose(List<Worker> workers, string sampler)
     {
         var still = workers.Where(w => w.LastChange != 0 && Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10).ToList();
+        if (still.Count == 0) return;
         Console.WriteLine($"DIAGNOSE ({sampler}): {still.Count} of {workers.Count} workers without a step for 10 s: {string.Join(' ', still.GroupBy(w => w.Name).Select(g => $"{g.Key}:{g.Count()}"))}");
         var at = workers.ToDictionary(w => w, w => Interlocked.Read(ref w.Steps));
         for (var round = 0; round < 3; round++)
@@ -398,7 +399,7 @@ static unsafe partial class Stress
         return workers.Select((w, i) => (w.Name, Rate: (Interlocked.Read(ref w.Steps) - before[i]) / clock.Elapsed.TotalSeconds)).GroupBy(x => x.Name).ToDictionary(g => g.Key, g => g.Sum(x => x.Rate));
     }
 
-    private static long s_lastCheck;
+    private static long s_lastCheck, s_firstCheck;
 
     private static string Check(List<Worker> workers)
     {
@@ -409,10 +410,14 @@ static unsafe partial class Stress
         {
             var steps = Interlocked.Read(ref w.Steps);
             if (steps != w.LastSteps || w.LastChange == 0) { (w.LastSteps, w.LastChange) = (steps, now); moved++; }
-            else if (frozen == "" && Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10) frozen = w.Name;
+            // Not one step in 10 s, and in 30 times what a step of this worker takes on this machine: with 50 times as many
+            // threads as cores, a worker that starts threads took 16 s for a step on a runner, with or without a sampler.
+            else if (frozen == "" && Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds is var still && still > 10 &&
+                still > 30 * Stopwatch.GetElapsedTime(s_firstCheck, now).TotalSeconds / Math.Max(1, steps)) frozen = w.Name;
         }
+        if (s_firstCheck == 0) s_firstCheck = now;
         var gap = s_lastCheck == 0 ? 0 : Stopwatch.GetElapsedTime(s_lastCheck, now).TotalSeconds;
-        if (frozen != "" || gap > 5) Console.WriteLine($"DIAGNOSE: {gap:0.0} s since the last check, {moved} of {workers.Count} workers have moved since then; frozen: '{frozen}'");
+        if (frozen != "" || gap > 10) Console.WriteLine($"DIAGNOSE: {gap:0.0} s since the last check, {moved} of {workers.Count} workers have moved since then; frozen: '{frozen}'");
         s_lastCheck = now;
         return frozen;
     }
