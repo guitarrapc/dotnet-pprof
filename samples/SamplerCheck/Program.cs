@@ -26,12 +26,12 @@ var leafThreeUnits = Timed.Calibrate(Work.LeafThree, 20_000);
 var small = new (string Name, Action Body)[] { ("SmallSort", Work.SmallSort), ("SmallJson", Work.SmallJson), ("SmallHash", Work.SmallHash), ("SmallStrings", Work.SmallStrings) };
 var smallUnits = small.Select(x => Timed.Calibrate(x.Body, 3000)).ToArray();
 
-// How many calls of the small functions make about half a millisecond.
+// How many calls of the small functions make about a millisecond and a half.
 var burstCalls = small.Take(3).Select(x =>
 {
     var start = Stopwatch.GetTimestamp();
     for (var i = 0; i < 200; i++) x.Body();
-    return Math.Max(1, (int)(100 / Stopwatch.GetElapsedTime(start).TotalMilliseconds));
+    return Math.Max(1, (int)(300 / Stopwatch.GetElapsedTime(start).TotalMilliseconds));
 }).ToArray();
 
 var scenarios = new Dictionary<string, Action>
