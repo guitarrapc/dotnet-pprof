@@ -33,7 +33,7 @@ typedef struct {
     uint64_t sampler_cpu_ns, late_max_ns, elapsed_ns, listed, stale_cpu_ns, skipped;
 } stats_t;
 
-typedef struct { thread_t port; uint64_t tid, cpu; int seen; } known_t;
+typedef struct { thread_t port; uint64_t tid, cpu; int seen, quiet; } known_t;
 
 typedef struct {
     pthread_t thread;
@@ -114,6 +114,17 @@ __attribute__((noinline)) static int read_thread(sampler_t *s, thread_t port, ui
     return count;
 }
 
+// Not in the window: a system call that also answers when the code is gone.
+static int behind_system_call(uint64_t pc) {
+#if defined(__arm64__)
+    uint32_t code = 0; const uint32_t call = 0xD4001001u; // svc #0x80
+#else
+    uint16_t code = 0; const uint16_t call = 0x050Fu; // syscall
+#endif
+    mach_vm_size_t got = 0;
+    return mach_vm_read_overwrite(mach_task_self(), pc - sizeof code, sizeof code, (mach_vm_address_t)&code, &got) == KERN_SUCCESS && code == call;
+}
+
 static void emit(sampler_t *s, uint32_t flags, uint64_t tid, uint64_t time, uint64_t cpu, int frames) {
     uint32_t bytes = (uint32_t)(sizeof(record_t) + frames * 8);
     uint64_t head = atomic_load_explicit(&s->head, memory_order_relaxed), tail = atomic_load_explicit(&s->tail, memory_order_acquire);
@@ -142,7 +153,7 @@ static void list_threads(sampler_t *s, thread_t self) {
         if (s->count == s->capacity) { s->capacity *= 2; s->known = realloc(s->known, s->capacity * sizeof(known_t)); } // nothing is stopped here
         uint64_t cpu = 0; int running;
         if (s->stats.listed == 1) thread_cpu(ports[i], &cpu, &running); // threads that begin later count from 0
-        s->known[s->count++] = (known_t){ ports[i], id.thread_id, cpu, 1 }; // keeps the right, so the name is not reused
+        s->known[s->count++] = (known_t){ ports[i], id.thread_id, cpu, 1, 0 }; // keeps the right, so the name is not reused
         if (s->stats.listed == 1) emit(s, 0, id.thread_id, to_ns(mach_absolute_time()), cpu, 0);
     }
     vm_deallocate(mach_task_self(), (vm_address_t)ports, count * sizeof(thread_t));
@@ -178,7 +189,14 @@ static void *run(void *arg) {
         for (int i = 0; i < s->count; i++) {
             known_t *k = &s->known[i];
             uint64_t before; int running;
+            // A thread that did nothing for a while is looked at in one of 8 ticks, chosen at random: that a program has
+            // hundreds of waiting threads must not cost much. Its samples get fewer when it wakes up, not wrong.
+            if (k->quiet >= 16) {
+                random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+                if (random & 0x700) continue;
+            }
             if (!thread_cpu(k->port, &before, &running)) continue;
+            k->quiet = running || before != k->cpu ? 0 : k->quiet + 1;
             if (!running) {
                 if (before != k->cpu) { k->cpu = before; emit(s, 0, k->tid, to_ns(mach_absolute_time()), before, 0); s->stats.waits++; }
                 continue;
@@ -192,11 +210,11 @@ static void *run(void *arg) {
             } else frames = read_thread(s, k->port, &flags, &cpu);
             uint64_t end = mach_absolute_time(), window = to_ns(end - start);
             if (frames == 0) { s->stats.failed++; continue; }
-            // Only a thread that is on a core right now is a sample: its CPU time went on until it was stopped. One that is
-            // ready and waits for a core has a stack that says nothing about the CPU time it used, often that of a wait.
-            // Nor one that this very tick woke: the kernel lets timers of the app fire together with ours, so these are many,
-            // always at the start of their work. In both cases the CPU time stays for the next sample of the thread.
-            if (cpu == before || cpu - k->cpu <= to_ns(end - now)) { s->stats.skipped++; continue; }
+            // This very tick woke it: not a sample. The kernel lets timers of the app fire together with ours, so these are
+            // many, always at the start of their work. Nor one that was woken and did not run yet: its stack is that of the
+            // wait. (Its CPU time stands still and it is just behind a system call. One that stands still elsewhere lost its
+            // core, maybe to this thread: its stack is where it used its time.) The CPU time stays for its next sample.
+            if (cpu - k->cpu <= to_ns(end - now) || (cpu == before && behind_system_call(s->scratch[0]))) { s->stats.skipped++; continue; }
             s->stats.samples++;
             s->stats.stale_cpu_ns += cpu - before;
             s->stats.window_total_ns += window;

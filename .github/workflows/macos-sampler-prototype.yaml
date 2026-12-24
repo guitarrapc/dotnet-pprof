@@ -13,7 +13,11 @@ jobs:
       matrix:
         include:
           - { os: macos-15-intel, what: "others", runs: 1 }
+          - { os: macos-15-intel, what: "none recursion,gc,allocate,exceptions,jit,threads,locks,tasks", runs: 12 }
+          - { os: macos-15-intel, what: "native recursion,gc,allocate,exceptions,jit,threads,locks,tasks", runs: 12 }
           - { os: macos-latest, what: "others", runs: 1 }
+          - { os: macos-latest, what: "none recursion,gc,allocate,exceptions,jit,threads,locks,tasks", runs: 12 }
+          - { os: macos-latest, what: "native recursion,gc,allocate,exceptions,jit,threads,locks,tasks", runs: 12 }
     name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
@@ -31,4 +35,4 @@ jobs:
           set -- ${{ matrix.what }}
           [ -n "${2:-}" ] && export KINDS=$2
           if [ $1 = others ]; then DOTNET_PerfMapEnabled=1 ./run.sh 200 accuracy; ./run.sh 200 overhead; exit; fi
-          for i in $(seq ${{ matrix.runs }}); do SUDO=sudo ./watch.sh stress 60 $1 300; done
+          for i in $(seq ${{ matrix.runs }}); do SUDO=sudo ./watch.sh stress 25 $1 1000; done
