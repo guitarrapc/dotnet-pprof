@@ -28,14 +28,17 @@ public enum QualityIssueKind
 {
     /// <summary>
     /// The OS sampler could not run, so the runtime's sampler made the profile: the message has the reason and the fix.
-    /// Such a profile has <see cref="RuntimeSampler"/> too, which says what is approximate in it.
+    /// The profile is <see cref="QualityLevel.Degraded"/>, because the better one can be had.
+    /// Such a profile has <see cref="RuntimeSampler"/> too, which says what is not exact in it.
     /// </summary>
     SamplerFallback,
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
     /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows, macOS, a BenchmarkDotNet benchmark).
-    /// The share of a function, the top entry included, can be far from the time it used, not only the totals: check a
-    /// hot spot another way before acting on it. The profile is <see cref="QualityLevel.Degraded"/>.
+    /// A function that runs for less than about a millisecond at a time can be misplaced. With
+    /// <see cref="QualityIssue.Degrades"/> the share of any function, the top entry included, can be far from the
+    /// time it used: the CPU time that the OS counted for each thread could not be read for the recording, or it is a
+    /// benchmark's. Without, the amounts of a cpu profile are the OS's CPU time.
     /// </summary>
     RuntimeSampler,
     /// <summary>

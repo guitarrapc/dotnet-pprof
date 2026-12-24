@@ -41,15 +41,15 @@ public enum CpuSampler
 {
     /// <summary>
     /// The OS wherever it can sample (Linux, the current process), under JIT and NativeAOT. Under JIT, where it
-    /// cannot (another OS, another process, perf_event refused), the runtime's sampler: the profile is degraded
-    /// (<see cref="QualityIssueKind.RuntimeSampler"/>) and says in its comments what is approximate (<c>go tool pprof -comments</c>).
+    /// cannot (another OS, another process, perf_event refused), as <see cref="Runtime"/>; where perf_event was
+    /// refused the profile is degraded (<see cref="QualityIssueKind.SamplerFallback"/>) and says how to allow it.
     /// </summary>
     Auto,
     /// <summary>
-    /// The .NET runtime's SampleProfiler (EventPipe): threads while they run managed code, with source lines.
-    /// Approximate, and its profile is degraded (<see cref="QualityIssueKind.RuntimeSampler"/>): the share of a function,
-    /// the top entry included, can be far from the CPU time it used; a thread that waits for a core (preempted) still
-    /// counts, native code does not. JIT only.
+    /// The .NET runtime's SampleProfiler (EventPipe) for where each thread was, with source lines, and the CPU time
+    /// that the OS counted for the thread for how much it used. Totals and functions that run for milliseconds are
+    /// right; a function that runs for less than about a millisecond at a time can be misplaced, and native code has
+    /// no frames of its own (<see cref="QualityIssueKind.RuntimeSampler"/>). JIT only.
     /// </summary>
     Runtime,
     /// <summary>

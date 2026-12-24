@@ -75,7 +75,7 @@ Duration: 3.56s, Total samples = 4.09s (114.94%)
      ...
 ```
 
-On Linux the CPU profile is sampled by the OS: every thread and all code, the native libraries (`[libcrypto.so.3]` under `Work.Hash`) and the time in the kernel (`[kernel]`) included, so a plain `-top` shows native frames first; `-show` keeps the C# frames (`-top -cum` shows them all). The `dotnet-pprof ...` lines in the header are comments written by this library: how the profile was sampled, and whether anything was lost. On Windows and macOS the CPU profile comes from the runtime's sampler and says it is approximate: the share of a function, the top entry included, can be far from the CPU time it used, so check a hot spot another way before acting on it. (The GIF above was recorded with that sampler.)
+On Linux the CPU profile is sampled by the OS: every thread and all code, the native libraries (`[libcrypto.so.3]` under `Work.Hash`) and the time in the kernel (`[kernel]`) included, so a plain `-top` shows native frames first; `-show` keeps the C# frames (`-top -cum` shows them all). The `dotnet-pprof ...` lines in the header are comments written by this library: how the profile was sampled, and whether anything was lost. On Windows and macOS the stacks come from the runtime's sampler and the amounts from the CPU time that the OS counted for each thread: no native frames, and a function that runs for less than about a millisecond at a time can be misplaced (the comments say so). (The GIF above was recorded with that sampler.)
 
 ## 2. Web app: `go tool pprof <URL>`
 
