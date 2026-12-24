@@ -270,7 +270,8 @@ static class Accuracy
                 if (!seen.Any(f => f.StartsWith("Work.")))
                 {
                     unnamed += nanos;
-                    var key = string.Join(" < ", stack.Take(Math.Min(end, 7)).Select((x, i) => names.FindAny(i == 0 ? x : x - 1)).Select(n => n.StartsWith("0x") ? "?" : n.Length > 45 ? n[..45] : n));
+                    if (!seen.Contains("Accuracy.Mix")) continue;
+                    var key = string.Join(" < ", stack.Take(Math.Min(end, 5)).Select((x, i) => names.FindAny(i == 0 ? x : x - 1)).Select(n => n.StartsWith("0x") ? "?" : n.Length > 45 ? n[..45] : n));
                     lost[key] = lost.GetValueOrDefault(key) + nanos;
                 }
             }

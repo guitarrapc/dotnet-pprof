@@ -192,9 +192,11 @@ static void *run(void *arg) {
             } else frames = read_thread(s, k->port, &flags, &cpu);
             uint64_t end = mach_absolute_time(), window = to_ns(end - start);
             if (frames == 0) { s->stats.failed++; continue; }
-            // It did not run when this tick began (it is ready and has not run, or it woke up since): not a sample. The kernel
-            // lets timers of the app fire together with ours, so such threads are many, always at the start of their work.
-            if (cpu - k->cpu <= to_ns(end - now)) { s->stats.skipped++; continue; }
+            // Only a thread that is on a core right now is a sample: its CPU time went on until it was stopped. One that is
+            // ready and waits for a core has a stack that says nothing about the CPU time it used, often that of a wait.
+            // Nor one that this very tick woke: the kernel lets timers of the app fire together with ours, so these are many,
+            // always at the start of their work. In both cases the CPU time stays for the next sample of the thread.
+            if (cpu == before || cpu - k->cpu <= to_ns(end - now)) { s->stats.skipped++; continue; }
             s->stats.samples++;
             s->stats.stale_cpu_ns += cpu - before;
             s->stats.window_total_ns += window;
