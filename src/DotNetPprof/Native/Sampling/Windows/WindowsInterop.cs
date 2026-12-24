@@ -84,8 +84,6 @@ internal unsafe struct NativeRecord
     public long Time;
     public ulong Cycles;
     public long Interval;
-    public long Wake;
-    public long Target;
     public uint StackBytes;
     public uint Flags;
     public fixed ulong Registers[17]; // Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8 .. R15, Rip
@@ -111,5 +109,5 @@ internal unsafe struct NativeSampler
     public nint Held;
     public ulong Holds;
     public ulong Ticks, Samples, Lost, Failed, Rescued, OffCpu;
-    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy, Woken, Grid;
+    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy, Woken, Exact, Clock;
 }

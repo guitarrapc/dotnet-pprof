@@ -17,7 +17,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
-//   SamplerStress phase <seconds> [sleep|event]  how long after a thread woke do the looks of the sampler see it?
+//   SamplerStress phase <seconds> [sleep|event] [busy]  how long after a thread woke do the looks of the sampler see it?
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 var mode = args.Length > 0 ? args[0] : "stress";
 var seconds = args.Length > 1 && int.TryParse(args[1], out var number) ? number : 30;
@@ -30,7 +30,7 @@ return mode switch
     "exit" => Exits.Run(seconds, sampler: args is not [.., "none"]),
     "exit-child" => Exits.Child(args[1], sampler: args is not [.., "none"]),
     "managed" => Stress.Run(seconds, native: false),
-    "phase" => Phase.Run(seconds, args.Length > 2 ? args[2] : "sleep"),
+    "phase" => Phase.Run(seconds, args.Length > 2 ? args[2] : "sleep", args is [.., "busy"]),
     _ => 1,
 };
 
@@ -572,13 +572,14 @@ static partial class Exits
 /// is counted by the time since that thread woke. Looks at moments that have nothing to do with the app give the same
 /// number for every part of the work; a sampler in step with the waits of the app does not.
 /// "sleep": the wait is a timer (Thread.Sleep). "event": another thread wakes them, at moments of its own.
+/// "busy" as a fourth argument: every core has a thread that never waits, so that the sampler does not spin.
 /// </summary>
 static unsafe class Phase
 {
     private const int History = 256, WorkMicros = 1500, BinMicros = 50;
-    private sealed class Worker { public uint Tid; public readonly long[] Starts = new long[History]; public long Count; public readonly long[] All = new long[1 << 16]; }
+    private sealed class Worker { public uint Tid; public readonly long[] Starts = new long[History]; public long Count; }
 
-    public static int Run(int seconds, string wait)
+    public static int Run(int seconds, string wait, bool busy)
     {
         var stop = false;
         var workers = Enumerable.Range(0, 2).Select(_ => new Worker()).ToArray();
@@ -592,7 +593,6 @@ static unsafe class Phase
                 if (wait == "sleep") Thread.Sleep(5); else signal.Wait();
                 var start = Stopwatch.GetTimestamp();
                 Volatile.Write(ref w.Starts[w.Count % History], start);
-                w.All[w.Count & 0xFFFF] = start;
                 Volatile.Write(ref w.Count, w.Count + 1);
                 while (Stopwatch.GetTimestamp() - start < work) { }
             }
@@ -609,21 +609,15 @@ static unsafe class Phase
                     signal.Release(workers.Length);
                 }
             }) { IsBackground = true });
-        // One thread that always runs: every look has a sample of it, with the moment it was planned for.
-        uint beacon = 0;
-        threads.Add(new Thread(() => { beacon = WindowsInterop.GetCurrentThreadId(); while (!Volatile.Read(ref stop)) { } }) { IsBackground = true });
-        var looks = new List<(long Target, long Wake, long Time)>();
+        if (busy)
+            for (var i = 0; i < Environment.ProcessorCount; i++) threads.Add(new Thread(() => { while (!Volatile.Read(ref stop)) { } }) { IsBackground = true });
         foreach (var t in threads) t.Start();
         Thread.Sleep(500);
 
         var bins = new long[WorkMicros / BinMicros];
-        var timers = new long[40];
-        long spun = 0;
-        var kinds = new long[3, 5];
         long outside = 0;
         void Look(NativeRecord* record)
         {
-            if (record->Tid == beacon) looks.Add((record->Target, record->Wake, record->Time));
             foreach (var w in workers)
             {
                 if (w.Tid != record->Tid) continue;
@@ -631,22 +625,7 @@ static unsafe class Phase
                 for (var i = 0; i < History; i++)
                     if (Volatile.Read(ref w.Starts[i]) is var start && start <= record->Time && start > best) best = start;
                 var micros = (record->Time - best) * 1_000_000 / Stopwatch.Frequency;
-                if (best != 0 && micros < WorkMicros)
-                {
-                    bins[micros / BinMicros]++;
-                    // When did the timer of this look end, against the moment the thread woke?
-                    {
-                        // Which looks see the first, the second and the third half millisecond of the work?
-                        var row = micros < 100 ? -1 : micros < 500 ? 0 : micros < 1000 ? 1 : 2;
-                        var since = (record->Wake - best) * 1_000_000 / Stopwatch.Frequency;
-                        var spin = (record->Time - record->Wake) * 1_000_000 / Stopwatch.Frequency;
-                        var kind = record->Wake == 0 ? 0 : since is >= -100 and < 100 ? 1 : spin < 60 ? 2 : since < 0 ? 3 : 4;
-                        if (row >= 0) kinds[row, kind]++;
-                    }
-                    if (record->Wake == 0) spun++;
-                    else if ((record->Wake - best) * 1_000_000 / Stopwatch.Frequency is var timer && timer >= -1000 && timer < 1000) timers[(timer + 1000) / BinMicros]++;
-                }
-                else outside++;
+                if (best != 0 && micros < WorkMicros) bins[micros / BinMicros]++; else outside++;
             }
         }
         NativeSampler statistics;
@@ -661,36 +640,15 @@ static unsafe class Phase
         }
         Volatile.Write(ref stop, true);
         var bursts = workers.Sum(w => Volatile.Read(ref w.Count));
-        var mean = bins.Average();
-        Console.WriteLine($"{wait}, options {Environment.GetEnvironmentVariable("DPP_OPTIONS") ?? "0"}: {statistics.Ticks} looks, {statistics.Samples} samples, {statistics.Woken} left out as just woken (option 4: late), timer every {statistics.Grid / 10.0:0} us, {bursts} times at work, {outside} samples outside the work");
+        // The first 100 us are not counted: a thread is seen only some ten microseconds after it has started.
+        var mean = bins.Skip(2).Average();
+        Console.WriteLine($"{wait}{(busy ? ", every core busy" : "")}: {statistics.Ticks} looks, {statistics.Exact} of them at moments of their own, {statistics.Samples} samples, " +
+            $"{statistics.Woken} left out as just woken, a timer takes {statistics.Clock / 10.0:0} us, {bursts} times at work, {outside} samples outside the work");
         Console.WriteLine("microseconds since the thread woke: looks that saw it there, and against the mean (1.00 everywhere: no bias)");
         for (var i = 0; i < bins.Length; i++)
             Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
-        Console.WriteLine($"the timer of the look ended so long after the thread woke (looks without a timer: {spun})");
-        for (var i = 0; i < timers.Length; i++) Console.Write($"{i * BinMicros - 1000}:{timers[i]} ");
-        Console.WriteLine();
-        // Every look, by the time from the last waking of a worker to the moment it was planned for.
-        var starts = workers.SelectMany(w => w.All.Take((int)Math.Min(w.Count, w.All.Length))).Order().ToArray();
-        var planned = new long[30]; var done = new long[30]; var late = new long[30]; var lateness = new long[30];
-        foreach (var (target, wake, time) in looks)
-        {
-            if (target == 0) continue;
-            foreach (var (moment, counts) in new[] { (target, planned), (time, done) })
-            {
-                var at = Array.BinarySearch(starts, moment);
-                if (at < 0) at = ~at - 1;
-                if (at < 0) continue;
-                var bin = (moment - starts[at]) * 1_000_000 / Stopwatch.Frequency / 100;
-                if (bin >= 30) continue;
-                counts[bin]++;
-                if (counts == planned && wake > target) { late[bin]++; lateness[bin] += (wake - target) * 1_000_000 / Stopwatch.Frequency; }
-            }
-        }
-        Console.WriteLine($"all {looks.Count} looks by the time since a worker woke, in steps of 100 us: planned / done / of the planned ones late (mean us late)");
-        for (var i = 0; i < 30; i++) Console.Write($"{i * 100}:{planned[i]}/{done[i]}/{late[i]}({(late[i] > 0 ? lateness[i] / late[i] : 0)}) ");
-        Console.WriteLine();
-        Console.WriteLine("looks by part of the work: without a timer / timer ended as the thread woke / look right at the end of the timer / timer ended before the thread woke / after");
-        for (var row = 0; row < 3; row++) Console.WriteLine($"part {row}: {kinds[row, 0]} / {kinds[row, 1]} / {kinds[row, 2]} / {kinds[row, 3]} / {kinds[row, 4]}");
+        double Part(int from, int to) => bins.Skip(from / BinMicros).Take((to - from) / BinMicros).Sum() / (double)((to - from) / BinMicros) / mean;
+        Console.WriteLine($"by parts: 100 to 500 us {Part(100, 500):0.00}, 500 to 1000 us {Part(500, 1000):0.00}, 1000 to 1500 us {Part(1000, 1500):0.00}");
         return 0;
     }
 }
