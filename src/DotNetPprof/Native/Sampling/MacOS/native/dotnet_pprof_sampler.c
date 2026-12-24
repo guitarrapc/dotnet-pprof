@@ -61,7 +61,7 @@ typedef struct {
     _Atomic uint64_t hold;
     _Atomic uint64_t hold_since;  // mach time
     _Atomic int32_t hold_count;   // how often the thread was suspended before the loop's own time
-    _Atomic uint64_t verdict;     // of the watching thread, about the hold it took: the hold's word with RESUMED or NOT_YET
+    _Atomic uint64_t verdict;     // the hold that the watching thread took last and resumed
     _Atomic uint64_t verdict_time;
     _Atomic uint64_t idle_until;  // mach time: the loop holds no thread before, so the watching thread may sleep as long
     uint64_t hold_number;
@@ -82,7 +82,7 @@ static inline uint64_t now_ns(void) { return to_ns(mach_absolute_time()); }
 // Without the signature that arm64e system code puts into the high bits of a return address.
 static inline uint64_t strip(uint64_t address) { return address & 0x00007FFFFFFFFFFFull; }
 
-enum { PENDING = 1, HELD = 2, RESUMING = 3, RESUMED = 1, NOT_YET = 2 };
+enum { PENDING = 1, HELD = 2, RESUMING = 3 };
 
 static int suspended_times(dpp_port port, int32_t *count) {
     dpp_thread_basic_info info; uint32_t n = DPP_COUNT(info, int32_t);
@@ -272,8 +272,7 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
             resumed_at = mach_absolute_time();
             thread_resume(k->port);
             if (atomic_exchange(&s->hold, 0) != (word | RESUMING)) {
-                uint64_t verdict;
-                while (((verdict = atomic_load(&s->verdict)) & ~3ull) != word) mach_wait_until(mach_absolute_time() + from_ns(20000));
+                while ((atomic_load(&s->verdict) & ~3ull) != word) mach_wait_until(mach_absolute_time() + from_ns(20000));
                 resumed_at = atomic_load(&s->verdict_time);
                 s->stats.rescued++;
             }
@@ -281,12 +280,9 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     }
     uint64_t end = mine && resumed_at != 0 ? resumed_at : mach_absolute_time();
     if (!mine) {
-        // The watching thread took it, because this one stood still. It says what it did: resumed the thread, or found
-        // that it was not suspended yet. Then it is now, and this thread resumes it.
-        uint64_t verdict;
-        while (((verdict = atomic_load(&s->verdict)) & ~3ull) != word) mach_wait_until(mach_absolute_time() + from_ns(20000));
-        if ((verdict & 3) == NOT_YET) { if (suspended) thread_resume(k->port); end = mach_absolute_time(); }
-        else end = atomic_load(&s->verdict_time);
+        // The watching thread took it and resumed the thread, because this one stood still.
+        while ((atomic_load(&s->verdict) & ~3ull) != word) mach_wait_until(mach_absolute_time() + from_ns(20000));
+        end = atomic_load(&s->verdict_time);
         s->stats.rescued++;
         frames = 0;
     }
@@ -334,17 +330,16 @@ static void *watch(void *argument) {
         uint64_t since = atomic_load(&s->hold_since), now = mach_absolute_time();
         int32_t before = atomic_load(&s->hold_count), count;
         if (now < since || to_ns(now - since) < HOLD_NANOS) continue;
-        // The loop is at its own resume call: only a thread that is still suspended after this time is resumed here.
-        if ((hold & 3) == RESUMING && (!suspended_times((dpp_port)(hold >> 2), &count) || count <= before)) continue;
-        if (!atomic_compare_exchange_strong(&s->hold, &hold, 0)) continue; // the loop went on
         dpp_port port = (dpp_port)(hold >> 2);
-        uint64_t verdict = RESUMED;
-        // Not suspended yet: the loop stood still before its call. A resume now would do nothing, or end a suspension
-        // that is somebody else's.
-        if ((hold & 3) == PENDING && (!suspended_times(port, &count) || count <= before)) verdict = NOT_YET;
-        else thread_resume(port);
+        // The loop is in its call that suspends the thread, or in the one that resumes it: only a thread that is
+        // suspended now is resumed here (a resume would else do nothing, or end a suspension that is somebody else's).
+        // The hold stays, and the next look asks again: the loop can wait in its call for long before the thread is
+        // suspended (a 0.9 s hold was seen when the hold was given up at this point).
+        if ((hold & 3) != HELD && (!suspended_times(port, &count) || count <= before)) continue;
+        if (!atomic_compare_exchange_strong(&s->hold, &hold, 0)) continue; // the loop went on
+        thread_resume(port);
         atomic_store(&s->verdict_time, mach_absolute_time());
-        atomic_store(&s->verdict, (hold & ~3ull) | verdict);
+        atomic_store(&s->verdict, hold & ~3ull);
     }
     return 0;
 }
