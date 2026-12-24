@@ -33,20 +33,20 @@ jobs:
           echo "cores: $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo "$NUMBER_OF_PROCESSORS")"
       - name: Runtime sampler, as it is
         shell: bash
-        run: ./scripts/sampler-check.sh runtime 2>&1 | grep -v '^dotnet-pprof: the cpu profile'
+        run: ./scripts/sampler-check.sh runtime
       - name: Runtime sampler with the OS's CPU time per thread (read every 20 ms)
         shell: bash
         env:
           DOTNET_PPROF_CPU_CORRECTION: "1"
           DOTNET_PPROF_CPU_INTERVAL: "20"
-        run: ./scripts/sampler-check.sh runtime 2>&1 | grep -v '^dotnet-pprof: the cpu profile'
+        run: ./scripts/sampler-check.sh runtime
       - name: Runtime sampler with the OS's CPU time per thread (read every 100 ms)
         shell: bash
         env:
           DOTNET_PPROF_CPU_CORRECTION: "1"
           DOTNET_PPROF_CPU_INTERVAL: "100"
-        run: ./scripts/sampler-check.sh runtime 2>&1 | grep -v '^dotnet-pprof: the cpu profile'
+        run: ./scripts/sampler-check.sh runtime
       - name: OS sampler (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        run: ./scripts/sampler-check.sh os 2>&1 | grep -v '^dotnet-pprof: the cpu profile'
+        run: ./scripts/sampler-check.sh os
