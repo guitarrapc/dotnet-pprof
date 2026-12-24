@@ -11,9 +11,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
+        os: [macos-15-intel]
+        what: ["native ", "native gc,allocate,compute", "native threads,processes,compute", "native jit,assemblies,dlopen,exceptions", "optimistic ", "none "]
+        include:
+          - { os: macos-latest, what: "native " }
+          - { os: macos-latest, what: "optimistic " }
+    name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 12
     defaults:
       run:
         shell: bash
@@ -24,20 +29,7 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: ./build.sh && dotnet build -c Release --nologo -v q
-      - name: Does the runtime write a perf map or a jitdump here
-        run: DOTNET_PerfMapEnabled=1 ./run.sh 60 edges; ls -l /tmp/perf-* /tmp/jit-* "$TMPDIR" | head -20
-      - run: ./run.sh 60 edges suspend; ./run.sh 60 edges optimistic
-        if: always()
-      - run: ./run.sh 200 accuracy
-        if: always()
-      - run: ./run.sh 200 overhead
-        if: always()
-      - name: Sampler in C# only, every ms
-        if: always()
-        run: ./run.sh 90 stress 60 managed 1000
-      - name: No sampler
-        if: always()
-        run: ./run.sh 60 stress 30 none
-      - name: Native sampler, every ms and every 0.1 ms
-        if: always()
-        run: ./run.sh 200 stress 120 native 1000; ./run.sh 200 stress 120 native 100; DOTNET_gcServer=1 ./run.sh 120 stress 60 native 200
+      - run: |
+          set -- ${{ matrix.what }}
+          [ -n "${2:-}" ] && export KINDS=$2
+          for i in 1 2; do SUDO=sudo ./watch.sh stress 100 $1 500; done

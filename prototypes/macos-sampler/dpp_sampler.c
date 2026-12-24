@@ -18,6 +18,7 @@
 
 #define EXPORT __attribute__((visibility("default")))
 #define MAX_FRAMES 1000
+#define COPY_BYTES 32768
 #define FLAG_RUNNING 1u   // the thread was running or ready to run; else it waited and only its CPU time is reported
 #define FLAG_TRUNCATED 2u // the frame chain left the known stack or was too long
 #define FLAG_LINK 4u      // the last address is the link register (arm64)
@@ -44,6 +45,7 @@ typedef struct {
     known_t *known; int count, capacity;
     stats_t stats;
     uint64_t scratch[MAX_FRAMES + 2];
+    uint64_t copy[COPY_BYTES / 8]; // of the stack of a thread that runs on
 } sampler_t;
 
 static mach_timebase_info_data_t s_timebase;
@@ -57,7 +59,7 @@ static int thread_cpu(thread_t port, uint64_t *cpu, int *running) {
     mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT;
     if (thread_info(port, THREAD_EXTENDED_INFO, (thread_info_t)&info, &n) != KERN_SUCCESS) return 0;
     *cpu = info.pth_user_time + info.pth_system_time;
-    *running = info.pth_run_state == TH_STATE_RUNNING || info.pth_run_state == TH_STATE_UNINTERRUPTIBLE;
+    *running = info.pth_run_state == TH_STATE_RUNNING;
     return 1;
 }
 
@@ -83,11 +85,21 @@ __attribute__((noinline)) static int read_thread(sampler_t *s, thread_t port, ui
     vm_region_basic_info_data_64_t region; mach_msg_type_number_t rn = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t object = MACH_PORT_NULL;
     if (mach_vm_region(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&region, &rn, &object) == KERN_SUCCESS &&
         start <= sp && (region.protection & VM_PROT_READ)) {
-        uint64_t end = start + size, low = sp;
+        uint64_t end = start + size, low = sp, copied = 0, copied_end = 0;
         while (count < MAX_FRAMES) {
             if (fp == 0) break;
             if (fp < low || (fp & 7) || fp + 16 > end) { *flags |= FLAG_TRUNCATED; break; }
-            uint64_t next = ((volatile uint64_t *)fp)[0], ret = strip(((volatile uint64_t *)fp)[1]);
+            const volatile uint64_t *at = (const volatile uint64_t *)fp;
+            if (s->mode == MODE_OPTIMISTIC) { // the thread may end and its stack go away: the kernel reads it
+                if (fp < copied || fp + 16 > copied_end) {
+                    uint64_t from = copied_end == 0 ? sp & ~7ull : fp; mach_vm_size_t want = end - from < COPY_BYTES ? end - from : COPY_BYTES, got = 0;
+                    if (fp + 16 > from + want) from = fp, want = end - from < COPY_BYTES ? end - from : COPY_BYTES;
+                    if (mach_vm_read_overwrite(mach_task_self(), from, want, (mach_vm_address_t)s->copy, &got) != KERN_SUCCESS || got != want) { *flags |= FLAG_TRUNCATED; break; }
+                    copied = from; copied_end = from + want;
+                }
+                at = s->copy + (fp - copied) / 8;
+            }
+            uint64_t next = at[0], ret = strip(at[1]);
             if (ret == 0) break; // the first frame of the thread
             s->scratch[count++] = ret;
             low = fp + 16;
@@ -198,7 +210,6 @@ static void *run(void *arg) {
     }
     thread_cpu(self, &s->stats.sampler_cpu_ns, &running);
     s->stats.elapsed_ns = to_ns(mach_absolute_time() - began);
-    mach_port_deallocate(mach_task_self(), self);
     return NULL;
 }
 

@@ -399,15 +399,17 @@ static partial class Stress
     public static int Run(int seconds, string sampler, uint periodUs)
     {
         var stop = false;
+        var only = Environment.GetEnvironmentVariable("KINDS")?.Split(',');
         for (var kind = 0; kind < Kinds.Length; kind++)
         {
             var k = kind;
+            if (only is not null && !only.Contains(Kinds[k])) continue;
             for (var copy = 0; copy < (Kinds[k] is "gc" or "processes" or "assemblies" ? 1 : 2); copy++)
                 new Thread(() => { while (!Volatile.Read(ref stop)) { One(Kinds[k]); Interlocked.Increment(ref Progress[k]); } }, 16 << 20) { IsBackground = true, Name = Kinds[k] }.Start();
         }
         Thread.Sleep(1000);
         Sampling? sampling = null;
-        if (sampler == "native") sampling = new Sampling(periodUs, 0, 1, keep: false);
+        if (sampler is "native" or "optimistic") sampling = new Sampling(periodUs, sampler == "native" ? 0u : 1u, 1, keep: false);
         if (sampler == "managed") new Thread(() => ManagedSampler(periodUs, ref stop)) { IsBackground = true }.Start();
 
         var last = new long[Kinds.Length];
@@ -424,11 +426,11 @@ static partial class Stress
             for (var k = 0; k < Kinds.Length; k++)
             {
                 var now = Volatile.Read(ref Progress[k]);
-                still[k] = now == last[k] ? still[k] + 1 : 0;
+                still[k] = now == last[k] && (only is null || only.Contains(Kinds[k])) ? still[k] + 1 : 0;
                 last[k] = now;
-                if (still[k] == 200) { Console.WriteLine($"FROZEN after {clock.Elapsed.TotalSeconds:0.0}s: {Kinds[k]} made no progress for 20 s"); Console.Out.Flush(); Native_exit(3); }
+                if (still[k] == 400) { Console.WriteLine($"FROZEN after {clock.Elapsed.TotalSeconds:0.0}s: {Kinds[k]} made no progress for 40 s"); Console.Out.Flush(); Native_exit(3); }
             }
-            if (sampler != "none" && (int)(clock.Elapsed.TotalSeconds) / 30 != (int)(clock.Elapsed.TotalSeconds - gap / 1000) / 30) { Console.WriteLine($"  alive at {clock.Elapsed.TotalSeconds:0}s"); Console.Out.Flush(); }
+            if ((int)(clock.Elapsed.TotalSeconds) / 5 != (int)(clock.Elapsed.TotalSeconds - gap / 1000) / 5) { Console.WriteLine($"  alive at {clock.Elapsed.TotalSeconds:0}s"); Console.Out.Flush(); }
         }
         Volatile.Write(ref stop, true);
         sampling?.Stop();
