@@ -17,3 +17,6 @@ SetThreadPriority
 GetLastError
 QueryPerformanceFrequency
 SetThreadIdealProcessor
+GetProcessHeap
+HeapLock
+HeapUnlock

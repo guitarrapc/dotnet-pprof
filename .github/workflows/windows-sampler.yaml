@@ -10,9 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["stress 60 NOGC", "none 60 NOGC", "overhead 4", "overhead 12", "overhead 40", "check", "check 1", "check 2"]
+        run: ["exit 400 G0", "exit 400 G1", "exit 400 G2", "exit 400 none", "stress 60 G1", "stress 60 G2", "check", "check 1", "overhead 4"]
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-dotnet@v5
@@ -29,8 +29,9 @@ jobs:
             dotnet build benchmarks/Overhead -c Release -p:PublishAot=false --nologo -v q -o ovh
             for i in 1 2 3; do dotnet ovh/Overhead.dll --seconds 3 --runs 5 --threads ${run#* } --scenario "cpu,cpu(runtime)"; done; exit
           fi
-          if [[ "$run" == check* ]]; then ./scripts/sampler-check.sh os bursts,busy,blocking,leaves,parallel,oversubscribed; exit; fi
+          if [[ "$run" == check* ]]; then ./scripts/sampler-check.sh os wakes,bursts,busy,blocking,leaves,parallel,oversubscribed; exit; fi
+          if [[ "$run" == *G[012] ]]; then export DPP_GUARD=${run: -1}; run="${run% G*}"; fi
           if [[ "$run" == *NOGC ]]; then export NOGC=1; run="${run% NOGC}"; fi
           dotnet build samples/SamplerStress -c Release --nologo -v q -o out
           case "$run" in server*) export DOTNET_gcServer=1; run="stress 60" ;; none*) run="stress 60 none" ;; esac
-          timeout -k 5 200 ./out/SamplerStress.exe $run
+          timeout -k 5 420 ./out/SamplerStress.exe $run

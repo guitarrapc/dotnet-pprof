@@ -16,7 +16,7 @@ var dir = args.Length > 0 ? args[0] : "out";
 Directory.CreateDirectory(dir);
 string Arg(string name, string fallback) { var i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback; }
 var sampler = Arg("--sampler", "auto") switch { "runtime" => CpuSampler.Runtime, "os" => CpuSampler.Os, _ => CpuSampler.Auto };
-var wanted = Arg("--scenario", "ordinary,parallel,bursts,busy,blocking,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
+var wanted = Arg("--scenario", "ordinary,parallel,bursts,wakes,busy,blocking,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
 
 // Before any recording: what one cheap native call costs.
 var tinyNativeUnits = Timed.Calibrate(() => Work.TinyNative(), 2_000_000);
@@ -104,6 +104,17 @@ var scenarios = new Dictionary<string, Action>
             Timed.Run("BurstJson", () => Work.BurstJson(burstCalls[1]));
             Timed.Run("BurstSort", () => Work.BurstSort(burstCalls[0]));
             Timed.Run("BurstHash", () => Work.BurstHash(burstCalls[2]));
+        }
+    }),
+    // A little work after each wait, as a timer or a request starts it: what comes first must not have more than its share.
+    ["wakes"] = () => OnThreads(2, _ =>
+    {
+        for (var end = Stopwatch.GetTimestamp() + 4 * Stopwatch.Frequency; Stopwatch.GetTimestamp() < end;)
+        {
+            Thread.Sleep(5);
+            Timed.Run("BurstHash", () => Work.BurstHash(Math.Max(1, burstCalls[2] / 6)));
+            Timed.Run("BurstSort", () => Work.BurstSort(Math.Max(1, burstCalls[0] / 6)));
+            Timed.Run("BurstJson", () => Work.BurstJson(Math.Max(1, burstCalls[1] / 6)));
         }
     }),
     // Work between native calls that block and are not one of the runtime's own waits, as a synchronous read is:

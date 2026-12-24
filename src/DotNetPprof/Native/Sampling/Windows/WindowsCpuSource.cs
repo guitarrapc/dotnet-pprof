@@ -112,6 +112,11 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
         _native->Processors = s_processors;
+        _native->CyclesPerMillisecond = Math.Max(1, (long)(1e6 / s_nanosPerCycle.Value));
+        var ntdll = NativeLibrary.Load("ntdll");
+        _native->LockLoader = NativeLibrary.GetExport(ntdll, "LdrLockLoaderLock");
+        _native->UnlockLoader = NativeLibrary.GetExport(ntdll, "LdrUnlockLoaderLock");
+        _native->Guard = uint.Parse(Environment.GetEnvironmentVariable("DPP_GUARD") ?? "1");
         _native->Period = _periodNanos / 100;
         _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
         _native->Data = _data.SafeWaitHandle.DangerousGetHandle();

@@ -102,10 +102,12 @@ internal unsafe struct NativeSampler
     public uint MaxStack;
     public uint SlotCount;
     public uint Processors;
-    public uint Pad;
+    public uint Guard;
+    public long CyclesPerMillisecond;
+    public nint LockLoader, UnlockLoader;
     public ulong Written, Read;
     public nint Held;
     public ulong Holds;
     public ulong Ticks, Samples, Lost, Failed, Rescued, OffCpu;
-    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy;
+    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy, Woken;
 }
