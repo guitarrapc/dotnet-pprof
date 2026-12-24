@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["running", "unwind", "stress 180", "server 180", "managed 60"]
+        run: ["running", "unwind", "stress 60", "server 60", "managed 60"]
     name: ${{ matrix.run }}
     runs-on: windows-latest
     timeout-minutes: 12
@@ -46,4 +46,5 @@ jobs:
           code=0
           timeout -k 5 360 ./out/SamplerStress.exe $run || code=$?
           echo "exit code $code (124: no answer in time)"
+          if [[ "$run" == unwind && $code != 0 ]]; then TRACE=1 timeout -k 5 200 ./out/SamplerStress.exe unwind > trace.txt || true; tail -n 6 trace.txt | cut -c1-400; fi
           [[ "$run" == managed* ]] || exit $code

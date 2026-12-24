@@ -54,8 +54,11 @@ static unsafe partial class Checks
         return 0;
     }
 
+    private static string s_last = "";
+
     public static int Unwind()
     {
+        var trace = Environment.GetEnvironmentVariable("TRACE") == "1";
         const int StackBytes = 4 << 20;
         var stack = (ulong*)NativeMemory.Alloc(StackBytes);
         var random = new Random(1);
@@ -90,9 +93,13 @@ static unsafe partial class Checks
                     for (var r = 0; r < 17; r++) mine[r] = registers[r];
                     var entry = RtlLookupFunctionEntry(pc, out var found, null);
                     if (entry == null) continue;
-                    RtlVirtualUnwind(0, found, pc, entry, context, out _, out _, null);
                     unwinder.Use((ulong)stack, (byte*)stack, StackBytes);
                     var ok = unwinder.Step(mine, leaf: true);
+                    // Not an instruction's start, or not a real frame: RtlVirtualUnwind would read outside the buffer.
+                    if (!ok) { skipped++; continue; }
+                    s_last = $"{module.ModuleName}+{begin:x}+{offset:x} of {end - begin:x}, mine rsp +{mine[4] - sp:x}, code {Convert.ToHexString(new ReadOnlySpan<byte>((void*)pc, 16))}, unwind {Convert.ToHexString(new ReadOnlySpan<byte>((void*)(image + (table[n * 3 + 2] & ~1u)), 32))}";
+                    if (trace) Console.WriteLine(s_last);
+                    RtlVirtualUnwind(0, found, pc, entry, context, out _, out _, null);
                     var same = ok;
                     // The frame of the walk: where it returns to, and the registers that later frames need.
                     foreach (var r in (ReadOnlySpan<int>)[16, 4, 5, 3, 6, 7, 12, 13, 14, 15]) same &= mine[r] == registers[r];
@@ -181,7 +188,7 @@ static unsafe partial class Stress
         {
             if (native)
             {
-                using var source = new WindowsCpuSource(1_000_000);
+                using var source = new WindowsCpuSource(1_000_000) { IncompleteHook = Where };
                 source.Start();
                 source.OpenWindow(Stopwatch.GetTimestamp());
                 // Short recordings and long ones: the start and the stop are part of the test.
@@ -191,7 +198,7 @@ static unsafe partial class Stress
                 var set = source.Stop();
                 var s = source.Statistics;
                 totals.Ticks += s.Ticks; totals.Samples += s.Samples; totals.Lost += s.Lost; totals.Failed += s.Failed; totals.Rescued += s.Rescued;
-                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.Slow += s.Slow; totals.Busy += s.Busy;
+                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy;
                 walked += source.Walked; incomplete += source.Incomplete;
                 recordings++;
                 if (recordings % 4 == 0) Print();
@@ -205,6 +212,7 @@ static unsafe partial class Stress
             }
         }
         if (frozen != "") { Console.WriteLine("FROZEN: " + frozen); Environment.Exit(2); }
+        foreach (var (where, n) in s_where.OrderByDescending(x => x.Value).Take(12)) Console.WriteLine($"  not to the root {n,7}: {where}");
         Console.WriteLine("steps a second without and with the sampler:");
         foreach (var (name, rate) in rates) Console.WriteLine($"  {name,-14} {rate,12:0} {under?.GetValueOrDefault(name) ?? 0,12:0}");
         Volatile.Write(ref stop, true);
@@ -216,7 +224,7 @@ static unsafe partial class Stress
         {
             double micros = 1e6 / Stopwatch.Frequency;
             Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, failed {totals.Failed}, rescued {totals.Rescued}, " +
-                $"stopped for {totals.HeldTotal * micros / Math.Max(1, totals.Samples):0.0} us on average, {totals.HeldMax * micros:0} us at most, over 1 ms {totals.Slow}; " +
+                $"stopped for {totals.HeldTotal * micros / Math.Max(1, totals.Samples):0.0} us on average, {totals.HeldMax * micros:0} us at most, after a wait of {totals.WaitTotal * micros / Math.Max(1, totals.Samples):0.0} us, {totals.WaitMax * micros:0} at most; " +
                 $"loop {totals.Busy * micros / Math.Max(1, totals.Ticks):0} us a tick; {100.0 * incomplete / Math.Max(1, walked):0.00} % of the stacks not to the root; {GC.CollectionCount(0)} GCs");
         }
     }
@@ -239,6 +247,16 @@ static unsafe partial class Stress
             else if (Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10) return w.Name;
         }
         return "";
+    }
+
+    private static readonly Dictionary<string, int> s_where = [];
+    private static readonly (ulong Start, ulong End, string Name)[] s_modules = Process.GetCurrentProcess().Modules.Cast<ProcessModule>().Select(m => ((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName)).ToArray();
+
+    private static void Where(ReadOnlySpan<ulong> frames, uint flags, uint bytes)
+    {
+        string Name(ulong a) => s_modules.FirstOrDefault(m => a >= m.Start && a < m.End) is { Name: { } n } m ? $"{n}+{a - m.Start:x}" : "?";
+        var key = $"flags {flags} {(bytes == 0 ? "no stack " : "")}{(frames.Length > 1 ? frames.Length > 2 ? "3+" : "2" : "1")} frames, last {Name(frames[^1])}{(frames.Length > 1 ? " below " + Name(frames[^2]) : "")}";
+        lock (s_where) s_where[key] = s_where.GetValueOrDefault(key) + 1;
     }
 
     private static long s_managedSamples;

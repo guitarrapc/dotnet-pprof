@@ -3,8 +3,8 @@
 // GC stops while it holds a suspended thread would deadlock with it (the GC waits for that thread, the loop for the GC).
 //
 // For each thread that is on a CPU at this moment: suspend it, read its registers, copy its stack, resume it. The stack
-// is walked later, in C#, from the copy. Between suspend and resume there are four system calls on the target and
-// nothing else: no lock, no allocation, no loader, no runtime, so nothing can wait for the thread that is suspended.
+// is walked later, in C#, from the copy. Between suspend and resume there are system calls on the target and nothing
+// else: no lock, no allocation, no loader, no runtime, so nothing can wait for the thread that is suspended.
 // ReadProcessMemory instead of a plain copy: it fails, where a copy would crash the app, if the stack is gone.
 //
 // No C runtime and no Windows headers: the few declarations are below, and scripts/build-native-windows.sh compiles it
@@ -102,9 +102,9 @@ typedef struct
     volatile u64 holds;  // counts the suspensions, for the watcher to tell one from the next
     // What happened.
     volatile u64 ticks, samples, lost, failed, rescued, off_cpu;
-    volatile u64 held_total, held_max; // QueryPerformanceCounter ticks between suspend and resume
-    volatile u64 slow;                 // suspensions longer than slow_limit
-    u64 slow_limit;
+    // QueryPerformanceCounter ticks from when a thread has stopped until it is resumed, and before that, until it has
+    // stopped: a thread that lost its core at that moment stops when it gets one again, and is not held up by us.
+    volatile u64 held_total, held_max, wait_total, wait_max;
     volatile u64 busy;                 // ticks of the clock spent outside the wait
 } Sampler;
 
@@ -118,10 +118,16 @@ static int resume(Sampler *s)
     return thread != 0;
 }
 
+static void longest(volatile u64 *max, volatile u64 *total, u64 ticks)
+{
+    *total += ticks;
+    if (ticks > *max) *max = ticks;
+}
+
 // The window. Returns 0 when the thread could not be stopped or read (it is ending).
 static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_bytes, u32 *flags)
 {
-    i64 t0, t1;
+    i64 t0, t1, t2;
     u64 low = slot->stack_low, high = slot->stack_high, got = 0;
     int ok;
     *(u32 *)(context + CONTEXT_FLAGS_OFFSET) = CONTEXT_WANTED;
@@ -133,6 +139,7 @@ static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_by
     __atomic_store_n(&s->held, slot->thread, __ATOMIC_SEQ_CST);
     // It returns when the thread has really stopped: SuspendThread only asks for it.
     ok = GetThreadContext(slot->thread, context);
+    QueryPerformanceCounter(&t1);
     if (ok)
     {
         u64 sp = ((u64 *)(context + CONTEXT_REGS))[REG_SP];
@@ -145,10 +152,9 @@ static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_by
         }
     }
     if (!resume(s)) ok = 0; // it ran on while its stack was read
-    QueryPerformanceCounter(&t1);
-    s->held_total += (u64)(t1 - t0);
-    if ((u64)(t1 - t0) > s->held_max) s->held_max = (u64)(t1 - t0);
-    if ((u64)(t1 - t0) > s->slow_limit) s->slow++;
+    QueryPerformanceCounter(&t2);
+    longest(&s->wait_max, &s->wait_total, (u64)(t1 - t0));
+    longest(&s->held_max, &s->held_total, (u64)(t2 - t1));
     return ok;
 }
 

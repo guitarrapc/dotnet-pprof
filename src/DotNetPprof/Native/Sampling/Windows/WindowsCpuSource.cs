@@ -60,6 +60,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     internal NativeSampler Statistics { get; private set; }
     internal long Incomplete { get; private set; }
     internal long Walked { get; private set; }
+    internal delegate void IncompleteStack(ReadOnlySpan<ulong> frames, uint flags, uint bytes);
+    internal IncompleteStack? IncompleteHook;
 
     public WindowsCpuSource(long periodNanos)
     {
@@ -86,7 +88,6 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
         _native->Period = _periodNanos / 100;
-        _native->SlowLimit = (ulong)(Stopwatch.Frequency / 1000);
         _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
         _native->Data = _data.SafeWaitHandle.DangerousGetHandle();
 
@@ -162,8 +163,12 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         Walked++;
         if (!complete)
         {
-            Incomplete++;
             if ((record->Flags & NativeRecord.StackCut) != 0 || count == MaxFrames - 1) _frames[count++] = SampleSet.TruncatedFrame;
+            else
+            {
+                Incomplete++;
+                IncompleteHook?.Invoke(_frames.AsSpan(0, count), record->Flags, record->StackBytes);
+            }
         }
         _set.Records++;
         _set.Add((int)record->Tid, _frames.AsSpan(0, count), Nanos(record->Cycles));
