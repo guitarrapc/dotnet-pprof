@@ -241,4 +241,13 @@ What the cpu profile of the runtime's sampler (with the OS's CPU time per thread
 
 The first three rows are what `Ok` stands for, and `scripts/smoke.sh` fails on every OS when a profile that says `Ok` has one of those functions outside 0.75 to 1.3. The rows below them are why the profile says that the share of a function is approximate. The OS sampler on Linux has the same workloads within 3 %.
 
+The OS sampler on macOS, measured the same way (`scripts/sampler-check.sh os`) on GitHub's runners, which are virtual machines with 3 (Apple silicon) and 4 (Intel) cores:
+
+| workload | Apple silicon | Intel |
+|---|---|---|
+| one thread, 8 functions of 0.2 to 0.4 s each | 0.99 to 1.01 | 0.98 to 1.04 |
+| as many busy threads as cores, functions of 0.3 to 0.5 s | 0.98 to 1.01 | 0.98 to 1.01 |
+| three times as many busy threads as cores, 1.5 ms pieces | 0.91 to 1.07 | 0.93 to 1.04 |
+| 1.5 ms pieces between waits of 20 ms | 0.76 to 1.10 | 0.54 to 1.22 (few samples) |
+
 The runtime's SampleProfiler fires every ~1.2–1.4 ms, not every 1 ms; each sample is weighted by the time to the thread's next sample, so wall time adds up.
