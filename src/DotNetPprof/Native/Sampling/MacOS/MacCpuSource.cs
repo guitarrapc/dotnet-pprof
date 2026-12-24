@@ -37,6 +37,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private readonly SampleSet _set;
     private readonly Action? _onDrain;
     private readonly Dictionary<ulong, ThreadState> _threads = [];
+    private readonly HashSet<int> _profiler = []; // the profiler's threads, also the ones that have ended: their last records come later
     private readonly ulong[] _buffer = new ulong[BufferWords];
     private readonly ManualResetEventSlim _done = new(false);
     private nint _native;
@@ -83,6 +84,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         _reader = new Thread(() =>
         {
             var id = ProfilerThreads.AddCurrent();
+            _profiler.Add(id);
             ready.Set();
             try { Read(); }
             finally { ProfilerThreads.Remove(id); }
@@ -134,6 +136,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
 
     private void Drain()
     {
+        _profiler.UnionWith(ProfilerThreads.Ids);
         while (true)
         {
             uint bytes;
@@ -168,7 +171,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         thread.Cpu = cpu;
         var id = unchecked((int)tid); // the low half, as in the runtime's events
         if (time < Volatile.Read(ref _from) || time > Volatile.Read(ref _to)) thread.Length = 0;
-        else if (ProfilerThreads.Contains(id)) _own += delta;
+        else if (_profiler.Contains(id)) _own += delta;
         else
         {
             _seen += delta;
