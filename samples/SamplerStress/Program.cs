@@ -308,7 +308,7 @@ static unsafe partial class Stress
                 var set = source.Stop();
                 var s = source.Statistics;
                 totals.Ticks += s.Ticks; totals.Samples += s.Samples; totals.Lost += s.Lost; totals.Failed += s.Failed; totals.Rescued += s.Rescued;
-                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy;
+                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy; totals.Woken += s.Woken;
                 walked += source.Walked; incomplete += source.Incomplete;
                 recordings++;
                 if (recordings % 4 == 0) Print();
@@ -337,7 +337,7 @@ static unsafe partial class Stress
         void Print()
         {
             double micros = 1e6 / Stopwatch.Frequency;
-            Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, failed {totals.Failed}, rescued {totals.Rescued}, " +
+            Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, woken {totals.Woken}, failed {totals.Failed}, rescued {totals.Rescued}, " +
                 $"stopped for {totals.HeldTotal * micros / Math.Max(1, totals.Samples):0.0} us on average, {totals.HeldMax * micros:0} us at most, after a wait of {totals.WaitTotal * micros / Math.Max(1, totals.Samples):0.0} us, {totals.WaitMax * micros:0} at most; " +
                 $"loop {totals.Busy * micros / Math.Max(1, totals.Ticks):0} us a tick; {100.0 * incomplete / Math.Max(1, walked):0.00} % of the stacks not to the root; {GC.CollectionCount(0)} GCs");
         }
