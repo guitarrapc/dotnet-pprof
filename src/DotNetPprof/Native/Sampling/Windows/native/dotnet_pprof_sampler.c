@@ -34,6 +34,7 @@ IMPORT u32 WINAPI WaitForSingleObject(HANDLE, u32);
 IMPORT int WINAPI CloseHandle(HANDLE);
 IMPORT int WINAPI SetEvent(HANDLE);
 IMPORT int WINAPI SetThreadPriority(HANDLE, int);
+IMPORT u32 WINAPI SetThreadIdealProcessor(HANDLE, u32);
 IMPORT u32 WINAPI GetLastError(void);
 IMPORT int WINAPI QueryPerformanceFrequency(i64 *);
 
@@ -94,6 +95,8 @@ typedef struct
     i64 period;          // 100 ns units
     u32 max_stack;
     volatile u32 slot_count;
+    u32 processors;
+    u32 pad;
     // The ring: bytes written and read, ever growing.
     volatile u64 written, read;
     // Which thread is suspended. Whoever takes the handle out (this loop, or the watcher) resumes the thread: once.
@@ -287,6 +290,8 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         u64 waited;
         if (period < least) period = least;
         due = -random_time(&random, period);
+        // Every time on another core: where all are busy, the thread that has to make room is not always the same one.
+        SetThreadIdealProcessor(CURRENT_THREAD, (u32)(s->ticks % s->processors));
         if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
         woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
         if (woke != 1) { if (woke != 0) result = GetLastError(); break; }

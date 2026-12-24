@@ -23,6 +23,7 @@ internal static unsafe partial class WindowsInterop
     [LibraryImport("kernel32")] public static partial uint GetCurrentThreadId();
     [LibraryImport("kernel32", SetLastError = true)] public static partial nint OpenProcess(uint access, int inherit, uint processId);
     [LibraryImport("kernel32", SetLastError = true)] public static partial nint OpenThread(uint access, int inherit, uint threadId);
+    [LibraryImport("kernel32")] public static partial uint SetThreadIdealProcessor(nint thread, uint processor);
     [LibraryImport("kernel32")] public static partial int CloseHandle(nint handle);
     [LibraryImport("kernel32")] public static partial int QueryThreadCycleTime(nint thread, out ulong cycles);
     [LibraryImport("kernel32")] public static partial int QueryProcessCycleTime(nint process, out ulong cycles);
@@ -100,6 +101,8 @@ internal unsafe struct NativeSampler
     public long Period;
     public uint MaxStack;
     public uint SlotCount;
+    public uint Processors;
+    public uint Pad;
     public ulong Written, Read;
     public nint Held;
     public ulong Holds;

@@ -30,6 +30,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
 
     private static readonly TimeSpan SnapshotInterval = TimeSpan.FromMilliseconds(100);
 
+    private static readonly uint s_processors = (uint)Math.Clamp(Environment.ProcessorCount, 1, 64);
+
     private sealed class ThreadState
     {
         public required int Tid;
@@ -107,6 +109,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         if (_native->Ring == null) { Dispose(); throw new ProfilerUnavailableException("no memory for the sampler's buffer."); }
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
+        _native->Processors = s_processors;
         _native->Period = _periodNanos / 100;
         _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
         _native->Data = _data.SafeWaitHandle.DangerousGetHandle();
@@ -163,8 +166,10 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         // The other two are the profiler's own as well: they are known once they run.
         while (true) { lock (_gate) if (_own.Count >= 3) break; Thread.Sleep(1); }
         long listed = 0, snapshot = 0;
+        uint turn = 0;
         while (!_done)
         {
+            SetThreadIdealProcessor(GetCurrentThread(), turn++ % s_processors); // as the loop does
             _data.WaitOne(DrainInterval);
             if (_onList is not null && Stopwatch.GetElapsedTime(snapshot) >= SnapshotInterval)
             {
