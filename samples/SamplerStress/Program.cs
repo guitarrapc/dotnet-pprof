@@ -295,6 +295,7 @@ static unsafe partial class Stress
                     if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                     frozen = Check(workers);
                     recordings++;
+                    if (recordings % 16 == 0) Console.WriteLine($"{recordings} stretches: {Memory()}");
                     continue;
                 }
                 if (sampler == "runtime")
@@ -347,6 +348,16 @@ static unsafe partial class Stress
             Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, woken {totals.Woken}, failed {totals.Failed}, rescued {totals.Rescued}, " +
                 $"stopped for {totals.HeldTotal * micros / Math.Max(1, totals.Samples):0.0} us on average, {totals.HeldMax * micros:0} us at most, after a wait of {totals.WaitTotal * micros / Math.Max(1, totals.Samples):0.0} us, {totals.WaitMax * micros:0} at most; " +
                 $"loop {totals.Busy * micros / Math.Max(1, totals.Ticks):0} us a tick; {100.0 * incomplete / Math.Max(1, walked):0.00} % of the stacks not to the root; {GC.CollectionCount(0)} GCs");
+            if (recordings % 16 == 0) Console.WriteLine($"{recordings} recordings: {Memory()}");
+        }
+
+        // Does memory grow, and whose is it: the GC's, or native memory?
+        static string Memory()
+        {
+            using var process = Process.GetCurrentProcess();
+            var gc = GC.GetGCMemoryInfo();
+            double mb = 1024 * 1024;
+            return $"memory after {Environment.TickCount64 / 1000 % 100000} s: private {process.PrivateMemorySize64 / mb:0.0} MB, of the GC {gc.TotalCommittedBytes / mb:0.0} MB (in use {GC.GetTotalMemory(false) / mb:0.0}), other {(process.PrivateMemorySize64 - gc.TotalCommittedBytes) / mb:0.0} MB, handles {process.HandleCount}";
         }
     }
 

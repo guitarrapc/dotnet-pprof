@@ -10,10 +10,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [walk, walk2, walk3, walk4, walk5, walk6, walk7, walk8, walk9, walk10, walk11, walk12]
+        run: [mem 1, mem 1b, mem none, mem noneb]
         options: [0]
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-dotnet@v5
@@ -30,6 +30,11 @@ jobs:
           if [[ "$run" == overhead* ]]; then
             dotnet build benchmarks/Overhead -c Release -p:PublishAot=false --nologo -v q -o ovh
             for i in 1 2 3; do dotnet ovh/Overhead.dll --seconds 3 --runs 5 --threads ${run#* } --scenario "cpu"; done; exit
+          fi
+          if [[ "$run" == mem* ]]; then
+            dotnet build samples/SamplerStress -c Release --nologo -v q -o out
+            arg=${run#mem }; arg=${arg%b}
+            timeout -k 5 1000 ./out/SamplerStress.exe stress 840 $arg | grep -E "memory after|^ok|FROZEN"; exit
           fi
           if [[ "$run" == walk* ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
