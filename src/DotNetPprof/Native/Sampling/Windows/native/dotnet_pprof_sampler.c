@@ -96,6 +96,7 @@ typedef struct
     u32 max_stack;
     volatile u32 slot_count;
     u32 processors;
+    u32 options;         // EXPERIMENT: 1 no rule for woken threads, 2 a random part of a clock interval after the timer
     i64 cycles_per_ms;   // of QueryThreadCycleTime
     // LdrLockLoaderLock and LdrUnlockLoaderLock of ntdll.dll.
     int (WINAPI *lock_loader)(u32 flags, u32 *disposition, u64 *cookie);
@@ -291,6 +292,14 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
             if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
             QueryPerformanceCounter(&before);
+            if (s->options & 2)
+            {
+                i64 extra;
+                random ^= random << 13; random ^= random >> 7; random ^= random << 17;
+                extra = (i64)((random >> 11) % 5000) * frequency / 10000000;
+                asked = before;
+                do QueryPerformanceCounter(&before); while (before - asked < extra);
+            }
         }
         else
         {
@@ -317,7 +326,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             // no longer than since then was not running at the moment of the look; without this, whatever a thread does
             // first after a wait had up to three times its CPU time. The next look can be as near as any: it is not lost.
             QueryPerformanceCounter(&now);
-            if (waited && (i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; continue; }
+            if (waited && !(s->options & 1) && (i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; continue; }
             sample(s, slot, second, period, context);
         }
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);

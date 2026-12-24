@@ -116,6 +116,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
         _native->Processors = s_processors;
+        _native->Options = uint.Parse(Environment.GetEnvironmentVariable("DPP_OPTIONS") ?? "0"); // EXPERIMENT
         _native->CyclesPerMillisecond = Math.Max(1, (long)(1e6 / s_nanosPerCycle.Value));
         _native->LockLoader = lockLoader;
         _native->UnlockLoader = unlockLoader;

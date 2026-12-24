@@ -1,0 +1,26 @@
+# TEMPORARY. To be removed before a merge.
+name: Windows sampler (temporary)
+on:
+  push:
+    branches: [claude/project-thread-h7i2if]
+permissions:
+  contents: read
+jobs:
+  phase:
+    strategy:
+      fail-fast: false
+      matrix:
+        wait: [sleep, event]
+        options: [0, 1, 3]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - shell: bash
+        run: |
+          dotnet build samples/SamplerStress -c Release --nologo -v q -o out
+          export DPP_OPTIONS=${{ matrix.options }}
+          for i in 1 2; do timeout -k 5 120 ./out/SamplerStress.exe phase 40 ${{ matrix.wait }}; done

@@ -17,6 +17,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
+//   SamplerStress phase <seconds> [sleep|event]  how long after a thread woke do the looks of the sampler see it?
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 var mode = args.Length > 0 ? args[0] : "stress";
 var seconds = args.Length > 1 && int.TryParse(args[1], out var number) ? number : 30;
@@ -29,6 +30,7 @@ return mode switch
     "exit" => Exits.Run(seconds, sampler: args is not [.., "none"]),
     "exit-child" => Exits.Child(args[1], sampler: args is not [.., "none"]),
     "managed" => Stress.Run(seconds, native: false),
+    "phase" => Phase.Run(seconds, args.Length > 2 ? args[2] : "sleep"),
     _ => 1,
 };
 
@@ -563,4 +565,83 @@ static partial class Exits
     }
 
     [LibraryImport("kernel32")] private static partial void ExitProcess(uint code);
+}
+
+/// <summary>
+/// Two threads wait and then work for 1.5 ms, again and again. Every look of the sampler that finds one of them at work
+/// is counted by the time since that thread woke. Looks at moments that have nothing to do with the app give the same
+/// number for every part of the work; a sampler in step with the waits of the app does not.
+/// "sleep": the wait is a timer (Thread.Sleep). "event": another thread wakes them, at moments of its own.
+/// </summary>
+static unsafe class Phase
+{
+    private const int History = 256, WorkMicros = 1500, BinMicros = 50;
+    private sealed class Worker { public uint Tid; public readonly long[] Starts = new long[History]; public long Count; }
+
+    public static int Run(int seconds, string wait)
+    {
+        var stop = false;
+        var workers = Enumerable.Range(0, 2).Select(_ => new Worker()).ToArray();
+        using var signal = new SemaphoreSlim(0);
+        var work = Stopwatch.Frequency * WorkMicros / 1_000_000;
+        var threads = workers.Select(w => new Thread(() =>
+        {
+            w.Tid = WindowsInterop.GetCurrentThreadId();
+            while (!Volatile.Read(ref stop))
+            {
+                if (wait == "sleep") Thread.Sleep(5); else signal.Wait();
+                var start = Stopwatch.GetTimestamp();
+                Volatile.Write(ref w.Starts[w.Count % History], start);
+                Volatile.Write(ref w.Count, w.Count + 1);
+                while (Stopwatch.GetTimestamp() - start < work) { }
+            }
+        }) { IsBackground = true }).ToList();
+        if (wait != "sleep")
+            threads.Add(new Thread(() =>
+            {
+                // It spins, so that the moment has nothing to do with the clock of the timers.
+                var random = new Random(1);
+                while (!Volatile.Read(ref stop))
+                {
+                    var until = Stopwatch.GetTimestamp() + Stopwatch.Frequency * random.Next(3000, 8000) / 1_000_000;
+                    while (Stopwatch.GetTimestamp() < until) { }
+                    signal.Release(workers.Length);
+                }
+            }) { IsBackground = true });
+        foreach (var t in threads) t.Start();
+        Thread.Sleep(500);
+
+        var bins = new long[WorkMicros / BinMicros];
+        long outside = 0;
+        void Look(NativeRecord* record)
+        {
+            foreach (var w in workers)
+            {
+                if (w.Tid != record->Tid) continue;
+                long best = 0;
+                for (var i = 0; i < History; i++)
+                    if (Volatile.Read(ref w.Starts[i]) is var start && start <= record->Time && start > best) best = start;
+                var micros = (record->Time - best) * 1_000_000 / Stopwatch.Frequency;
+                if (best != 0 && micros < WorkMicros) bins[micros / BinMicros]++; else outside++;
+            }
+        }
+        NativeSampler statistics;
+        using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Look })
+        {
+            source.Start();
+            source.OpenWindow(Stopwatch.GetTimestamp());
+            Thread.Sleep(seconds * 1000);
+            source.CloseWindow(Stopwatch.GetTimestamp());
+            source.Stop();
+            statistics = source.Statistics;
+        }
+        Volatile.Write(ref stop, true);
+        var bursts = workers.Sum(w => Volatile.Read(ref w.Count));
+        var mean = bins.Average();
+        Console.WriteLine($"{wait}, options {Environment.GetEnvironmentVariable("DPP_OPTIONS") ?? "0"}: {statistics.Ticks} looks, {statistics.Samples} samples, {statistics.Woken} left out as just woken, {bursts} times at work, {outside} samples outside the work");
+        Console.WriteLine("microseconds since the thread woke: looks that saw it there, and against the mean (1.00 everywhere: no bias)");
+        for (var i = 0; i < bins.Length; i++)
+            Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
+        return 0;
+    }
 }
