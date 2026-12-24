@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [phase]
-        options: [5, 2053]
+        run: [check]
+        options: [0, 15365, 7685, 3845, 2053, 1029]
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -23,8 +23,11 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
       - shell: bash
         run: |
-          dotnet build samples/SamplerStress -c Release --nologo -v q -o out
           export DPP_OPTIONS=${{ matrix.options }}
-          for i in 1 2; do timeout -k 5 120 ./out/SamplerStress.exe phase 40 sleep; done
+          for i in 1 2 3 4; do ./scripts/sampler-check.sh os wakes,busy,bursts; done
