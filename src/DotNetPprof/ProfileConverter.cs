@@ -115,7 +115,7 @@ internal static class ProfileConverter
             .AddSampleType("samples", "count")
             .AddSampleType("cpu", "nanoseconds")
             .SetPeriod("cpu", "nanoseconds", SampleIntervalNanos)
-            .AddComment($"dotnet-pprof: CPU time of each thread from the OS (read every {EventPipe.ThreadCpuLog.IntervalMs} ms), given to the stacks that the .NET runtime sampled");
+            .AddComment($"dotnet-pprof: CPU time of each thread from the OS (read about every {EventPipe.ThreadCpuLog.IntervalMs} ms), given to the stacks that the .NET runtime sampled");
         var byThread = new Dictionary<int, List<(long Ticks, long Time, ulong[] Stack, bool Managed)>>();
         var stacks = new StackSet();
         foreach (var ev in log.Events)

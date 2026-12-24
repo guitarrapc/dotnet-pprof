@@ -5,7 +5,7 @@ using System.Text;
 namespace DotNetPprof.EventPipe;
 
 /// <summary>
-/// The CPU time that the OS counted for each thread of a process, read every <see cref="IntervalMs"/> ms while a
+/// The CPU time that the OS counted for each thread of a process, read about every <see cref="IntervalMs"/> ms while a
 /// recording runs. The runtime's SampleProfiler says where a thread was; it cannot say how much CPU the thread used
 /// (it counts a thread that waits for a core, and one that only waits in managed code, as running). The cpu profile
 /// takes the amount from here and the place from there: <see cref="ProfileConverter"/>.
@@ -17,6 +17,9 @@ internal sealed class ThreadCpuLog : IDisposable
     /// thread on Linux, a call per thread elsewhere).
     /// </summary>
     public const int IntervalMs = 20;
+
+    private const int CostFactor = 25;
+    private const int MaxIntervalMs = 200;
 
     /// <summary>A thread that was there at the reading before and is gone now.</summary>
     public const long Gone = -1;
@@ -83,7 +86,15 @@ internal sealed class ThreadCpuLog : IDisposable
         var id = ReaderThreadId = ProfilerThreads.AddCurrent();
         try
         {
-            while (!_stop.Wait(IntervalMs)) Read(Stopwatch.GetTimestamp());
+            // A reading costs more with more threads: the pause grows with it, so that reading stays below about
+            // 4 % of one core (measured on Linux: 0.4 ms for 25 threads, 1.6 ms for 215).
+            var wait = IntervalMs;
+            while (!_stop.Wait(wait))
+            {
+                var before = Stopwatch.GetTimestamp();
+                Read(before);
+                wait = Math.Clamp((int)(Stopwatch.GetElapsedTime(before).TotalMilliseconds * CostFactor), IntervalMs, MaxIntervalMs);
+            }
         }
         finally { ProfilerThreads.Remove(id); }
     }
