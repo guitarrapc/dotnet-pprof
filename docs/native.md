@@ -182,7 +182,7 @@ Windows has no sampler that a process may use without administrator rights (ETW'
 macOS has no sampler that a process may use without administrator rights either (Instruments and `sample` read another process, and need them or an entitlement). So dotnet-pprof takes the samples itself (Apple silicon and Intel, .NET 10 under JIT):
 
 - About every millisecond a loop looks at the kernel's CPU time and run state of every thread of the process (`thread_info`). Only a thread that is running, or ready to run, is stopped: `thread_suspend`, its registers (`thread_get_state`), its exact CPU time, a walk along its frame pointers, `thread_resume`. A waiting thread is never touched, and threads that have waited for long are looked at less often.
-- The times between two looks are random (exponential, 1 ms on average). With a regular clock the profile was wrong: macOS lets the timers of the app fire together with the sampler's, so the first function after every wait showed 1.4 to 1.8 times its CPU time. The loop keeps its own CPU time at about 1/20 of a core: with hundreds of threads it looks less often, but at least every 30 ms on average. The profile's comments say how often it looked, and for how long threads were stopped.
+- The times between two looks are random (exponential, 1 ms on average). With a regular clock the profile was wrong: macOS lets the timers of the app fire together with the sampler's, so the first function after every wait showed 1.4 to 1.8 times its CPU time. The loop keeps its own CPU time at about 1/20 of a core: with hundreds of threads it looks less often, but at least every 30 ms on average (with about 220 busy threads on the runners it used 7 to 9 % of a core). The profile's comments say how often it looked, and for how long threads were stopped.
 - The value of a sample is CPU time from the kernel, in user and kernel mode. The samples that a thread got between two waits share the CPU time it used there equally: they come at random times, so each of them stands for the same time. What has no sample is at `[cpu time without a sample]`; above 10 % the profile is `Degraded` (`ThreadsNotSampled`). It is also `Degraded` (`Throttled`) when the loop looked only every 3 ms or less often: then it can miss a wait, and gives too much to what runs right after one.
 - **What keeps the app from standing still.** The loop is a small native library ([source](../src/DotNetPprof/Native/Sampling/MacOS/native/dotnet_pprof_sampler.c)), `libdotnet_pprof_sampler.dylib`, in the package under `runtimes/osx-arm64/native` and `runtimes/osx-x64/native`, on a thread that the .NET runtime does not know. While a thread is stopped, the loop makes Mach calls on it, one of which copies its stack, and nothing else: it takes no lock, allocates nothing and runs no .NET code, so it cannot wait for something that the stopped thread holds. (A loop in C# froze the process at once: the GC stops it while it holds a stopped thread, and then waits for that thread.) The thread has every signal blocked, so no handler of the app runs on it. `samples/SamplerStress` runs GCs, exceptions, the JIT, assembly loading, thread starts, locks, malloc and the loader against it, and CI does too, also with the server GC.
 - Names: `NativeCode.Register`, then the runtime's jitdump (`/tmp/jit-<pid>.dump`, on for the recording, as on Linux). Native libraries show by their name (`[libcoreclr.dylib]`), without their functions. On arm64 the link register puts back the caller of a leaf function, as on Linux.
@@ -242,17 +242,18 @@ What the cpu profile of the runtime's sampler (with the OS's CPU time per thread
 
 The first three rows are what `Ok` stands for, and `scripts/smoke.sh` fails on every OS when a profile that says `Ok` has one of those functions outside 0.75 to 1.3. The rows below them are why the profile says that the share of a function is approximate. The OS sampler on Linux has the same workloads within 3 %.
 
-The OS sampler on macOS, measured the same way (`scripts/sampler-check.sh os`) on GitHub's runners, which are virtual machines with 3 (Apple silicon) and 4 (Intel) cores. A look at the threads costs more there than on a real machine: the sampler looked every 1.0 to 2.0 ms on Apple silicon and every 3.5 to 5.5 ms on Intel, which makes the profile `Degraded`:
+The OS sampler on macOS, measured the same way (`scripts/sampler-check.sh os`, six recordings) on GitHub's runners, which are virtual machines with 3 (Apple silicon) and 4 (Intel) cores. A look at the threads costs far more on the Intel ones: the sampler looked every 3 to 19 ms there, so that nearly every profile is `Degraded`, and single recordings scatter:
 
-| workload | Apple silicon | Intel |
-|---|---|---|
-| one thread, 8 functions of 0.2 to 0.4 s each | 0.97 to 1.02 | 0.98 to 1.03 |
-| as many busy threads as cores, functions of 0.3 to 0.5 s | 0.97 to 1.03 | 0.99 to 1.00 |
-| three times as many busy threads as cores, 1.5 ms pieces | 0.88 to 1.09 | 0.92 to 1.07 |
-| 1.5 ms pieces between waits of 20 ms (6 recordings together) | 0.94 to 1.02 | 0.91 to 1.07 |
-| 0.25 ms pieces between waits of 5 ms (6 recordings together) | 0.91 to 1.05 | 0.64 to 1.55 |
+| workload | Apple silicon, each recording | Intel, each recording | Intel, six together |
+|---|---|---|---|
+| one thread, 8 functions of 0.2 to 0.4 s each | 0.98 to 1.02 | 0.84 to 1.39 | |
+| as many busy threads as cores, functions of 0.3 to 0.5 s | 0.99 to 1.00 | 0.87 to 1.19 | |
+| three times as many busy threads as cores, 1.5 ms pieces | 0.90 to 1.09 | 0.88 to 1.10 | 0.92 to 1.03 |
+| 1.5 ms pieces between waits of 20 ms | 0.89 to 1.10 | 0.85 to 1.12 | 0.99 to 1.01 |
+| 1.5 ms pieces between waits of 100 ms | 0.79 to 1.10 | 0.67 to 1.35 | 0.82 to 1.10 |
+| 0.25 ms pieces between waits of 5 ms | 0.75 to 1.22 | 0.60 to 1.65 | 0.87 to 1.21 |
 
-One recording of 4 s has only some hundred samples of the last two, so a function there is off by chance too: by up to a third on Apple silicon.
+In the last row the first function after the wait gets too much on Intel: a timer of the app that ends together with the sampler's cannot be told from chance when the wait before it was not seen.
 
 The Windows sampler (`scripts/sampler-check.sh os`; six runs on GitHub runners with 4 cores, ten on a desktop PC with 32 hardware threads; the reference is the thread's cycle counter):
 
