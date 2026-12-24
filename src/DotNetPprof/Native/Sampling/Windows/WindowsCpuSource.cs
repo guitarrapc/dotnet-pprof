@@ -372,7 +372,10 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         {
             if (PssWalkMarkerCreate(0, out var marker) != 0) return false;
             var entry = stackalloc byte[PssThreadEntrySize];
-            while (PssWalkSnapshot(snapshot, PssWalkThreads, marker, entry, PssThreadEntrySize) == 0) ids.Add(*(int*)(entry + PssThreadEntryThreadId));
+            // A thread that has ended stays in the list for as long as anyone holds a handle of it, as this sampler does:
+            // it must not count as there, or its handle would be held to the end of the recording.
+            while (PssWalkSnapshot(snapshot, PssWalkThreads, marker, entry, PssThreadEntrySize) == 0)
+                if ((*(uint*)(entry + PssThreadEntryFlags) & PssThreadTerminated) == 0) ids.Add(*(int*)(entry + PssThreadEntryThreadId));
             PssWalkMarkerFree(marker);
             return ids.Count > 0;
         }
