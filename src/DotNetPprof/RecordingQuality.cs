@@ -25,8 +25,18 @@ public enum ProfileSource
 /// <summary>What a <see cref="QualityIssue"/> is about. More kinds may be added.</summary>
 public enum QualityIssueKind
 {
-    /// <summary>The OS sampler could not run, so the runtime's sampler made the profile (approximate cpu, managed-only wall).</summary>
+    /// <summary>
+    /// The OS sampler could not run, so the runtime's sampler made the profile: the message has the reason and the fix.
+    /// Such a profile has <see cref="RuntimeSampler"/> too, which says what is approximate in it.
+    /// </summary>
     SamplerFallback,
+    /// <summary>
+    /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
+    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows, macOS, a BenchmarkDotNet benchmark).
+    /// The share of a function, the top entry included, can be far from the time it used, not only the totals: check a
+    /// hot spot another way before acting on it. The profile is <see cref="QualityLevel.Degraded"/>.
+    /// </summary>
+    RuntimeSampler,
     /// <summary>
     /// The kernel dropped records because the reader could not keep up: the values are low by about <see cref="RecordingQuality.LossRatio"/>.
     /// Or the runtime dropped events because its buffer was full: which ones is not known, so how far each profile of the recording is off is not either.
@@ -89,6 +99,27 @@ public enum QualityIssueKind
     /// disk, no access): <c>-disasm</c> has no code for them. The values are right.
     /// </summary>
     CodeNotSaved,
+}
+
+/// <summary>What a cpu or wall profile from the runtime's SampleProfiler says about itself (<see cref="QualityIssueKind.RuntimeSampler"/>).</summary>
+internal static class RuntimeSamplerNote
+{
+    // What was measured (Linux x64, .NET 10): a P/Invoke of 0.03 % of a benchmark's time showed as 7 %, the idle
+    // finalizer thread (0 ms in /proc) as the top entry of a web app's cpu profile, and 12 busy threads on 4 cores as
+    // 165 s of CPU for 49 s used.
+    private const string Cpu =
+        "APPROXIMATE cpu: sampled by the .NET runtime's SampleProfiler, not by the OS. The share of a function, the top entry included, " +
+        "can be far from the CPU time it used: a call into native code (P/Invoke) can show many times its real share, a thread that only waits " +
+        "can show as busy, and with more busy threads than cores the total is too high. Check a hot spot another way before acting on it " +
+        "(a timer around the code, or the OS sampler: Linux, in the process itself, with perf_event allowed)";
+
+    private const string Wall =
+        "APPROXIMATE wall: sampled by the .NET runtime's SampleProfiler, not by the OS. The share of a function, the top entry included, " +
+        "can be far from the time spent in it: a call into native code (P/Invoke) can show several times its real share. " +
+        "Check a hot spot another way before acting on it (a timer around the code, or the OS sampler: Linux, in the process itself, with context switches allowed)";
+
+    public static void AddTo(Proto.ProfileBuilder profile, bool wall) =>
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, wall ? Wall : Cpu, degrades: true);
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>
@@ -157,7 +188,7 @@ public sealed class RecordingQuality
         if (!_issues.Exists(i => i.Kind == issue.Kind && i.Message == issue.Message)) _issues.Add(issue);
     }
 
-    /// <summary>One short line for a list of profiles (BenchmarkDotNet): <c>ok, runtime, 1937 samples, 2.4 s</c>, or <c>DEGRADED (...)</c>, with the loss where it is measured.</summary>
+    /// <summary>One short line for a list of profiles (BenchmarkDotNet): <c>ok, os, 1937 samples, 2.4 s</c>, or <c>DEGRADED (...)</c>, with the loss where it is measured.</summary>
     internal string Summary() =>
         (Level == QualityLevel.Degraded
             ? "DEGRADED (" + string.Join(", ", _issues.Where(i => i.Degrades).Select(i => i.Kind).Distinct()) + ")"

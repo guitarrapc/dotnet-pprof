@@ -366,7 +366,9 @@ if [ "$(uname -s)" = Linux ]; then
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf" --cpu-only --no-block >/dev/null
       go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "APPROXIMATE cpu" \
         || fail "jit cpu without perf_event: no fallback note: $(go tool pprof -comments "$work/check-noperf/cpu.pb.gz")"
-      echo "ok: without perf_event the jit cpu profile falls back and says it is approximate"
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "The share of a function, the top entry included, can be far from" \
+        || fail "jit cpu without perf_event: nothing says that the share of a function can be wrong"
+      echo "ok: without perf_event the jit cpu profile falls back and says it is approximate, the share of a function too"
       # The wall profile falls back to the runtime's SampleProfiler, with the same values.
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf-wall" --no-block >/dev/null
       cp "$work/check-noperf-wall/expected.txt" "$work/check-out/expected.txt"

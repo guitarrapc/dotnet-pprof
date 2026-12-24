@@ -58,6 +58,8 @@ internal static class ProfileConverter
             .AddComment(wall
                 ? "dotnet-pprof: wall clock, all managed threads incl. waiting ones"
                 : "dotnet-pprof: on-CPU approximation, threads running managed code only");
+        // Whoever asked for this sampler, and why: what the profile cannot be trusted for is the same.
+        RuntimeSamplerNote.AddTo(b, wall);
 
         // First every sample of every thread, so that each one can be weighted with the real interval.
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack, string State, bool Managed)>>();

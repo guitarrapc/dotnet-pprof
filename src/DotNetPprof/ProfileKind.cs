@@ -41,13 +41,15 @@ public enum CpuSampler
 {
     /// <summary>
     /// The OS wherever it can sample (Linux, the current process), under JIT and NativeAOT. Under JIT, where it
-    /// cannot (another OS, another process, perf_event refused), the runtime's sampler, and the profile says
-    /// it is approximate (a comment, <c>go tool pprof -comments</c>).
+    /// cannot (another OS, another process, perf_event refused), the runtime's sampler: the profile is degraded
+    /// (<see cref="QualityIssueKind.RuntimeSampler"/>) and says in its comments what is approximate (<c>go tool pprof -comments</c>).
     /// </summary>
     Auto,
     /// <summary>
     /// The .NET runtime's SampleProfiler (EventPipe): threads while they run managed code, with source lines.
-    /// Approximate: a thread that waits for a core (preempted) still counts, native code does not. JIT only.
+    /// Approximate, and its profile is degraded (<see cref="QualityIssueKind.RuntimeSampler"/>): the share of a function,
+    /// the top entry included, can be far from the CPU time it used; a thread that waits for a core (preempted) still
+    /// counts, native code does not. JIT only.
     /// </summary>
     Runtime,
     /// <summary>

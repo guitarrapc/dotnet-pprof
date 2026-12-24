@@ -358,7 +358,7 @@ internal sealed class ProfileRecording
             foreach (var (kind, profile) in eventPipeProfiles)
             {
                 if (kind == ProfileKind.Cpu && _cpuFallback is not null)
-                    profile.AddIssue(QualityIssueKind.SamplerFallback, "APPROXIMATE cpu: from the .NET runtime's SampleProfiler, because " + _cpuFallback.TrimEnd('.') +
+                    profile.AddIssue(QualityIssueKind.SamplerFallback, "cpu from the .NET runtime's SampleProfiler, because " + _cpuFallback.TrimEnd('.') +
                         ". It counts a thread as on CPU while it runs managed code, also while it waits for a core (preempted), and misses native code.", degrades: true);
                 if (kind == ProfileKind.Wall && _wallFallback is not null)
                     profile.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);

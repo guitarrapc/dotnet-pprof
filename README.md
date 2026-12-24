@@ -63,7 +63,7 @@ public class StringBuild { [Benchmark] public string Concat() { ... } }
 
 Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go tool pprof -diff_base a.pb.gz b.pb.gz`.
 
-**NativeAOT**: the same code works. On Linux the CPU profile is sampled by the OS (`perf_event`) under JIT and NativeAOT: the real CPU time, also of code generated at run time (memfd) and native libraries, with an address per instruction. Elsewhere, or where perf_event is refused, the JIT CPU profile comes from the runtime's sampler and its comments say it is approximate. Details: [docs/native.md](docs/native.md).
+**NativeAOT**: the same code works. On Linux the CPU profile is sampled by the OS (`perf_event`) under JIT and NativeAOT: the real CPU time, also of code generated at run time (memfd) and native libraries, with an address per instruction. Elsewhere, or where perf_event is refused, the JIT CPU profile comes from the runtime's sampler: it is marked degraded and its comments say `APPROXIMATE`: the share of a function, the top entry included, can be far from the time it used. Details: [docs/native.md](docs/native.md).
 
 ## Docs
 
@@ -75,7 +75,7 @@ Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go 
 
 ## Limitations
 
-- On Windows and macOS (and where perf_event is refused) the CPU profile is the runtime's approximation: threads running managed code, also while preempted, and time in P/Invoke is counted differently on Windows and Linux. On Linux the OS sampler gives the real CPU time of all code, the time in the kernel included.
+- On Windows and macOS, where perf_event is refused (a container with Docker's default seccomp profile) and for every BenchmarkDotNet benchmark, the CPU profile is the runtime's approximation, and it is marked degraded. Not only its total can be off: the share of a function, the top entry included, can be far from the CPU time it used. Measured on Linux: a P/Invoke that took 0.03% of a benchmark showed as 7%, an idle thread was the top entry of a web app's profile, and 12 busy threads on 4 cores showed 165 s of CPU for 49 s used. Check a hot spot another way before acting on it. Time in P/Invoke is also counted differently on Windows and Linux. On Linux the OS sampler gives the real CPU time of all code, the time in the kernel included.
 - `allocs`, `mutex` and `heap` record for a duration. They are not snapshots, because the runtime does not record them all the time: `heap` shows what grew during the recording, not the whole heap.
 - Inlined methods are guessed from the call site, without line numbers. Source lines need the portable PDB next to the DLL (NativeAOT: the `.dbg` file next to the binary). Under JIT the framework's own code has names but no lines, because its PDBs are not on disk.
 - Recording costs, measured on Linux with [benchmarks/](benchmarks/README.md): cpu, wall and block from the OS sampler slow a CPU-bound app by up to about 3% (wall under NativeAOT: 5.5%), and allocs, mutex and heap took up to 3% of the throughput of a web API. The runtime's sampler costs much more: a wall profile that falls back to it slowed the app by 22% (JIT) and 42% (NativeAOT).

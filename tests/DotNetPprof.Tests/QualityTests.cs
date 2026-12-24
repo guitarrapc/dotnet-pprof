@@ -71,8 +71,20 @@ public sealed class QualityTests : IDisposable
         AssertCommentsHaveIssues(output);
     }
 
+    /// <summary>The share of a function, the top entry included, can be wrong: the profile must say so, to a reader and to a program.</summary>
+    private static void AssertSaysTheSharesMayBeWrong(PprofOutput output, string kind)
+    {
+        var quality = output.Quality!;
+        Assert.Equal(QualityLevel.Degraded, quality.Level);
+        var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
+        Assert.True(issue.Degrades);
+        Assert.StartsWith($"APPROXIMATE {kind}: ", issue.Message);
+        Assert.Contains("The share of a function, the top entry included, can be far from", issue.Message);
+        Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);
+    }
+
     [Fact]
-    public void RuntimeSamplerMeasuresItsLoss()
+    public void RuntimeSamplerByChoiceIsDegradedToo()
     {
         var path = Path.Combine(_dir, "cpu.pb.gz");
         var session = Pprof.Start(new PprofOptions { Cpu = path, CpuSampler = CpuSampler.Runtime });
@@ -83,8 +95,55 @@ public sealed class QualityTests : IDisposable
         Assert.Equal(ProfileSource.Runtime, quality.Source);
         Assert.True(quality.Samples > 0);
         Assert.Equal(0, quality.LossRatio); // measured: nothing was dropped
-        // Asked for: an approximation by choice, not a fallback.
-        Assert.Equal(QualityLevel.Ok, quality.Level);
+        // Asked for, so no fallback. What its values cannot be trusted for is the same as after one.
+        Assert.DoesNotContain(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback);
+        AssertSaysTheSharesMayBeWrong(output, "cpu");
+    }
+
+    [Fact]
+    public void WallFromTheRuntimeSamplerIsDegraded()
+    {
+        var path = Path.Combine(_dir, "wall.pb.gz");
+        PerfEventSource.TestMmapErrno = 1; // no OS sampler (Linux): elsewhere the wall profile is the runtime's anyway
+        PprofResult result;
+        try
+        {
+            var session = Pprof.Start(new PprofOptions { Wall = path });
+            Spin(TimeSpan.FromMilliseconds(200));
+            result = session.Stop();
+        }
+        finally { PerfEventSource.TestMmapErrno = null; }
+
+        var output = Assert.Single(result.Outputs);
+        Assert.True(output.Written, output.Error?.Message);
+        Assert.Equal(ProfileSource.Runtime, output.Quality!.Source);
+        AssertSaysTheSharesMayBeWrong(output, "wall");
+    }
+
+    [Fact]
+    public void BenchmarkListSaysThatItsCpuProfilesAreApproximate()
+    {
+        // A benchmark runs in another process: its cpu profile always comes from the runtime's sampler.
+        var diagnoser = new BenchmarkDotNet.PprofDiagnoser([ProfileKind.Cpu]);
+        foreach (var benchmark in new[] { "Bench.A", "Bench.B" })
+        {
+            var recording = ProfileRecording.Start([ProfileKind.Cpu], Environment.ProcessId, cpuSampler: CpuSampler.Runtime);
+            Spin(TimeSpan.FromMilliseconds(100));
+            var (profiles, errors) = recording.StopPartial(Stopwatch.GetTimestamp());
+            diagnoser.Save(benchmark, _dir, benchmark, profiles, errors);
+        }
+        var log = new global::BenchmarkDotNet.Loggers.AccumulationLogger();
+        diagnoser.DisplayResults(log);
+        var text = log.GetLog();
+
+        Assert.DoesNotContain("[ok", text);
+        Assert.Contains("Bench.A: cpu [DEGRADED (RuntimeSampler), runtime, ", text);
+        Assert.Contains("Bench.B: cpu [DEGRADED (RuntimeSampler), runtime, ", text);
+        // The reason once for both, not once per benchmark.
+        var reason = Assert.Single(diagnoser.DegradedLines());
+        Assert.StartsWith("2 profiles are degraded (marked above): APPROXIMATE cpu: ", reason);
+        Assert.Contains("The share of a function, the top entry included, can be far from", reason);
+        Assert.Contains(reason, text);
     }
 
     [Fact]
@@ -118,6 +177,7 @@ public sealed class QualityTests : IDisposable
         var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback);
         Assert.True(issue.Degrades);
         Assert.Contains("mmap", issue.Message);
+        AssertSaysTheSharesMayBeWrong(output, "cpu");
         AssertCommentsHaveIssues(output);
         // One line on stderr says so.
         var line = Assert.Single(captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));

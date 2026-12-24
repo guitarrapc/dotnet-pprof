@@ -14,7 +14,7 @@ The wall profile comes from the OS where it can: on-CPU samples of the task cloc
 
 The SampleProfiler fallback of an AOT app needs EventPipe in the binary: the DotNetPprof package sets `<EventSourceSupport>true</EventSourceSupport>` for projects with `PublishAot` unless the project sets it. That adds about 2.5 MB to the binary.
 
-The CPU profile comes from the OS wherever it can (`CpuSampler.Auto`, the default) because that is the real CPU time. The runtime's SampleProfiler counts a thread as on CPU while it runs managed code, also while it waits for a core: with more busy threads than cores it shows more CPU than the threads used. Where the OS sampler cannot run, the profile falls back to it and says so (`go tool pprof -comments cpu.pb.gz` shows `APPROXIMATE cpu: ... because <reason>`). `CpuSampler.Runtime` picks the runtime's sampler on purpose, `CpuSampler.Os` fails instead of falling back.
+The CPU profile comes from the OS wherever it can (`CpuSampler.Auto`, the default) because that is the real CPU time. The runtime's SampleProfiler counts a thread as on CPU while it runs managed code, also while it waits for a core: with more busy threads than cores it shows more CPU than the threads used. The share of a function can be far off too, the top entry included: a call into native code can show many times its real share, and a thread that only waits can show as busy (the numbers: [Known limitations](reference.md#known-limitations)). Where the OS sampler cannot run, the profile falls back to it and says so: it is `Degraded`, and `go tool pprof -comments cpu.pb.gz` shows `APPROXIMATE cpu: ...` with what cannot be trusted, and the reason of the fallback with its fix. `CpuSampler.Runtime` picks the runtime's sampler on purpose, and its profile is marked the same way; `CpuSampler.Os` fails instead of falling back.
 
 The OS sampler also covers what the runtime's sampler cannot:
 
@@ -189,7 +189,7 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 
 ## Accuracy
 
-`samples/ProfileCheck` runs threads with a known workload (spin 1000 ms, spin 500 ms, sleep 1000 ms, hold a lock 600 ms, wait for it) and writes what the kernel says each thread used (`/proc/thread-self/stat`) next to the profiles; `scripts/smoke.sh` checks that each profile is within 15% of it, and that without perf_event (a seccomp filter) the JIT cpu profile falls back and says it is approximate. On a 4-vCPU Linux VM (.NET 10):
+`samples/ProfileCheck` runs threads with a known workload (spin 1000 ms, spin 500 ms, sleep 1000 ms, hold a lock 600 ms, wait for it) and writes what the kernel says each thread used (`/proc/thread-self/stat`) next to the profiles; `scripts/smoke.sh` checks that each profile is within 15% of it, and that without perf_event (a seccomp filter) the JIT cpu profile falls back and says that it is approximate and that the share of a function can be wrong. On a 4-vCPU Linux VM (.NET 10):
 
 | | cpu (vs kernel user time) | wall (vs elapsed) | block (vs elapsed) |
 |---|---|---|---|

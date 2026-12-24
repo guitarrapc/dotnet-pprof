@@ -50,7 +50,7 @@ $ go tool pprof -top -hide='^(Microsoft|System\.Threading)\.' cpu.pb.gz
 
 | File | Sample types | Meaning |
 | --- | --- | --- |
-| `cpu` (`/profile`) | `samples`, `cpu` | Linux: every thread's CPU time sampled by the OS every 1 ms, native code and the kernel (`[kernel]`) included. Elsewhere threads running managed code (the comments say APPROXIMATE). |
+| `cpu` (`/profile`) | `samples`, `cpu` | Linux: every thread's CPU time sampled by the OS every 1 ms, native code and the kernel (`[kernel]`) included. Elsewhere, where perf_event is refused and for BenchmarkDotNet: the runtime's sampler. The comments say APPROXIMATE, and then the share of a function, the top entry included, can be far from its CPU time: confirm a hot spot another way before changing code for it. |
 | `wall` | `samples`, `wall` | Elapsed time of the threads, running or waiting. Linux: from the OS, native threads too. Elsewhere managed threads only. |
 | `allocs` | `alloc_objects`, `alloc_space` | About one sample per 100 KB allocated during the recording. Where garbage comes from. |
 | `heap` | `inuse_space` (default), `inuse_objects`, `alloc_*` | Allocations of the recording **still alive after a full GC at its end**, with where they were allocated. Not the whole heap (unlike Go): what grows during the window. Record long enough for the leak to show (30 s). |

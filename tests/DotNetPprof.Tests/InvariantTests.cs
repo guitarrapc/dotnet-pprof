@@ -409,7 +409,8 @@ public sealed class WindowInvariantTests : IDisposable
         {
             b.Names.AddTo(b, "test", degrades: false);
             Assert.Equal(0, b.Quality!.Samples);
-            Assert.Empty(b.Quality.Issues);
+            // Who took the samples is said whatever was recorded; nothing else is, because no event counts.
+            Assert.DoesNotContain(b.Quality.Issues, i => i.Kind != QualityIssueKind.RuntimeSampler);
             Assert.Null(b.Quality.UnnamedRatio);
             Assert.Equal(0, b.SampleCount);
         });
