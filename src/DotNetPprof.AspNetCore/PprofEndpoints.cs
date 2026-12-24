@@ -231,7 +231,7 @@ public static class PprofEndpoints
 
     private static readonly (PprofEndpointProfiles Profile, string Path, int Seconds, string Description)[] IndexRows =
     [
-        (PprofEndpointProfiles.Cpu, "profile", 30, "CPU (Linux: every thread, all code; elsewhere threads running managed code)"),
+        (PprofEndpointProfiles.Cpu, "profile", 30, "CPU (Linux, Windows x64: every thread, all code; elsewhere threads running managed code)"),
         (PprofEndpointProfiles.Wall, "wall", 30, "Wall clock (all managed threads, also waiting)"),
         (PprofEndpointProfiles.Allocs, "allocs", 10, "Allocations (randomized sampling, estimated objects and bytes)"),
         (PprofEndpointProfiles.Mutex, "mutex", 10, "Lock contention"),

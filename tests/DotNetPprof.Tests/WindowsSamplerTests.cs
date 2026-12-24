@@ -167,8 +167,8 @@ public partial class WindowsSamplerTests
         // The OS counts that time in steps of 15.6 ms.
         Assert.InRange(perThread[burns.Id], (after - before) * 0.85 - 32, (after - before) * 1.15 + 32);
         Assert.True(perThread.GetValueOrDefault(waits.Id) < 50, $"{perThread.GetValueOrDefault(waits.Id)} ms for a thread that waits");
-        // The sampler's own threads are not the app's.
-        Assert.DoesNotContain(set.ThreadNames.Values, name => name.StartsWith("dotnet-pprof", StringComparison.Ordinal));
+        // The sampler's own threads are not the app's. (A thread of a recording before, which ends just now, can be there.)
+        Assert.DoesNotContain(set.ThreadNames.Values, name => name is "dotnet-pprof sampler" or "dotnet-pprof watch" or "dotnet-pprof reader");
     }
 
     [Fact]
