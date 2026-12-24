@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["stress 60", "server 60", "walk 20", "none 60"]
+        run: ["stress 60 NOGC", "none 60 NOGC", "overhead 4", "overhead 12", "overhead 40", "check", "check 1", "check 2"]
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
@@ -24,7 +24,13 @@ jobs:
           cache: false
       - shell: bash
         run: |
-          dotnet build samples/SamplerStress -c Release --nologo -v q -o out
           run="${{ matrix.run }}"
+          if [[ "$run" == overhead* ]]; then
+            dotnet build benchmarks/Overhead -c Release -p:PublishAot=false --nologo -v q -o ovh
+            for i in 1 2 3; do dotnet ovh/Overhead.dll --seconds 3 --runs 5 --threads ${run#* } --scenario "cpu,cpu(runtime)"; done; exit
+          fi
+          if [[ "$run" == check* ]]; then ./scripts/sampler-check.sh os bursts,busy,blocking,leaves,parallel,oversubscribed; exit; fi
+          if [[ "$run" == *NOGC ]]; then export NOGC=1; run="${run% NOGC}"; fi
+          dotnet build samples/SamplerStress -c Release --nologo -v q -o out
           case "$run" in server*) export DOTNET_gcServer=1; run="stress 60" ;; none*) run="stress 60 none" ;; esac
           timeout -k 5 200 ./out/SamplerStress.exe $run
