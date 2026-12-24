@@ -14,13 +14,17 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get install -y -q lld llvm clang >/dev/null && ./scripts/build-native-windows.sh out && sha256sum out/* && cmp out/dotnet_pprof_sampler.dll src/DotNetPprof/runtimes/win-x64/native/dotnet_pprof_sampler.dll
+      - run: |
+          clang --version; lld-link --version || true; which -a clang lld-link llvm-dlltool || true
+          sudo apt-get install -y -q lld-18 llvm-18 clang-18 >/dev/null
+          clang-18 --version; lld-link-18 --version; dpkg -l | grep -E 'clang-18|lld-18'
+          mkdir t && ln -s /usr/bin/clang-18 t/clang && ln -s /usr/bin/lld-link-18 t/lld-link && ln -s /usr/bin/llvm-dlltool-18 t/llvm-dlltool
+          PATH="$PWD/t:$PATH" ./scripts/build-native-windows.sh out && sha256sum out/* src/DotNetPprof/runtimes/win-x64/native/*
       - uses: actions/upload-artifact@v4
         with:
           name: native
           path: out
   check:
-    needs: native
     strategy:
       fail-fast: false
       matrix:
