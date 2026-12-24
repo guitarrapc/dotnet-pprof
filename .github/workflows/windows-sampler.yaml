@@ -1,0 +1,49 @@
+# TEMPORARY (prototype of the Windows CPU sampler). To be removed before a merge.
+name: Windows sampler (temporary)
+
+on:
+  push:
+    branches: [claude/project-thread-h7i2if]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get install -y -q lld llvm clang >/dev/null && ./scripts/build-native-windows.sh out && sha256sum out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native
+          path: out
+  check:
+    needs: native
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ["running", "unwind", "stress 180", "server 180", "managed 60"]
+    name: ${{ matrix.run }}
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: native
+          path: native
+      - shell: bash
+        run: |
+          dotnet build samples/SamplerStress -c Release --nologo -v q -o out
+          cp native/*.dll out/
+          run="${{ matrix.run }}"
+          if [[ "$run" == server* ]]; then export DOTNET_gcServer=1; run="stress ${run#server }"; fi
+          code=0
+          timeout -k 5 360 ./out/SamplerStress.exe $run || code=$?
+          echo "exit code $code (124: no answer in time)"
+          [[ "$run" == managed* ]] || exit $code

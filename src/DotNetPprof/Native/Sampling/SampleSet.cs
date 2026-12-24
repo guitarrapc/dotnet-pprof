@@ -34,6 +34,9 @@ internal sealed class SampleSet
     /// <summary>The one frame of the kernel time that could not be sampled (perf_event_paranoid 2): measured, not attributed.</summary>
     public const ulong UnsampledKernelFrame = 0x7FFF_FFFF_FFFF_F010UL;
 
+    /// <summary>The one frame of CPU time that the OS counted for a thread, and that no sample has.</summary>
+    public const ulong WithoutSampleFrame = 0x7FFF_FFFF_FFFF_F030UL;
+
     public long Samples { get; private set; }
     /// <summary>The records the sampler read (samples, and context switches for the off-CPU sampler).</summary>
     public long Records { get; set; }

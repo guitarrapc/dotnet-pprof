@@ -1,0 +1,318 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using static DotNetPprof.Native.Sampling.Windows.WindowsInterop;
+
+namespace DotNetPprof.Native.Sampling.Windows;
+
+/// <summary>
+/// Samples the threads of this process on Windows, without administrator rights: about every millisecond, each thread
+/// that is on a CPU at that moment is suspended for some microseconds, its registers and its stack are copied, and it
+/// runs on. A sample has the CPU time that the thread used since its sample before (QueryThreadCycleTime).
+/// </summary>
+/// <remarks>
+/// The loop is native code (native/dotnet_pprof_sampler.c says why, and what it may do while a thread is suspended). The
+/// reader thread here lists the threads of the process and walks the copied stacks (<see cref="X64Unwinder"/>).
+/// </remarks>
+internal sealed unsafe class WindowsCpuSource : ISampleSource
+{
+    private const int MaxThreads = 8192;
+    private const int RingBytes = 16 << 20;
+    private const int MaxStackBytes = 64 << 10;
+    private const int MaxFrames = 1024;
+    private const uint WatchMilliseconds = 20;
+    private static readonly TimeSpan DrainInterval = TimeSpan.FromMilliseconds(10);
+    private static readonly TimeSpan ListInterval = TimeSpan.FromMilliseconds(20);
+
+    private sealed class ThreadState
+    {
+        public required int Tid;
+        public required nint Handle;
+        public int Slot = -1;
+        public ulong Baseline;      // cycles when the window opened, or 0 for a thread that started in it
+        public ulong Sampled;       // cycles that samples in the window have
+        public ulong Total;         // cycles in the window, once it is known
+        public bool Ended;
+        public string? Name;
+    }
+
+    private readonly long _periodNanos;
+    private readonly SampleSet _set;
+    private readonly X64Unwinder _unwinder = new();
+    private readonly ulong[] _frames = new ulong[MaxFrames];
+    private readonly Dictionary<int, ThreadState> _threads = [];
+    private readonly List<ThreadState> _finished = [];
+    private readonly Stack<int> _freeSlots = new();
+    private readonly List<ThreadState> _retiring = [];
+    private readonly HashSet<int> _listed = [];
+    private readonly ManualResetEvent _stop = new(false);
+    private readonly AutoResetEvent _data = new(false);
+    private readonly Lock _gate = new();
+    private readonly HashSet<int> _own = [];
+    private NativeSampler* _native;
+    private nint _process;
+    private Thread? _loop, _watch, _reader;
+    private volatile bool _done;
+    private uint _loopResult;
+    private long _from = long.MaxValue, _to = long.MaxValue;
+    private int _unlisted;
+
+    /// <summary>Statistics for tests and measurements.</summary>
+    internal NativeSampler Statistics { get; private set; }
+    internal long Incomplete { get; private set; }
+    internal long Walked { get; private set; }
+
+    public WindowsCpuSource(long periodNanos)
+    {
+        _periodNanos = periodNanos;
+        _set = new SampleSet { PeriodNanos = periodNanos };
+    }
+
+    public void Start()
+    {
+        try
+        {
+            if (dpp_sampler_size() != sizeof(NativeSampler)) throw new ProfilerUnavailableException($"{SamplerLibrary}.dll is of another version of DotNetPprof.");
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            throw new ProfilerUnavailableException($"the OS CPU sampler needs {SamplerLibrary}.dll next to the app, and it could not be loaded: {e.Message}", e);
+        }
+        _ = s_nanosPerCycle.Value;
+        _process = OpenProcess(ProcessQueryInformation | ProcessVmRead, 0, (uint)Environment.ProcessId);
+        _native = (NativeSampler*)NativeMemory.AllocZeroed((nuint)sizeof(NativeSampler));
+        _native->Slots = (NativeSlot*)NativeMemory.AllocZeroed(MaxThreads, (nuint)sizeof(NativeSlot));
+        _native->Ring = (byte*)VirtualAlloc(null, RingBytes, MemReserve | MemCommit, PageReadWrite);
+        if (_native->Ring == null) { Dispose(); throw new ProfilerUnavailableException("no memory for the sampler's buffer."); }
+        _native->RingSize = RingBytes;
+        _native->MaxStack = MaxStackBytes;
+        _native->Period = _periodNanos / 100;
+        _native->SlowLimit = (ulong)(Stopwatch.Frequency / 1000);
+        _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
+        _native->Data = _data.SafeWaitHandle.DangerousGetHandle();
+
+        using var ready = new CountdownEvent(3);
+        _watch = Run("dotnet-pprof watch", ready, () => dpp_sampler_watch(_native, WatchMilliseconds));
+        _reader = Run("dotnet-pprof reader", ready, Read);
+        _loop = Run("dotnet-pprof sampler", ready, () => _loopResult = dpp_sampler_run(_native));
+        ready.Wait();
+    }
+
+    private Thread Run(string name, CountdownEvent ready, Action body)
+    {
+        var thread = new Thread(() =>
+        {
+            var id = ProfilerThreads.AddCurrent();
+            lock (_gate) _own.Add((int)GetCurrentThreadId());
+            ready.Signal();
+            try { body(); }
+            finally { ProfilerThreads.Remove(id); }
+        }) { IsBackground = true, Name = name, Priority = ThreadPriority.Highest };
+        thread.UnsafeStart();
+        return thread;
+    }
+
+    public void OpenWindow(long start)
+    {
+        lock (_gate)
+        {
+            List(baseline: true);
+            Volatile.Write(ref _native->Reset, 1);
+            _from = start;
+        }
+    }
+
+    public void CloseWindow(long end) => Volatile.Write(ref _to, end);
+
+    private void Read()
+    {
+        // The other two are the profiler's own as well: they are known once they run.
+        while (true) { lock (_gate) if (_own.Count == 3) break; Thread.Sleep(1); }
+        var listed = 0L;
+        while (!_done)
+        {
+            _data.WaitOne(DrainInterval);
+            lock (_gate)
+            {
+                Drain();
+                if (Stopwatch.GetElapsedTime(listed) < ListInterval) continue;
+                listed = Stopwatch.GetTimestamp();
+                List(baseline: false);
+            }
+        }
+    }
+
+    // Under _gate.
+    private void Drain()
+    {
+        var written = Volatile.Read(ref _native->Written);
+        while (_native->Read != written)
+        {
+            var at = _native->Read & (RingBytes - 1);
+            var record = (NativeRecord*)(_native->Ring + at);
+            if (record->Size == NativeRecord.Wrap) { Volatile.Write(ref _native->Read, _native->Read + (RingBytes - at)); continue; }
+            Take(record);
+            Volatile.Write(ref _native->Read, _native->Read + record->Size);
+        }
+    }
+
+    private void Take(NativeRecord* record)
+    {
+        if (record->Time < _from || record->Time > Volatile.Read(ref _to)) return;
+        var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
+        Walked++;
+        if (!complete)
+        {
+            Incomplete++;
+            if ((record->Flags & NativeRecord.StackCut) != 0 || count == MaxFrames - 1) _frames[count++] = SampleSet.TruncatedFrame;
+        }
+        _set.Records++;
+        _set.Add((int)record->Tid, _frames.AsSpan(0, count), Nanos(record->Cycles));
+        if (_threads.TryGetValue((int)record->Tid, out var thread)) thread.Sampled += record->Cycles;
+    }
+
+    private static long Nanos(ulong cycles) => (long)(cycles * s_nanosPerCycle.Value);
+
+    // Under _gate: takes the threads that are new, and gives back the slots of those that ended.
+    private void List(bool baseline)
+    {
+        for (var i = _retiring.Count - 1; i >= 0; i--)
+        {
+            if (Volatile.Read(ref _native->Slots[_retiring[i].Slot].State) != NativeSlot.Free) continue;
+            Release(_retiring[i]);
+            _retiring.RemoveAt(i);
+        }
+        _listed.Clear();
+        if (!ThreadIds(_listed)) return;
+        foreach (var tid in _listed)
+        {
+            if (_own.Contains(tid) || _threads.ContainsKey(tid)) continue;
+            var handle = OpenThread(ThreadSuspendResume | ThreadGetContext | ThreadQueryLimitedInformation, 0, (uint)tid);
+            if (handle == 0) continue; // ended meanwhile
+            var thread = new ThreadState { Tid = tid, Handle = handle, Name = NameOf(handle) };
+            _threads[tid] = thread;
+            if (!_freeSlots.TryPop(out var slot))
+            {
+                if (_native->SlotCount == MaxThreads) { _unlisted++; continue; } // its CPU time is still counted
+                slot = (int)_native->SlotCount;
+            }
+            thread.Slot = slot;
+            ref var s = ref _native->Slots[slot];
+            s = new NativeSlot { Thread = handle, Tid = (uint)tid };
+            Volatile.Write(ref s.State, NativeSlot.Live);
+            if (slot == _native->SlotCount) Volatile.Write(ref _native->SlotCount, _native->SlotCount + 1);
+        }
+        foreach (var (tid, thread) in _threads)
+        {
+            if (baseline) QueryThreadCycleTime(thread.Handle, out thread.Baseline);
+            if (_listed.Contains(tid)) continue;
+            thread.Ended = true;
+            _threads.Remove(tid);
+            Finish(thread);
+            if (thread.Slot < 0) { CloseHandle(thread.Handle); continue; }
+            Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
+            _retiring.Add(thread);
+        }
+    }
+
+    private void Finish(ThreadState thread)
+    {
+        QueryThreadCycleTime(thread.Handle, out var cycles);
+        thread.Total = cycles - thread.Baseline;
+        thread.Name = NameOf(thread.Handle) ?? thread.Name;
+        if (_from != long.MaxValue) _finished.Add(thread);
+    }
+
+    private void Release(ThreadState thread)
+    {
+        CloseHandle(thread.Handle);
+        _freeSlots.Push(thread.Slot);
+    }
+
+    /// <summary>The threads of this process, from a snapshot of it alone: Process.Threads walks every process of the machine.</summary>
+    private bool ThreadIds(HashSet<int> ids)
+    {
+        if (PssCaptureSnapshot(_process, PssCaptureThreads, 0, out var snapshot) != 0) return false;
+        try
+        {
+            if (PssWalkMarkerCreate(0, out var marker) != 0) return false;
+            var entry = stackalloc byte[PssThreadEntrySize];
+            while (PssWalkSnapshot(snapshot, PssWalkThreads, marker, entry, PssThreadEntrySize) == 0) ids.Add(*(int*)(entry + PssThreadEntryThreadId));
+            PssWalkMarkerFree(marker);
+            return ids.Count > 0;
+        }
+        finally { PssFreeSnapshot(GetCurrentProcess(), snapshot); }
+    }
+
+    private static string? NameOf(nint handle)
+    {
+        if (GetThreadDescription(handle, out var text) < 0 || text is null) return null;
+        try { return new string(text) is { Length: > 0 } name ? name : null; }
+        finally { LocalFree((nint)text); }
+    }
+
+    // What a cycle is in nanoseconds: the counter runs at one rate on every core, so one measurement serves the process.
+    // The most cycles per nanosecond of several short spins is the spin that nothing interrupted.
+    private static readonly Lazy<double> s_nanosPerCycle = new(() =>
+    {
+        double most = 0;
+        for (var round = 0; round < 16; round++)
+        {
+            QueryThreadCycleTime(GetCurrentThread(), out var c0);
+            var start = Stopwatch.GetTimestamp();
+            while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < 1) { }
+            QueryThreadCycleTime(GetCurrentThread(), out var c1);
+            most = Math.Max(most, (c1 - c0) / Stopwatch.GetElapsedTime(start).TotalNanoseconds);
+        }
+        return most > 0 ? 1 / most : 0;
+    });
+
+    public SampleSet Stop()
+    {
+        if (_done) return _set;
+        _stop.Set();
+        _loop!.Join();
+        _watch!.Join();
+        _done = true;
+        _data.Set();
+        _reader!.Join();
+        lock (_gate)
+        {
+            Drain();
+            foreach (var thread in _threads.Values) Finish(thread);
+            Statistics = *_native;
+            foreach (var thread in _finished)
+            {
+                if (thread.Name is { } name) _set.NameThread(thread.Tid, name);
+                if (thread.Total > thread.Sampled && Nanos(thread.Total - thread.Sampled) is var rest and > 0)
+                    _set.AddMeasured(thread.Tid, [SampleSet.WithoutSampleFrame], 1, rest);
+            }
+        }
+        if (_loopResult != 0) throw new ProfilerUnavailableException($"the sampler ended with Windows error {_loopResult}.");
+        return _set;
+    }
+
+    public void Dispose()
+    {
+        if (_native == null) return;
+        if (_loop is not null && !_done)
+        {
+            _stop.Set();
+            _loop.Join();
+            _watch?.Join();
+            _done = true;
+            _data.Set();
+            _reader?.Join();
+        }
+        foreach (var thread in _threads.Values) CloseHandle(thread.Handle);
+        foreach (var thread in _retiring) CloseHandle(thread.Handle);
+        _threads.Clear();
+        _retiring.Clear();
+        if (_native->Ring != null) VirtualFree(_native->Ring, 0, MemRelease);
+        NativeMemory.Free(_native->Slots);
+        NativeMemory.Free(_native);
+        _native = null;
+        if (_process != 0) CloseHandle(_process);
+        _stop.Dispose();
+        _data.Dispose();
+    }
+}
