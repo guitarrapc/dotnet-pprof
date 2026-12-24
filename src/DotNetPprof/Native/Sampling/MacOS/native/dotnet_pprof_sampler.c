@@ -17,7 +17,7 @@
 #define STACK_BYTES 16384 // of a stack, copied at once
 #define RING_BYTES (16u << 20)
 #define LIST_NANOS 10000000 // between two lists of the threads, up to 5 times this when a list takes long
-#define QUIET_LOOKS 16
+#define QUIET_NANOS 200000000 // a thread that waits for longer is looked at seldom
 #define AWAKE_NANOS 20000000 // a thread that is looked at seldom and has worked for so long is looked at in every tick again
 
 enum {
@@ -38,7 +38,7 @@ typedef struct {
     uint64_t cpu_ns, elapsed_ns, most_threads, unlisted;
 } stats_t;
 
-typedef struct { dpp_port port; int seen, seldom; uint32_t quiet; uint64_t awake, tid, cpu, name[8]; } known_t;
+typedef struct { dpp_port port; int seen, seldom; uint64_t worked, awake, tid, cpu, name[8]; } known_t;
 
 typedef struct {
     dpp_pthread thread;
@@ -172,7 +172,7 @@ static void list_threads(sampler_t *s, dpp_port self, int first) {
             s->known = more; s->capacity *= 2;
         }
         known_t *fresh = &s->known[s->count++]; // it keeps the right to the port, so that the name is not used again
-        *fresh = (known_t){ .port = ports[i], .seen = 1, .tid = id.thread_id };
+        *fresh = (known_t){ .port = ports[i], .seen = 1, .tid = id.thread_id, .worked = mach_absolute_time() };
         dpp_thread_extended_info info; uint64_t cpu;
         if (first && look(ports[i], &info, &cpu)) { // one that begins later counts from 0
             fresh->cpu = cpu;
@@ -206,10 +206,10 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     int running = info.run_state == DPP_TH_STATE_RUNNING;
     if (!running && before == k->cpu) {
         k->awake = 0;
-        if (++k->quiet >= QUIET_LOOKS) k->seldom = 1;
+        if (tick > k->worked && to_ns(tick - k->worked) > QUIET_NANOS) k->seldom = 1;
         return;
     }
-    k->quiet = 0;
+    k->worked = tick;
     if (k->awake == 0) k->awake = tick;
     else if (k->seldom && to_ns(tick - k->awake) > AWAKE_NANOS) k->seldom = 0;
     name_thread(s, k, &info);

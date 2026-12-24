@@ -20,8 +20,13 @@ for expected in "$out"/*.expected.txt; do
   total="$(sed -nE 's/.*Total samples = ([0-9.]+)ms.*/\1/p' <<<"$top")"
   echo "== $name ($sampler)"
   printf '%-24s %10s %10s %8s\n' function "OS ms" "profile ms" ratio
-  # A function with less than 150 samples can be off by more than that by chance: the macOS sampler says how often it looked.
-  enough="$(go tool pprof -comments "$profile" 2>/dev/null | sed -nE 's/.*looked at every ([0-9.]+) ms on average.*/\1/p' | awk '{ n = 150 * $1 } END { print (n > 100 ? n : 100) }')"
+  # A function with less than 150 samples can be off by more than that by chance: the macOS sampler looks at the threads
+  # less often on a slow machine, so there it is told from the samples of the whole profile.
+  enough=100
+  if go tool pprof -comments "$profile" 2>/dev/null | grep -q "looked at every"; then
+    samples="$(go tool pprof -top -sample_index=samples "$profile" 2>/dev/null | sed -nE 's/.*Total samples = ([0-9]+).*/\1/p')"
+    enough="$(awk -v n="${samples:-0}" -v ms="$total" 'BEGIN { e = n > 0 ? 150 * ms / n : 1e9; print (e > 100 ? e : 100) }')"
+  fi
   while read -r fn ref; do
     case "$fn" in
       "[elapsed]") continue ;;
