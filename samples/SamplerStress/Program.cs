@@ -213,8 +213,13 @@ static unsafe partial class Checks
             var shape = table == null ? "no table" : Convert.ToHexString(new ReadOnlySpan<byte>((void*)(its + table[2]), 16)) + $" at +{at - its - table[0]:x} of {table[1] - table[0]:x}";
             var key = $"{(n == count ? "stops" : "wrong")} above frame {(n == 1 ? "0" : "1+")}: code {Convert.ToHexString(bytes, 0, 8)} | {Convert.ToHexString(bytes, 8, 16)} | {shape}";
             examples[key] = examples.GetValueOrDefault(key) + 1;
-            if (examples[key] == 1 && dumps.Count < 60 && table != null)
-                dumps.Add((key, $"DUMP {key} at {at:x} method {its + table[0]:x} rsp {registers[4]:x} rbp {registers[5]:x} {Convert.ToHexString(new ReadOnlySpan<byte>((void*)(its + table[0]), (int)Math.Min(table[1] - table[0], 9000)))}"));
+            // What the tables say the caller is, and the code before it: is it a call that the walk does not know?
+            var before = new byte[16];
+            var caller = registers[16];
+            var read = caller > 16 && WindowsInterop.TryRead(caller - 16, before);
+            var callerTable = caller == 0 ? null : RtlLookupFunctionEntry(caller - 1, out var callerImage, null);
+            if (examples[key] is 1 or 50 && dumps.Count < 60 && table != null)
+                dumps.Add((key, $"DUMP {key} at {at:x} method {its + table[0]:x} rsp {registers[4]:x} rbp {registers[5]:x} [{unwinder.Explain(n <= 1 ? at : at - 1)}] caller {caller:x} ({(callerTable == null ? "no table" : "table")}, {(read ? Convert.ToHexString(before) : "unreadable")}) {Convert.ToHexString(new ReadOnlySpan<byte>((void*)(its + table[0]), (int)Math.Min(table[1] - table[0], 9000)))}"));
         }
         Thread.Sleep(2000);
         using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Compare })

@@ -238,6 +238,16 @@ internal sealed unsafe class X64Unwinder
         return true;
     }
 
+    /// <summary>Tests: what the walk takes the memory at an address for.</summary>
+    internal string Explain(ulong address)
+    {
+        var region = RegionOf(address);
+        MemoryInformation info = default;
+        VirtualQuery((void*)address, &info, (nuint)sizeof(MemoryInformation));
+        return (region is null ? $"no region ({_refused})" : $"region {region.Start:x}-{region.End:x} executable {region.Executable} table {region.Table?.Length.ToString() ?? "none"} first {_regions.IndexOf(region)} of {_regions.Count}") +
+            $"; now allocation {info.AllocationBase:x} base {info.Base:x} size {info.Size:x} state {info.State:x} protect {info.Protect:x} type {info.Type:x}";
+    }
+
     /// <summary>Tests: the walk reads this memory as the stack.</summary>
     internal void Use(ulong address, byte* stack, int bytes) 
     {
@@ -250,7 +260,31 @@ internal sealed unsafe class X64Unwinder
     /// Memory with one allocation: a module with its table of functions (12 bytes each, sorted), or executable memory
     /// without one, which holds generated code.
     /// </summary>
-    private sealed record Region(ulong Start, ulong End, bool Executable, byte[]? Table);
+    private sealed class Region(ulong start, ulong end, bool executable, byte[]? table)
+    {
+        public readonly ulong Start = start;
+        public ulong End = end;
+        public readonly bool Executable = executable;
+        public readonly byte[]? Table = table;
+    }
+
+    private const uint MemImage = 0x1000000;
+    private string _refused = "";
+
+    /// <summary>
+    /// Generated code: the runtime commits more of its memory as it compiles, so the end that was true when the region was
+    /// first seen is not the end of the code any more. (A method that lay across that end had no epilog for the walk, and
+    /// for up to a second 1 to 2 % of the stacks stopped there.) True when executable memory of the same allocation follows.
+    /// </summary>
+    private bool Grow(Region region)
+    {
+        MemoryInformation info;
+        if (region.Table is not null || !region.Executable) return false;
+        if (VirtualQuery((void*)region.End, &info, (nuint)sizeof(MemoryInformation)) == 0 || info.State != MemCommit || (info.Protect & 0xF0) == 0) return false;
+        if (info.AllocationBase != region.Start || info.Base != region.End || info.Type == MemImage) return false;
+        region.End = info.Base + info.Size;
+        return true;
+    }
 
     private Region? RegionOf(ulong address)
     {
@@ -258,22 +292,36 @@ internal sealed unsafe class X64Unwinder
         MemoryInformation info;
         if (VirtualQuery((void*)address, &info, (nuint)sizeof(MemoryInformation)) == 0 || info.State != MemCommit) return null;
         // A module: Windows maps all of it at once, and the runtime lays out one from a single-file app the same way.
-        var region = Module(info.AllocationBase, address)
+        var region = Module(info.AllocationBase, address);
+        // A module whose headers could not be read at this moment is not generated code: its functions have tables, and
+        // taken for generated code every stack stopped at them, for as long as the region was kept (seen with ntdll.dll).
+        // (And ntdll.dll has a page of code behind the size that its header gives: that page is code without tables, and
+        // only that page.)
+        if (region is null && info.Type == MemImage && !_behind) { _refused = $"{info.AllocationBase:x}: {_moduleError}"; return null; }
+        var whole = info.Type != MemImage && (info.Protect & 0xF0) != 0;
+        region = region
             // (VirtualQuery gives the pages from the address on: the code before it is in the same allocation.)
-            ?? new Region((info.Protect & 0xF0) != 0 ? info.AllocationBase : info.Base, info.Base + info.Size, (info.Protect & 0xF0) != 0, null);
+            ?? new Region(whole ? info.AllocationBase : info.Base, info.Base + info.Size, (info.Protect & 0xF0) != 0, null);
         _regions.Add(region);
         return region;
     }
+
+    private string _moduleError = "";
+    private bool _behind;
 
     private Region? Module(ulong image, ulong address)
     {
         Span<byte> head = stackalloc byte[0x40];
         Span<byte> pe = stackalloc byte[24 + 112 + 4 * 8];
-        if (!TryRead(image, head) || head is not [(byte)'M', (byte)'Z', ..]) return null;
+        _moduleError = "";
+        _behind = false;
+        if (!TryRead(image, head)) { _moduleError = $"header unreadable, error {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}"; return null; }
+        if (head is not [(byte)'M', (byte)'Z', ..]) { _moduleError = "no MZ: " + Convert.ToHexString(head[..8]); return null; }
         var at = BinaryPrimitives.ReadInt32LittleEndian(head[0x3C..]);
-        if (at is < 0 or > 4096 || !TryRead(image + (ulong)at, pe) || pe is not [(byte)'P', (byte)'E', 0, 0, 0x64, 0x86, ..] || pe[24] != 0x0B || pe[25] != 0x02) return null;
+        if (at is < 0 or > 4096 || !TryRead(image + (ulong)at, pe)) { _moduleError = $"PE header at {at:x} unreadable"; return null; }
+        if (pe is not [(byte)'P', (byte)'E', 0, 0, 0x64, 0x86, ..] || pe[24] != 0x0B || pe[25] != 0x02) { _moduleError = "not PE32+ x64: " + Convert.ToHexString(pe[..26]); return null; }
         ulong size = BinaryPrimitives.ReadUInt32LittleEndian(pe[(24 + 56)..]);
-        if (address >= image + size) return null;
+        if (address >= image + size) { _behind = true; _moduleError = $"address {address:x} behind the image of {size:x}"; return null; }
         var stamp = BinaryPrimitives.ReadUInt32LittleEndian(pe[8..]);
         if (!_tables.TryGetValue((image, stamp), out var table))
         {
@@ -313,6 +361,8 @@ internal sealed unsafe class X64Unwinder
     /// </summary>
     private bool StepGenerated(ulong* r, ulong pc, Region region, bool leaf)
     {
+        // The scans below read up to some hundred bytes from the address on.
+        if (region.End - pc < 1024) Grow(region);
         if (leaf && Prolog(r, pc, region)) return true;
         // A stub of the runtime (a call through an interface or a delegate): it jumps on, with nothing on the stack.
         if (leaf && IsTailJump(pc) && Load(r[Rsp], out var jumper) && AfterCall(jumper)) return Pop(r, Rip);
@@ -404,7 +454,7 @@ internal sealed unsafe class X64Unwinder
                 if (++instructions > MaxInstructions) return null;
                 if (code.Length < 24)
                 {
-                    if (at < region.Start || at >= region.End) break;
+                    if (at < region.Start || (at >= region.End && !(Grow(region) && at < region.End))) break;
                     code = _code.AsSpan(0, (int)Math.Min((ulong)_code.Length, region.End - at));
                     if (!TryRead(at, code)) break;
                 }
