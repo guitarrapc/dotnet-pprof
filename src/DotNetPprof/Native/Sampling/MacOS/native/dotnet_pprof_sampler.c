@@ -82,7 +82,7 @@ static inline uint64_t now_ns(void) { return to_ns(mach_absolute_time()); }
 // Without the signature that arm64e system code puts into the high bits of a return address.
 static inline uint64_t strip(uint64_t address) { return address & 0x00007FFFFFFFFFFFull; }
 
-enum { PENDING = 1, HELD = 2, RESUMED = 1, NOT_YET = 2 };
+enum { PENDING = 1, HELD = 2, RESUMING = 3, RESUMED = 1, NOT_YET = 2 };
 
 static int suspended_times(dpp_port port, int32_t *count) {
     dpp_thread_basic_info info; uint32_t n = DPP_COUNT(info, int32_t);
@@ -264,12 +264,19 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
         atomic_store(&s->hold_since, stopped); // the watching thread may have read the older time: then it comes a little early
         frames = read_thread(s, k->port, &flags, &cpu);
         expected = word | HELD;
-        mine = atomic_compare_exchange_strong(&s->hold, &expected, 0);
+        mine = atomic_compare_exchange_strong(&s->hold, &expected, word | RESUMING);
         if (mine) {
             // The time before the call counts: where the loop itself is stopped at the end of the call (seen for up to
-            // 40 ms), the thread runs already (the watching thread found it so every time).
+            // 40 ms), the thread runs already (the watching thread found it so every time). Where the loop is stopped
+            // before the call has resumed the thread, the watching thread does it; the loop's own call then fails.
             resumed_at = mach_absolute_time();
             thread_resume(k->port);
+            if (atomic_exchange(&s->hold, 0) != (word | RESUMING)) {
+                uint64_t verdict;
+                while (((verdict = atomic_load(&s->verdict)) & ~3ull) != word) mach_wait_until(mach_absolute_time() + from_ns(20000));
+                resumed_at = atomic_load(&s->verdict_time);
+                s->stats.rescued++;
+            }
         }
     }
     uint64_t end = mine && resumed_at != 0 ? resumed_at : mach_absolute_time();
@@ -327,6 +334,8 @@ static void *watch(void *argument) {
         uint64_t since = atomic_load(&s->hold_since), now = mach_absolute_time();
         int32_t before = atomic_load(&s->hold_count), count;
         if (now < since || to_ns(now - since) < HOLD_NANOS) continue;
+        // The loop is at its own resume call: only a thread that is still suspended after this time is resumed here.
+        if ((hold & 3) == RESUMING && (!suspended_times((dpp_port)(hold >> 2), &count) || count <= before)) continue;
         if (!atomic_compare_exchange_strong(&s->hold, &hold, 0)) continue; // the loop went on
         dpp_port port = (dpp_port)(hold >> 2);
         uint64_t verdict = RESUMED;

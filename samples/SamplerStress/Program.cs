@@ -309,7 +309,7 @@ static unsafe partial class Stress
                 if (recordings % 4 != 0) continue;
                 Console.WriteLine($"{recordings} recordings, the last: {s.Samples} samples in {s.Ticks} ticks, skipped {s.Skipped}, lost {s.Lost}, failed {s.Failed}, up to {s.MostThreads} threads, " +
                     $"stopped for {s.HeldTotalNanos / 1e3 / Math.Max(1, s.Samples + s.Skipped):0.0} us on average, {s.HeldMaxNanos / 1e3:0} us at most, {s.Rescued} resumed by the watcher, after a wait of up to {s.WaitMaxNanos / 1e3:0} us; " +
-                    $"the sampler used {100.0 * s.CpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of a core, {100.0 * s.WatcherCpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of it the watcher; {set.Truncated} stacks not to the root; {GC.CollectionCount(0)} GCs");
+                    $"the sampler used {100.0 * s.CpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of a core (its watching thread {100.0 * s.WatcherCpuNanos / Math.Max(1, s.ElapsedNanos):0.0} %); {set.Truncated} stacks not to the root; {GC.CollectionCount(0)} GCs");
             }
             else if (native)
             {
