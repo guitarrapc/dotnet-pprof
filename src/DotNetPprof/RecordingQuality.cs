@@ -116,7 +116,14 @@ internal static class RuntimeSamplerNote
         "many times its real share. Time such code itself before acting on it (or use the OS sampler: Linux, in the process itself, with perf_event allowed)";
 
     private const string Corrected =
-        "cpu: where a thread was is sampled by the .NET runtime's SampleProfiler, and how much CPU it used is what the OS counted for the thread. " + ShortCode;
+        "cpu: the total and the time of each thread are the CPU time that the OS counted; which function a thread was in is what the .NET runtime's SampleProfiler sampled. " + ShortCode;
+
+    // Measured with three times as many busy threads as cores, each in three functions by turns of 1.5 ms:
+    // the functions at 0.7 to 0.9 of their CPU time, a call that only reads a clock at 17 to 22 % of the profile.
+    private const string Contested =
+        "APPROXIMATE cpu: the threads waited for cores while they used {0:0} % of the CPU time, and then the .NET runtime's SampleProfiler finds a thread less often where it computes " +
+        "and more often where it can be stopped (a safe point, or the return from a native call, however short). " +
+        "The total and the time of each thread are the CPU time that the OS counted; within a thread, the share of a function can be off by a third, and a call that costs nothing can show. " + ShortCode;
 
     // What was measured without the OS's CPU time (.NET 10): the idle finalizer thread (0 ms of CPU) as the top entry,
     // and three times as many busy threads as cores as 1.9 (Windows) to 3.5 (macOS, Linux) times the CPU time used.
@@ -151,6 +158,13 @@ internal static class RuntimeSamplerNote
     public static void AddUnplaced(Proto.ProfileBuilder profile, double share) =>
         Degrade(profile, string.Create(CultureInfo.InvariantCulture,
             $"and for {share * 100:0} % of the CPU time of the threads it sampled it has no sample that could take it (work in bursts shorter than its 1 ms between samples, or in native code under a wait)"));
+
+    /// <summary>
+    /// The threads waited for cores for a good part of their time: the CPU time of each is right, where in the thread
+    /// it was used is less so for this share of it.
+    /// </summary>
+    public static void AddContested(Proto.ProfileBuilder profile, double share) =>
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Contested, share * 100), degrades: true);
 
     private static void Degrade(Proto.ProfileBuilder profile, string reason) =>
         profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, reason), degrades: true);
@@ -233,11 +247,11 @@ public sealed class RecordingQuality
         if (!_issues.Exists(i => i.Kind == issue.Kind && i.Message == issue.Message)) _issues.Add(issue);
     }
 
-    /// <summary>One short line for a list of profiles (BenchmarkDotNet): <c>ok, os, 1937 samples, 2.4 s</c>, or <c>DEGRADED (...)</c>, with the loss where it is measured.</summary>
+    /// <summary>One short line for a list of profiles (BenchmarkDotNet): <c>ok, os, 1937 samples, 2.4 s</c>, <c>ok, note RuntimeSampler, ...</c> when an issue says what the values do not cover, or <c>DEGRADED (...)</c>, with the loss where it is measured.</summary>
     internal string Summary() =>
         (Level == QualityLevel.Degraded
             ? "DEGRADED (" + string.Join(", ", _issues.Where(i => i.Degrades).Select(i => i.Kind).Distinct()) + ")"
-            : "ok") +
+            : _issues.Count > 0 ? "ok, note " + string.Join(", ", _issues.Select(i => i.Kind).Distinct()) : "ok") +
         $", {Source.ToString().ToLowerInvariant()}, {Samples} samples, {Duration.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} s" +
         (LossRatio is { } loss ? ", " + (loss * 100).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " % lost" : "");
 

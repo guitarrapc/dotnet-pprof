@@ -26,4 +26,4 @@ for expected in "$out"/*.expected.txt; do
   awk -v f="[cpu time without a sample]" '$NF == "sample]" { print "unsampled:", $4 }' <<<"$top"
   echo "top: $(awk 'f && NF { print $2, $NF; exit } /flat%/ { f = 1 }' <(go tool pprof -top -unit=ms "$profile" 2>/dev/null))"
 done
-rm -rf "$out"
+[ -n "${KEEP:-}" ] && echo "kept: $out" || rm -rf "$out"

@@ -127,10 +127,19 @@ internal static class ProfileConverter
             if (!byThread.TryGetValue(ev.ThreadID, out var list)) byThread[ev.ThreadID] = list = [];
             list.Add((Ticks(ev), (long)(ev.TimeStampRelativeMSec * 1_000_000), stacks.Intern(stack), managed, !managed && RuntimeWaits.Has(ev.CallStack())));
         }
-        double total = 0, unsampled = 0, unplaced = 0, uncorrected = 0, samplerNanos = 0;
+        double total = 0, unsampled = 0, unplaced = 0, uncorrected = 0, contested = 0, samplerNanos = 0;
         long samples = 0;
         var sums = new Dictionary<ulong[], double>();
         var noSample = b.Location("[cpu time without a sample]");
+        var inputs = new Dictionary<int, EventPipe.CpuTimeShares.Sample[]>();
+        foreach (var (tid, list) in byThread)
+        {
+            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos);
+            var input = inputs[tid] = new EventPipe.CpuTimeShares.Sample[list.Count];
+            for (var i = 0; i < input.Length; i++) input[i] = new(list[i].Ticks, weights[i], list[i].Managed, list[i].Waits);
+        }
+        var shortOfCores = EventPipe.CpuTimeShares.ShortOfCores(cpu.Ticks, cpu.Threads.Values,
+            inputs.Select(kv => (cpu.Threads.GetValueOrDefault(kv.Key), kv.Value)), Environment.ProcessorCount, 1e9 / Stopwatch.Frequency);
         // Every thread that the OS knows, also one that the runtime never sampled (its JIT and GC threads).
         foreach (var tid in byThread.Keys.Union(cpu.Threads.Keys).Where(t => !ownThreads.Contains(t) && t != cpu.ReaderThreadId).Order())
         {
@@ -143,10 +152,8 @@ internal static class ProfileConverter
                 samplerNanos += EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, [], Stopwatch.Frequency, 1e9 / Stopwatch.Frequency).Unsampled;
                 continue;
             }
-            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos);
-            var input = new EventPipe.CpuTimeShares.Sample[list.Count];
-            for (var i = 0; i < input.Length; i++) input[i] = new(list[i].Ticks, weights[i], list[i].Managed, list[i].Waits);
-            var shares = EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, input, Stopwatch.Frequency, 1e9 / Stopwatch.Frequency);
+            var input = inputs.GetValueOrDefault(tid) ?? [];
+            var shares = EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, input, Stopwatch.Frequency, 1e9 / Stopwatch.Frequency, shortOfCores);
             sums.Clear();
             for (var i = 0; i < input.Length; i++)
                 if (shares.Nanos[i] > 0 && list[i].Stack.Length > 0) sums[list[i].Stack] = sums.GetValueOrDefault(list[i].Stack) + shares.Nanos[i];
@@ -166,16 +173,19 @@ internal static class ProfileConverter
             unsampled += shares.Unsampled;
             if (list.Count > 0) unplaced += shares.Unsampled;
             uncorrected += shares.Uncorrected;
+            contested += shares.Contested;
         }
         b.Quality!.Samples = samples;
         b.AddComment(string.Create(CultureInfo.InvariantCulture,
             $"dotnet-pprof cpu: {total / 1e6:0} ms of CPU time, {unsampled / 1e6:0} ms of it where the runtime took no sample of the thread (the frame \"[cpu time without a sample]\"; {unplaced / 1e6:0} ms of that on threads it did sample), " +
-            $"{samplerNanos / 1e6:0} ms of the runtime's own sampling threads left out, {cpu.Ticks.Count} readings"));
+            $"{contested / 1e6:0} ms used while the thread waited for cores much of the time, {samplerNanos / 1e6:0} ms of the runtime's own sampling threads left out, {cpu.Ticks.Count} readings"));
         // What a recording cannot be corrected for is measured, not assumed from the OS it ran on.
-if (total > 0 && uncorrected > UncorrectedLimit * total)
+        if (total > 0 && uncorrected > UncorrectedLimit * total)
             RuntimeSamplerNote.AddUncorrected(b, uncorrected / total);
         else if (total > 0 && unplaced > UnplacedLimit * total)
             RuntimeSamplerNote.AddUnplaced(b, unplaced / total);
+        else if (total > 0 && contested > ContestedLimit * total)
+            RuntimeSamplerNote.AddContested(b, contested / total);
         else
             RuntimeSamplerNote.AddCorrected(b);
         return b;
@@ -186,6 +196,11 @@ if (total > 0 && uncorrected > UncorrectedLimit * total)
 
     // A thread without a sample that has such a name, or (Windows gives these threads no name) that has no name and
     // began while the runtime started its session.
+    // "System.Threading.Thread.PollGC" and its local function "System.Threading.Thread.<PollGC>g__PollGCWorker|70_0".
+    internal static bool IsSafePointPoll(string name) =>
+        name.StartsWith("System.Threading.Thread.PollGC", StringComparison.Ordinal) ||
+        name.StartsWith("System.Threading.Thread.<PollGC>", StringComparison.Ordinal);
+
     private static bool IsSamplerThread(int tid, EventPipe.ThreadCpu thread, EventPipe.ThreadCpuLog cpu) =>
         thread.Name is { Length: > 0 } name ? SamplerThreads.Contains(name) : cpu.SessionThreads.Contains(tid);
 
@@ -194,6 +209,12 @@ if (total > 0 && uncorrected > UncorrectedLimit * total)
     /// are usual (a GC, the start and the end of a thread); more says that the samples miss what the threads do.
     /// </summary>
     private const double UnplacedLimit = 0.10;
+
+    /// <summary>
+    /// The share of a cpu profile that may be CPU time of threads that waited for cores much of the time: there the
+    /// samples are not spread over a thread's code as its CPU time is.
+    /// </summary>
+    private const double ContestedLimit = 0.10;
 
     /// <summary>The share of a cpu profile that may be the sampler's own count and not the OS's CPU time.</summary>
     private const double UncorrectedLimit = 0.05;
@@ -361,7 +382,7 @@ if (total > 0 && uncorrected > UncorrectedLimit * total)
                 continue;
             // And the frames where the runtime stopped the thread to sample it (.NET 10: Thread.PollGC and
             // PollGCWorker, which the code calls at its safe points): the sample is of the code that polled.
-            if (atLeaf && sampledIP && name.StartsWith("System.Threading.Thread.PollGC", StringComparison.Ordinal))
+            if (atLeaf && sampledIP && IsSafePointPoll(name))
                 continue;
             atLeaf = false;
             b.Names.Count(unnamed ? name : null);

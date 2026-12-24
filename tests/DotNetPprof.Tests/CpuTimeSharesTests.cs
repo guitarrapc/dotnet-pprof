@@ -164,6 +164,61 @@ public class CpuTimeSharesTests
         Assert.Equal(4, log.Ticks.Count);
     }
 
+    // Readings every 20 ms of several threads (CPU time so far), and the samples of each.
+    private static (bool[] Short, ThreadCpuLog Log) ShortOfCores(int cores, long[][] cpuOfThreads, params Sample[][] samples)
+    {
+        var log = ThreadCpuLog.Of(Enumerable.Range(0, cpuOfThreads[0].Length)
+            .Select(r => (r * 20L, cpuOfThreads.Select((cpu, t) => (t + 1, cpu[r])).ToArray())).ToArray());
+        var sampled = samples.Select((s, t) => ((ThreadCpu?)log.Threads[t + 1], s));
+        return (CpuTimeShares.ShortOfCores(log.Ticks, log.Threads.Values, sampled, cores, nanosPerTick: 1), log);
+    }
+
+    [Fact]
+    public void ThreadsThatUseAllTheCoresAreShortOfThem()
+    {
+        // Two cores, four threads that each got half of the time.
+        long[] half = [0, 10, 20, 30, 40, 50];
+        var (shortOf, log) = ShortOfCores(2, [half, half, half, half], Samples(0, 100), Samples(0, 100), Samples(0, 100), Samples(0, 100));
+        Assert.All(shortOf.Skip(1), Assert.True);
+        // A thread that ran half of the time it was sampled in: its CPU time is right, where it used it is less so.
+        var shares = CpuTimeShares.Of(log.Ticks, log.Threads[1], Samples(0, 100), reach: 100, nanosPerTick: 1, shortOf);
+        Assert.Equal(50, shares.Nanos.Sum(), 6);
+        Assert.Equal(0, shares.Contested);
+        long[] third = [0, 6, 12, 18, 24, 30];
+        (shortOf, log) = ShortOfCores(1, [third, third, third], Samples(0, 100), Samples(0, 100), Samples(0, 100));
+        shares = CpuTimeShares.Of(log.Ticks, log.Threads[1], Samples(0, 100), reach: 100, nanosPerTick: 1, shortOf);
+        Assert.Equal(30, shares.Nanos.Sum(), 6);
+        Assert.Equal(30, shares.Contested, 6);
+    }
+
+    [Fact]
+    public void ThreadsWithCoresToSpareAreNotShortOfThem()
+    {
+        // Eight cores, one busy thread, and one in a native call that blocks most of the time.
+        long[] busy = [0, 20, 40, 60, 80, 100], blocked = [0, 2, 4, 6, 8, 10];
+        var mixed = Enumerable.Range(0, 5).SelectMany(r => Samples(r * 20, 2).Concat(Samples(r * 20 + 2, 18, managed: false))).ToArray();
+        var (shortOf, log) = ShortOfCores(8, [busy, blocked], Samples(0, 100), mixed);
+        Assert.All(shortOf, Assert.False);
+        var shares = CpuTimeShares.Of(log.Ticks, log.Threads[2], mixed, reach: 100, nanosPerTick: 1, shortOf);
+        Assert.Equal(0, shares.Contested);
+        Assert.Equal(10, mixed.Zip(shares.Nanos).Where(x => x.First.Managed).Sum(x => x.Second), 6);
+    }
+
+    [Fact]
+    public void ThreadsInManagedCodeThatGetLittleTimeTellThatOthersHaveTheCores()
+    {
+        // Eight cores, but another process has them: the thread ran 5 ms of every 20 it was in managed code.
+        var (shortOf, _) = ShortOfCores(8, [[0, 5, 10, 15, 20, 25]], Samples(0, 100));
+        Assert.All(shortOf.Skip(1), Assert.True);
+    }
+
+    [Theory]
+    [InlineData("System.Threading.Thread.PollGC()", true)]
+    [InlineData("System.Threading.Thread.<PollGC>g__PollGCWorker|70_0()", true)]
+    [InlineData("System.Threading.Thread.Sleep(int32)", false)]
+    [InlineData("MyApp.Thread.PollGC()", false)]
+    public void TheRuntimesSafePointPollIsNotWhereTheThreadWas(string method, bool poll) => Assert.Equal(poll, ProfileConverter.IsSafePointPoll(method));
+
     [Theory]
     [InlineData("System.Threading.WaitHandle.WaitOneNoCheck(int32,bool,class System.Object,value class WaitHandleWaitSourceMap)", true)]
     [InlineData("System.Threading.Monitor.Wait(class System.Object,int32)", true)]

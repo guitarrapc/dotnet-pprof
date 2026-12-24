@@ -483,7 +483,25 @@ public sealed class QualitySummaryTests
     {
         var q = new RecordingQuality(ProfileSource.Runtime) { Samples = 1937, Duration = TimeSpan.FromMilliseconds(2381) };
         q.Add(new QualityIssue(QualityIssueKind.StacksTruncated, "cut", degrades: false));
-        Assert.Equal("ok, runtime, 1937 samples, 2.4 s", q.Summary());
+        Assert.Equal("ok, note StacksTruncated, runtime, 1937 samples, 2.4 s", q.Summary());
+    }
+
+    [Fact]
+    public void OkProfileWithNothingToSay()
+    {
+        var q = new RecordingQuality(ProfileSource.Os) { Samples = 1937, Duration = TimeSpan.FromMilliseconds(2381) };
+        Assert.Equal("ok, os, 1937 samples, 2.4 s", q.Summary());
+    }
+
+    // What the header of the HTTP endpoints says: an "ok" names what it does not cover.
+    [Fact]
+    public void HeaderNamesTheNotesOfAnOkProfile()
+    {
+        var q = new RecordingQuality(ProfileSource.Runtime);
+        q.Add(new QualityIssue(QualityIssueKind.RuntimeSampler, "limit", degrades: false));
+        Assert.Equal("ok; notes=RuntimeSampler; source=runtime", PprofEndpoints.QualityHeaderValue(q));
+        q.Add(new QualityIssue(QualityIssueKind.RuntimeSampler, "more", degrades: true));
+        Assert.Equal("degraded; issues=RuntimeSampler; source=runtime", PprofEndpoints.QualityHeaderValue(q));
     }
 
     [Fact]

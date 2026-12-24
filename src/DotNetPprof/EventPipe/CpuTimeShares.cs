@@ -5,8 +5,10 @@ namespace DotNetPprof.EventPipe;
 /// readings of the thread's CPU time, the samples say where the thread was and the readings how long it ran:
 /// first the samples in managed code get their time, as far as the CPU time goes; what is left goes to the samples
 /// outside managed code, which are native code under a P/Invoke unless they are one of the runtime's own waits
-/// (those get none); CPU time beyond all samples stretches them as far as the thread was not sampled (the runtime takes no sample during a GC); CPU time between readings without a
-/// sample waits for the thread's next samples; and CPU time far from any sample is returned as such, never dropped.
+/// (those get none); CPU time beyond all samples stretches them as far as the thread was not sampled (the runtime
+/// takes no sample during a GC); CPU time between readings without a sample waits for the thread's next samples; and
+/// CPU time far from any sample is returned as such, never dropped. While the threads wait for cores, the samples
+/// say less about where a thread's CPU time went, and how much CPU time that concerns is returned too.
 /// </summary>
 internal static class CpuTimeShares
 {
@@ -28,20 +30,25 @@ internal static class CpuTimeShares
     /// The part of <paramref name="Nanos"/> that is the sampler's own count, because the OS had no CPU time for the
     /// thread there (it began and ended between two readings, or ended after its last one).
     /// </param>
-    internal readonly record struct Shares(double[] Nanos, double Unsampled, double Uncorrected);
+    /// <param name="Contested">
+    /// The CPU time of threads while they waited for cores for a good part of their time (they got clearly less CPU
+    /// time than their samples stand for): the samples are then not spread over the thread's code as its CPU time is.
+    /// </param>
+    internal readonly record struct Shares(double[] Nanos, double Unsampled, double Uncorrected, double Contested = 0);
 
     /// <param name="readings">The timestamp of each reading, in the unit of the samples' timestamps.</param>
     /// <param name="cpu">The readings of the thread, or null when it was in none.</param>
     /// <param name="samples">The samples of the thread, oldest first.</param>
     /// <param name="nanosPerTick">The unit of the timestamps in that of the weights and of the CPU time.</param>
+    /// <param name="shortOfCores"><see cref="ShortOfCores"/>, or null when the cores were enough.</param>
     /// <param name="reach">
     /// How far, in the same unit, CPU time may be from the samples that get it. With many busy threads the runtime
     /// samples each one far less often than the CPU time is read: the time between two samples belongs to them.
     /// </param>
-    public static Shares Of(IReadOnlyList<long> readings, ThreadCpu? cpu, ReadOnlySpan<Sample> samples, long reach, double nanosPerTick)
+    public static Shares Of(IReadOnlyList<long> readings, ThreadCpu? cpu, ReadOnlySpan<Sample> samples, long reach, double nanosPerTick, bool[]? shortOfCores = null)
     {
         var nanos = new double[samples.Length];
-        double unsampled = 0, uncorrected = 0;
+        double unsampled = 0, uncorrected = 0, contested = 0;
         var values = cpu?.Values;
         var v = 0;                  // the next entry of values
         long? now = null, before;   // the thread's CPU time at this reading and at the one before, where known
@@ -82,7 +89,7 @@ internal static class CpuTimeShares
                 {
                     if (waiting <= 0) waitingSince = r > 0 ? readings[r - 1] : readings[r];
                     waiting += used.Value;
-                    var left = Give(samples, nanos, first, next, waiting, (readings[r] - waitingSince) * nanosPerTick);
+                    var left = Give(samples, nanos, first, next, waiting, (readings[r] - waitingSince) * nanosPerTick, shortOfCores?[r] ?? false, ref contested);
                     if (left < waiting)
                     {
                         // Some samples took time: what they could not take is not kept for later ones.
@@ -103,7 +110,68 @@ internal static class CpuTimeShares
         }
         Keep(samples, nanos, first, samples.Length, ref uncorrected);
         Flush(nanos);
-        return new Shares(nanos, unsampled, uncorrected);
+        return new Shares(nanos, unsampled, uncorrected, contested);
+    }
+
+    /// <summary>
+    /// For each reading, whether threads waited for a core since the reading before: the threads together used nearly
+    /// all the cores, or the threads whose samples are all in managed code, which can only run or wait for a core,
+    /// got clearly less CPU time than their samples stand for (other processes had the cores).
+    /// </summary>
+    /// <param name="all">The CPU time of every thread of the process.</param>
+    /// <param name="sampled">The threads that have samples.</param>
+    public static bool[] ShortOfCores(IReadOnlyList<long> readings, IEnumerable<ThreadCpu> all, IEnumerable<(ThreadCpu? Cpu, Sample[] Samples)> sampled, int cores, double nanosPerTick)
+    {
+        var count = readings.Count;
+        double[] process = new double[count], used = new double[count], managed = new double[count];
+        foreach (var cpu in all) Used(cpu, count, (r, nanos) => process[r] += nanos);
+        foreach (var (cpu, samples) in sampled)
+        {
+            if (cpu is null || samples.Length == 0) continue;
+            var next = 0;
+            var sums = new double[count];
+            for (var r = 0; r < count; r++)
+            {
+                var only = true;
+                for (; next < samples.Length && samples[next].Ticks <= readings[r]; next++)
+                {
+                    if (samples[next].Managed) sums[r] += samples[next].Weight;
+                    else if (!samples[next].Waits) only = false;
+                }
+                if (!only) sums[r] = 0;
+            }
+            Used(cpu, count, (r, nanos) => { if (sums[r] > 0) (used[r], managed[r]) = (used[r] + nanos, managed[r] + sums[r]); });
+        }
+        var result = new bool[count];
+        for (var r = 1; r < count; r++)
+        {
+            var (from, to) = (Math.Max(1, r - Around), Math.Min(count - 1, r + Around));
+            double p = 0, u = 0, m = 0;
+            for (var i = from; i <= to; i++) (p, u, m) = (p + process[i], u + used[i], m + managed[i]);
+            var span = (readings[to] - readings[from - 1]) * nanosPerTick;
+            result[r] = p >= Load * cores * span || (m >= Tells * span && u < Running * m);
+        }
+        return result;
+    }
+
+    private const int Around = 2;         // readings on each side: one alone is too uneven
+    private const double Load = 0.8;      // of the cores: the sampler itself holds the threads for part of the time
+    private const double Running = 0.9;   // of the time of threads in managed code
+    private const double Tells = 0.2;     // samples for this much of the time, of one thread or of several
+    private const double Waited = 0.5;    // of its samples' time: a thread that ran less waited for a core most of the time
+
+    // What a thread used between each reading and the one before, where both have it.
+    private static void Used(ThreadCpu cpu, int readings, Action<int, double> add)
+    {
+        var v = 0;
+        long? now = null, before;
+        for (var r = 0; r < readings; r++)
+        {
+            before = now;
+            if (v < cpu.Values.Count && cpu.Values[v].Reading == r)
+                now = cpu.Values[v++].Nanos is var n && n != ThreadCpuLog.Gone ? n : null;
+            if (now is { } c1 && before is { } c0 && c1 > c0) add(r, c1 - c0);
+        }
     }
 
     // The CPU time that the samples between the readings could not take: all of it when there is none to take it.
@@ -111,7 +179,17 @@ internal static class CpuTimeShares
     // at all (the runtime samples nothing during a GC, and with many threads it samples each one seldom): that was
     // used around them. Where the thread was sampled all along, more CPU time than the samples in managed and native
     // code stand for was used between samples of a wait, and they do not say where.
-    private static double Give(ReadOnlySpan<Sample> samples, double[] nanos, int first, int end, double cpu, double span)
+    //
+    // Less CPU time than the samples stand for goes to the managed ones first: with cores to spare, a thread in
+    // managed code runs, so the samples that did not run are native calls that block.
+    //
+    // When the threads wait for cores, the samples themselves are no longer spread like the CPU time: the runtime
+    // needs longer to stop all threads, and a thread goes on until the next place where it can be held, a safe point
+    // or its return from a native call, however short the call. Measured with three times as many busy threads as
+    // cores, each in three functions by turns of 1.5 ms: the functions at 0.7 to 0.9 of their CPU time, and the call
+    // that reads a clock between them at 17 to 22 % of the profile. How much CPU time was used that way is
+    // "contested": the CPU time of a thread that got clearly less of it than its samples stand for.
+    private static double Give(ReadOnlySpan<Sample> samples, double[] nanos, int first, int end, double cpu, double span, bool shortOfCores, ref double contested)
     {
         double managed = 0, other = 0, waits = 0;
         for (var i = first; i < end; i++)
@@ -126,6 +204,7 @@ internal static class CpuTimeShares
         rest -= other * forOther;
         var given = cpu - rest;
         if (given <= 0) return cpu;
+        if (shortOfCores && cpu < Waited * (managed + other)) contested += cpu;
         var notSampled = Math.Max(0, span - managed - other - waits);
         var more = Math.Min(rest, notSampled + given * Slack);
         var stretch = (given + more) / given;

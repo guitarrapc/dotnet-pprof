@@ -208,6 +208,9 @@ public static class PprofEndpoints
         var parts = new List<string> { quality.Level == QualityLevel.Degraded ? "degraded" : "ok" };
         var degrading = quality.Issues.Where(i => i.Degrades).Select(i => i.Kind.ToString()).Distinct().ToArray();
         if (degrading.Length > 0) parts.Add("issues=" + string.Join(",", degrading));
+        // What an "ok" does not cover (the limit of the sampler it came from) is named next to it.
+        var notes = quality.Issues.Where(i => !i.Degrades).Select(i => i.Kind.ToString()).Distinct().Except(degrading).ToArray();
+        if (notes.Length > 0) parts.Add("notes=" + string.Join(",", notes));
         parts.Add("source=" + quality.Source.ToString().ToLowerInvariant());
         if (quality.LossRatio is { } loss) parts.Add(FormattableString.Invariant($"lost={loss * 100:0.##}%"));
         return string.Join("; ", parts);

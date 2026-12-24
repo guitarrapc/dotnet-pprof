@@ -16,7 +16,7 @@ var dir = args.Length > 0 ? args[0] : "out";
 Directory.CreateDirectory(dir);
 string Arg(string name, string fallback) { var i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback; }
 var sampler = Arg("--sampler", "auto") switch { "runtime" => CpuSampler.Runtime, "os" => CpuSampler.Os, _ => CpuSampler.Auto };
-var wanted = Arg("--scenario", "ordinary,parallel,bursts,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
+var wanted = Arg("--scenario", "ordinary,parallel,bursts,busy,blocking,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
 
 // Before any recording: what one cheap native call costs.
 var tinyNativeUnits = Timed.Calibrate(() => Work.TinyNative(), 2_000_000);
@@ -29,6 +29,7 @@ var smallUnits = small.Select(x => Timed.Calibrate(x.Body, 3000)).ToArray();
 // How many calls of the small functions make about a millisecond and a half.
 var burstCalls = small.Take(3).Select(x =>
 {
+    for (var end = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2; Stopwatch.GetTimestamp() < end;) x.Body(); // until the JIT is done with it
     var start = Stopwatch.GetTimestamp();
     for (var i = 0; i < 200; i++) x.Body();
     return Math.Max(1, (int)(300 / Stopwatch.GetElapsedTime(start).TotalMilliseconds));
@@ -92,6 +93,28 @@ var scenarios = new Dictionary<string, Action>
             Timed.Run("BurstSort", () => Work.BurstSort(burstCalls[0]));
             Timed.Run("BurstHash", () => Work.BurstHash(burstCalls[2]));
             next.WaitOne(20);
+        }
+    }),
+    // The same pieces without the waits, on three times as many threads as cores: every thread waits for a core
+    // most of the time, in managed and in native code alike.
+    ["busy"] = () => OnThreads(3 * Environment.ProcessorCount, _ =>
+    {
+        for (var end = Stopwatch.GetTimestamp() + 4 * Stopwatch.Frequency; Stopwatch.GetTimestamp() < end;)
+        {
+            Timed.Run("BurstJson", () => Work.BurstJson(burstCalls[1]));
+            Timed.Run("BurstSort", () => Work.BurstSort(burstCalls[0]));
+            Timed.Run("BurstHash", () => Work.BurstHash(burstCalls[2]));
+        }
+    }),
+    // Work between native calls that block and are not one of the runtime's own waits, as a synchronous read is:
+    // the call uses no CPU time, however long the thread is in it.
+    ["blocking"] = () => OnThreads(2, _ =>
+    {
+        for (var end = Stopwatch.GetTimestamp() + 4 * Stopwatch.Frequency; Stopwatch.GetTimestamp() < end;)
+        {
+            Timed.Run("BurstJson", () => Work.BurstJson(burstCalls[1]));
+            Timed.Run("BlockInNative", () => Work.BlockInNative(3));
+            Timed.Run("BurstSort", () => Work.BurstSort(burstCalls[0]));
         }
     }),
     // A loop that computes for about half a millisecond and then makes one cheap native call.
@@ -409,6 +432,16 @@ static partial class Work
         return calls;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void BlockInNative(int ms)
+    {
+        if (OperatingSystem.IsWindows()) WaitForSingleObject(GetCurrentThread(), (uint)ms); // its own thread never ends: times out
+        else poll(0, 0, ms);
+    }
+
+    [LibraryImport("libc")] private static partial int poll(nint fds, nuint count, int timeout);
+    [LibraryImport("kernel32")] private static partial uint WaitForSingleObject(nint handle, uint ms);
+    [LibraryImport("kernel32")] private static partial nint GetCurrentThread();
     [LibraryImport("libc")] private static partial int getpid();
     [LibraryImport("kernel32")] private static partial uint GetCurrentThreadId();
 

@@ -248,7 +248,7 @@ internal sealed class LinuxThreadCpu(int pid) : IThreadCpuSource
 /// <summary>
 /// QueryThreadCycleTime on a handle per thread. GetThreadTimes moves in steps of 15.6 ms, which is most of the time
 /// between two readings: a thread that works for 2 ms had 0 or 15.6 ms there. The cycles are exact; what a cycle is in
-/// nanoseconds comes at the end from the process's own totals (the sum of GetThreadTimes over the sum of the cycles).
+/// nanoseconds is measured once per process, on a thread that spins for a known time.
 /// The handles are kept, so a thread that ended still has its last value, and its id is not given to another thread.
 /// Which threads there are comes from a snapshot of this one process (PssCaptureSnapshot: 0.3 to 0.5 ms; listing them
 /// with Process.Threads walks every process of the machine and took 18.6 ms on a desktop PC).
@@ -261,13 +261,10 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
     private const int PssWalkThreads = 3;
     private const int ThreadEntrySize = 120, ThreadEntryThreadId = 20; // PSS_THREAD_ENTRY, 64-bit
     private static readonly TimeSpan ListEvery = TimeSpan.FromMilliseconds(100);
-    // Below this much CPU time, the 15.6 ms steps of the totals are too much of them.
-    private static readonly TimeSpan EnoughToScale = TimeSpan.FromMilliseconds(500);
 
     private readonly int _pid;
     private readonly nint _process;
     private readonly Dictionary<int, nint> _handles = [];
-    private readonly Dictionary<int, (long Cycles, long Nanos)> _first = [];
     private long _listed;
     private int _readings;
 
@@ -326,34 +323,25 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
         var handle = OpenThread(ThreadQueryLimitedInformation, 0, (uint)tid);
         if (handle == 0) return;
         _handles[tid] = handle;
-        if (QueryThreadCycleTime(handle, out var cycles) != 0 && GetThreadTimes(handle, out _, out _, out var kernel, out var user) != 0)
-            _first[tid] = ((long)cycles, (kernel + user) * 100);
     }
 
     public void Finish(IReadOnlyDictionary<int, ThreadCpu> threads)
     {
-        // Nanoseconds per cycle, from everything the threads used since each was first seen.
-        double cycles = 0, nanos = 0;
-        foreach (var (tid, handle) in _handles)
-        {
-            if (!_first.TryGetValue(tid, out var first)) continue;
-            if (QueryThreadCycleTime(handle, out var c) == 0 || GetThreadTimes(handle, out _, out _, out var kernel, out var user) == 0) continue;
-            cycles += (long)c - first.Cycles;
-            nanos += (kernel + user) * 100 - first.Nanos;
-        }
-        var perCycle = cycles > 0 && nanos >= EnoughToScale.TotalNanoseconds ? nanos / cycles : Calibrate();
+        var perCycle = s_nanosPerCycle.Value;
         foreach (var thread in threads.Values)
             for (var i = 0; i < thread.Values.Count; i++)
                 if (thread.Values[i].Nanos != ThreadCpuLog.Gone)
                     thread.Values[i] = (thread.Values[i].Reading, (long)(thread.Values[i].Nanos * perCycle));
     }
 
-    // For a process that used too little CPU to tell: the cycles of this thread while it spins for a known time. The
-    // fewest nanoseconds per cycle of several short spins is the one that nothing interrupted.
-    private static double Calibrate()
+    // The cycles of this thread while it spins for a known time: the counter runs at one rate on every core, so one
+    // measurement serves the process. The fewest nanoseconds per cycle of several short spins is the one that nothing
+    // interrupted. Not the threads' GetThreadTimes over their cycles: those times are counted at the clock's ticks,
+    // and for threads that run in short pieces the sum is off by a quarter either way (measured).
+    private static readonly Lazy<double> s_nanosPerCycle = new(() =>
     {
         double most = 0;
-        for (var round = 0; round < 8; round++)
+        for (var round = 0; round < 16; round++)
         {
             QueryThreadCycleTime(GetCurrentThread(), out var c0);
             var start = Stopwatch.GetTimestamp();
@@ -362,7 +350,7 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
             most = Math.Max(most, (c1 - c0) / Stopwatch.GetElapsedTime(start).TotalNanoseconds);
         }
         return most > 0 ? 1 / most : 0;
-    }
+    });
 
     public string? Name(int tid)
     {
@@ -397,8 +385,6 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
     [LibraryImport("kernel32")]
     private static partial int QueryThreadCycleTime(nint thread, out ulong cycles);
 
-    [LibraryImport("kernel32", SetLastError = true)]
-    private static partial int GetThreadTimes(nint thread, out long creation, out long exit, out long kernel, out long user);
 
     [LibraryImport("kernel32")]
     private static partial int GetThreadDescription(nint thread, out char* description);
