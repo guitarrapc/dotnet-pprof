@@ -511,7 +511,11 @@ echo "ok: an Ok cpu profile of the runtime's sampler has each function at its CP
 if [ -n "$own_sampler" ]; then
   # The Windows and the macOS sampler, also with functions under a millisecond and with more busy threads than cores. (Not
   # "interleaved": what its small functions cost is measured alone, and in turn they cost more.)
-  CHECK=1 "$root/scripts/sampler-check.sh" os ordinary,parallel,bursts,busy,blocking,leaves,pinvoke,oversubscribed,idle || fail "a cpu profile of the $own_sampler sampler says Ok and is off"
+  # Nor "leaves" on macOS: it is compared with the cost of a call before the recording, and a runner's virtual cores
+  # change their speed by more than the check allows.
+  scenarios=ordinary,parallel,bursts,busy,blocking,pinvoke,oversubscribed,idle
+  [ "$own_sampler" = macOS ] || scenarios="$scenarios,leaves"
+  CHECK=1 "$root/scripts/sampler-check.sh" os "$scenarios" || fail "a cpu profile of the $own_sampler sampler says Ok and is off"
   echo "ok: a cpu profile of the $own_sampler sampler has each function at its CPU time"
 fi
 
