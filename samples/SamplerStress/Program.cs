@@ -11,7 +11,8 @@ using DotNetPprof.Native.Sampling.Windows;
 // Checks of the Windows CPU sampler that a unit test is too short for.
 //   SamplerStress running            does QueryThreadCycleTime tell a running thread from a waiting one?
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
-//   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them
+//   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them:
+//                                    exit code 3 when more than 0.5 % have a wrong caller or 2 % stop too early
 //   SamplerStress stress <seconds>   every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
@@ -224,7 +225,8 @@ static unsafe partial class Checks
         Console.WriteLine($"{all} stacks: {100.0 * same / all:0.00} % the same, {100.0 * longer / all:0.00} % stop too early, {100.0 * different / all:0.00} % have a wrong caller ({leafOnly} right above the leaf)");
         foreach (var (what, n) in examples.OrderByDescending(e => e.Value).Take(25)) Console.WriteLine($"  {n,6} {what}");
         foreach (var (key, text) in dumps.OrderByDescending(d => examples[d.Key]).Take(6)) Console.WriteLine(text);
-        return 0;
+        // Measured: 0.05 % wrong and 0.14 to 0.34 % early.
+        return all < 1000 || different > all / 200 || longer > all / 50 ? 3 : 0;
     }
 
     [LibraryImport("kernel32")] private static partial uint GetCurrentThreadId();

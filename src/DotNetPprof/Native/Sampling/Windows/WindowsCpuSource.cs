@@ -206,8 +206,11 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
         _listed.Clear();
         if (!ThreadIds(_listed)) return;
-        // The runtime's session reader and the like: the profiler's own work is not the app's.
-        foreach (var id in ProfilerThreads.Ids) _own.Add(id);
+        // The runtime's session reader and the like: the profiler's own work is not the app's. (An id is used again once
+        // its thread has ended.)
+        var own = ProfilerThreads.Ids;
+        _own.RemoveWhere(id => !_listed.Contains(id) && !own.Contains(id));
+        _own.UnionWith(own);
         foreach (var tid in _listed)
         {
             if (_own.Contains(tid) || _threads.ContainsKey(tid)) continue;
@@ -229,7 +232,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         foreach (var (tid, thread) in _threads)
         {
             if (baseline) QueryThreadCycleTime(thread.Handle, out thread.Baseline);
-            if (_listed.Contains(tid)) continue;
+            // One that says only after it was listed that it is the profiler's is let go as well.
+            if (_listed.Contains(tid) && !_own.Contains(tid)) continue;
             thread.Ended = true;
             _threads.Remove(tid);
             Finish(thread);
