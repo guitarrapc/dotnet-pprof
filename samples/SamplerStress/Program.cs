@@ -6,9 +6,10 @@ using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
 using DotNetPprof.Native.Sampling;
+using DotNetPprof.Native.Sampling.MacOS;
 using DotNetPprof.Native.Sampling.Windows;
 
-// Checks of the Windows CPU sampler that a unit test is too short for.
+// Checks of the Windows and macOS CPU samplers that a unit test is too short for. On macOS: stress and exit.
 //   SamplerStress running            does QueryThreadCycleTime tell a running thread from a waiting one?
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
 //   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them:
@@ -17,6 +18,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
+//   SamplerStress none <seconds>     the same work without a sampler: what the runtime does on its own
 var mode = args.Length > 0 ? args[0] : "stress";
 var seconds = args.Length > 1 ? int.Parse(args[1]) : 30;
 return mode switch
@@ -28,6 +30,7 @@ return mode switch
     "exit" => Exits.Run(seconds),
     "exit-child" => Exits.Child(args[1]),
     "managed" => Stress.Run(seconds, native: false),
+    "none" => Stress.Run(seconds, native: false, sample: false),
     _ => 1,
 };
 
@@ -243,7 +246,7 @@ static unsafe partial class Stress
 {
     private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; }
 
-    public static int Run(int seconds, bool native)
+    public static int Run(int seconds, bool native, bool sample = true)
     {
         var workers = new List<Worker>();
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
@@ -262,7 +265,9 @@ static unsafe partial class Stress
         Add("hash", 2, () => SHA256.HashData(s_bytes));
         Add("pool", 1, Pool);
         Add("sleep", 200, () => Thread.Sleep(20));
-        Add("deep", 2, () => Deep(2000));
+        // .NET 10 on macOS can hang by itself when a thread calls itself without a pause while GCs run: the GC never gets
+        // that thread to stop ("DEEP=1 SamplerStress none 60" shows it).
+        if (!OperatingSystem.IsMacOS() || Environment.GetEnvironmentVariable("DEEP") == "1") Add("deep", 2, () => Deep(2000));
 
         var stop = false;
         var threads = workers.Select(w => new Thread(() => { while (!Volatile.Read(ref stop)) { w.Step(); Interlocked.Increment(ref w.Steps); } }, 4 << 20) { IsBackground = true, Name = "w " + w.Name }).ToArray();
@@ -279,7 +284,28 @@ static unsafe partial class Stress
         Dictionary<string, double>? under = null;
         while (Stopwatch.GetTimestamp() < end && frozen == "")
         {
-            if (native)
+            if (!sample)
+            {
+                Thread.Sleep(1000);
+                frozen = Check(workers);
+            }
+            else if (native && OperatingSystem.IsMacOS())
+            {
+                using var source = new MacCpuSource(1_000_000);
+                source.Start();
+                source.OpenWindow(Stopwatch.GetTimestamp());
+                if (recordings % 4 == 3) under = Measure(workers, 10_000); else Thread.Sleep(300);
+                frozen = Check(workers);
+                source.CloseWindow(Stopwatch.GetTimestamp());
+                var set = source.Stop();
+                recordings++;
+                if (recordings % 4 != 0) continue;
+                var s = source.Statistics;
+                Console.WriteLine($"{recordings} recordings, the last: {s.Samples} samples in {s.Ticks} ticks, skipped {s.Skipped}, lost {s.Lost}, failed {s.Failed}, up to {s.MostThreads} threads, " +
+                    $"stopped for {s.WindowTotalNanos / 1e3 / Math.Max(1, s.Samples + s.Skipped):0.0} us on average, {s.WindowMaxNanos / 1e3:0} us at most; " +
+                    $"the sampler used {100.0 * s.CpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of a core; {set.Truncated} stacks not to the root; {GC.CollectionCount(0)} GCs");
+            }
+            else if (native)
             {
                 using var source = new WindowsCpuSource(1_000_000) { IncompleteHook = Where };
                 source.Start();
@@ -460,8 +486,11 @@ static unsafe partial class Stress
         }
     }
 
+    private static readonly string[] s_macLibraries = ["/usr/lib/libz.dylib", "/usr/lib/libsqlite3.dylib", "/usr/lib/libbz2.dylib", "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"];
+
     private static void Library()
     {
+        if (OperatingSystem.IsMacOS()) { NativeLibrary.Free(NativeLibrary.Load(s_macLibraries[Random.Shared.Next(s_macLibraries.Length)])); return; }
         if (NativeLibrary.TryLoad("winmm.dll", out var a)) NativeLibrary.Free(a);
         if (NativeLibrary.TryLoad("dbghelp.dll", out var b)) NativeLibrary.Free(b);
     }
@@ -478,7 +507,8 @@ static unsafe partial class Stress
 
 static partial class Exits
 {
-    private static readonly string[] s_ways = ["ExitProcess", "Exit", "return", "FailFast", "TerminateProcess"];
+    private static readonly string[] s_ways = OperatingSystem.IsMacOS() ? ["_exit", "exec", "Exit", "return", "FailFast", "Kill"]
+        : ["ExitProcess", "Exit", "return", "FailFast", "TerminateProcess"];
 
     /// <summary>
     /// ExitProcess ends the other threads first and only then the caller. A caller that the sampler had asked to stop at
@@ -516,7 +546,7 @@ static partial class Exits
 
     public static int Child(string way)
     {
-        var source = new WindowsCpuSource(1_000_000);
+        ISampleSource source = OperatingSystem.IsMacOS() ? new MacCpuSource(1_000_000) : new WindowsCpuSource(1_000_000);
         source.Start();
         source.OpenWindow(Stopwatch.GetTimestamp());
         for (var i = 0; i < 3; i++) new Thread(() => { while (true) { } }) { IsBackground = true }.Start();
@@ -525,13 +555,26 @@ static partial class Exits
         switch (way)
         {
             case "ExitProcess": ExitProcess(0); break;
+            case "_exit": _exit(0); break;
+            case "exec": Execute("/usr/bin/true"); break;
             case "Exit": Environment.Exit(0); break;
             case "FailFast": Environment.FailFast("test"); break;
-            case "TerminateProcess": Process.GetCurrentProcess().Kill(); break;
+            case "TerminateProcess" or "Kill": Process.GetCurrentProcess().Kill(); break;
         }
         GC.KeepAlive(source);
         return 0;
     }
 
+    // The process becomes another program: its other threads, the sampler's and one that it holds included, end first.
+    private static unsafe void Execute(string program)
+    {
+        var path = Marshal.StringToCoTaskMemUTF8(program);
+        var arguments = stackalloc nint[2] { path, 0 };
+        var none = stackalloc nint[1] { 0 };
+        Environment.Exit(100 + execve(path, arguments, none));
+    }
+
     [LibraryImport("kernel32")] private static partial void ExitProcess(uint code);
+    [LibraryImport("libSystem")] private static partial void _exit(int code);
+    [LibraryImport("libSystem")] private static unsafe partial int execve(nint path, nint* arguments, nint* environment);
 }

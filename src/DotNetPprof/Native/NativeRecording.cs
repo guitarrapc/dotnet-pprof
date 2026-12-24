@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
+using DotNetPprof.Native.Sampling.MacOS;
 using DotNetPprof.Native.Sampling.Windows;
 using DotNetPprof.Native.Symbols;
 using DotNetPprof.Proto;
@@ -12,7 +13,7 @@ namespace DotNetPprof.Native;
 /// intervals from context switches), and the wall profile (both, preempted intervals included). One recording
 /// shares its samplers between the kinds: the wall profile adds no sampler to the CPU and block ones.
 /// Only the sampler (<see cref="ISampleSource"/>) and the symbols (<see cref="ISymbolizer"/>) are OS specific: Linux has
-/// perf_event for all of them, Windows the CPU profile (<see cref="WindowsCpuSource"/>).
+/// perf_event for all of them, Windows and macOS the CPU profile (<see cref="WindowsCpuSource"/>, <see cref="MacCpuSource"/>).
 /// </summary>
 internal sealed class NativeRecording
 {
@@ -53,8 +54,11 @@ internal sealed class NativeRecording
         {
             if (!cpu) throw new ProfilerUnavailableException("the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
             if (CpuUnavailable is { } reason) throw new ProfilerUnavailableException(reason + ".");
+            var mac = OperatingSystem.IsMacOS();
+            if (mac) ClrCodeMap.Acquire();
             NativeCode.Retain();
-            return new NativeRecording(new WindowsSymbolizer(), codeMap: false);
+            return mac ? new NativeRecording(new MacSymbolizer(ClrCodeMap.JitDumpPath), codeMap: true)
+                : new NativeRecording(new WindowsSymbolizer(), codeMap: false);
         }
         var jit = RuntimeFeature.IsDynamicCodeSupported;
         if (jit) ClrCodeMap.Acquire(); // names of managed code; throws when they cannot be had
@@ -68,7 +72,11 @@ internal sealed class NativeRecording
         : OperatingSystem.IsWindows()
             ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64 ? "the OS CPU sampler on Windows is for x64 only for now"
             : !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on Windows does not work under NativeAOT for now" : null
-        : "the OS CPU sampler is available on Linux and Windows only for now";
+        : OperatingSystem.IsMacOS()
+            ? !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on macOS does not work under NativeAOT for now"
+            // Apple's translation has been reported to hang in thread_suspend: https://developer.apple.com/forums/thread/701137
+            : MacInterop.IsTranslated ? "the OS CPU sampler on macOS does not work under Rosetta (an x64 process on Apple silicon): use the arm64 .NET" : null
+        : "the OS CPU sampler is available on Linux, macOS and Windows only for now";
 
     /// <summary>
     /// The names of .NET methods come from the runtime's events (<see cref="MethodNames"/>), not from a jitdump: a
@@ -90,6 +98,7 @@ internal sealed class NativeRecording
     {
         ISampleSource source = OperatingSystem.IsLinux()
             ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true }
+            : OperatingSystem.IsMacOS() ? new MacCpuSource((long)Interval.TotalNanoseconds, Snapshot)
             : new WindowsCpuSource((long)Interval.TotalNanoseconds, Snapshot);
         source.Start();
         _cpu = source;

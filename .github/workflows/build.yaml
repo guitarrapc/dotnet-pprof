@@ -49,10 +49,23 @@ jobs:
             echo "== $check"
             timeout -k 5 180 $app $check || { echo "::error::SamplerStress $check: exit code $? (124: no answer, 2: frozen, 3: wrong stacks)"; exit 1; }
           done
+      - name: macOS CPU sampler, stress
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ./scripts/build-native-macos.sh --check-abi
+          app=samples/SamplerStress/bin/Release/net10.0/SamplerStress
+          limit() { perl -e 'alarm shift; exec @ARGV' "$@"; } # a Mac has no timeout
+          for check in "stress 30" "exit 20"; do
+            for server in 0 1; do
+              echo "== $check, server GC $server"
+              DOTNET_gcServer=$server limit 180 $app $check || { echo "::error::SamplerStress $check: exit code $? (142: no answer, 2: frozen)"; exit 1; }
+            done
+          done
 
   native:
-    # The native part of the Windows CPU sampler in the repository is what its source gives.
-    name: dotnet_pprof_sampler.dll is its source's
+    # The native parts of the Windows and the macOS CPU sampler in the repository are what their sources give.
+    name: the native samplers are their sources'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -62,3 +75,7 @@ jobs:
           ./scripts/build-native-windows.sh out
           sha256sum out/dotnet_pprof_sampler.dll src/DotNetPprof/runtimes/win-x64/native/dotnet_pprof_sampler.dll
           cmp out/dotnet_pprof_sampler.dll src/DotNetPprof/runtimes/win-x64/native/dotnet_pprof_sampler.dll
+          ./scripts/build-native-macos.sh out
+          for file in osx-arm64/libdotnet_pprof_sampler.dylib osx-x64/libdotnet_pprof_sampler.dylib; do
+            cmp "out/$file" "src/DotNetPprof/runtimes/${file/\//\/native\/}"
+          done

@@ -1,9 +1,8 @@
-# TEMPORARY: the macOS sampler prototype on GitHub's runners. Not to be merged.
-name: macOS sampler prototype (temporary)
+# TEMPORARY: the macOS sampler on GitHub's runners. Not to be merged.
+name: macOS sampler (temporary)
 on:
   push:
     branches: [claude/project-thread-3vuap8]
-    paths: [prototypes/**, .github/workflows/macos-sampler-prototype.yaml]
 permissions:
   contents: read
 jobs:
@@ -11,28 +10,50 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-15-intel, what: "others", runs: 1 }
-          - { os: macos-15-intel, what: "none recursion,gc,allocate,exceptions,jit,threads,locks,tasks", runs: 12 }
-          - { os: macos-15-intel, what: "native recursion,gc,allocate,exceptions,jit,threads,locks,tasks", runs: 12 }
-          - { os: macos-latest, what: "others", runs: 1 }
-          - { os: macos-latest, what: "none recursion,gc,allocate,exceptions,jit,threads,locks,tasks", runs: 12 }
-          - { os: macos-latest, what: "native recursion,gc,allocate,exceptions,jit,threads,locks,tasks", runs: 12 }
+        os: [macos-latest, macos-15-intel]
+        what: [checks, stress, "deep none", "deep stress"]
     name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
-        working-directory: prototypes/macos-sampler
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 10.0.x
-      - run: ./build.sh && dotnet build -c Release --nologo -v q
-      - run: |
-          set -- ${{ matrix.what }}
-          [ -n "${2:-}" ] && export KINDS=$2
-          if [ $1 = others ]; then DOTNET_PerfMapEnabled=1 ./run.sh 200 accuracy; ./run.sh 200 overhead; exit; fi
-          for i in $(seq ${{ matrix.runs }}); do SUDO=sudo ./watch.sh stress 25 $1 1000; done
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - if: matrix.what == 'checks'
+        run: |
+          ./scripts/build-native-macos.sh --check-abi
+          dotnet test tests/DotNetPprof.Tests -c Release 2>&1 | grep -v '^$\|/x0/' | tail -60
+      - if: matrix.what == 'checks' && !cancelled()
+        run: ./scripts/smoke.sh
+      - if: matrix.what != 'checks'
+        run: |
+          dotnet build samples/SamplerStress -c Release --nologo -v q | grep -v warning
+          app=samples/SamplerStress/bin/Release/net10.0/SamplerStress
+          # <seconds> <command>: at the limit, shows where the threads are and ends the process.
+          limit() {
+            local max=$1; shift
+            "$@" & local pid=$! n=0
+            while kill -0 $pid 2>/dev/null; do
+              sleep 1; n=$((n + 1))
+              if [ $n = $max ]; then
+                echo "HUNG after $max s"; sudo sample $pid 1 -mayDie -file /tmp/s.txt >/dev/null 2>&1
+                awk '/^Call graph/,/^Total number/' /tmp/s.txt | grep -v "psynch_cvwait\|semwait" | cut -c1-170 | head -150
+                kill -9 $pid
+              fi
+            done
+            wait $pid; echo "exit $?"
+          }
+          case "${{ matrix.what }}" in
+            stress)
+              for gc in 0 1; do export DOTNET_gcServer=$gc; echo "== server GC $gc"; limit 130 $app stress 90; limit 130 $app stress 90; limit 200 $app exit 20; done ;;
+            "deep none") for i in 1 2 3 4 5 6 7 8 9 10; do DEEP=1 limit 75 $app none 45; done ;;
+            "deep stress") for i in 1 2 3 4 5 6 7 8 9 10; do DEEP=1 limit 75 $app stress 45; done ;;
+          esac

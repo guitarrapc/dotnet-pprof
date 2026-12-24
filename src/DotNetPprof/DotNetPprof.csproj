@@ -18,6 +18,10 @@
     <None Update="runtimes\win-x64\native\dotnet_pprof_sampler.dll" Pack="true" PackagePath="runtimes\win-x64\native\dotnet_pprof_sampler.dll" />
     <!-- A project reference has no runtimes folder: the file goes next to the app. -->
     <None Update="runtimes\win-x64\native\dotnet_pprof_sampler.dll" Condition="$([MSBuild]::IsOSPlatform('Windows'))" Link="dotnet_pprof_sampler.dll" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The same for macOS: scripts/build-native-macos.sh. -->
+    <None Update="runtimes\osx-arm64\native\libdotnet_pprof_sampler.dylib" Pack="true" PackagePath="runtimes\osx-arm64\native\libdotnet_pprof_sampler.dylib" />
+    <None Update="runtimes\osx-x64\native\libdotnet_pprof_sampler.dylib" Pack="true" PackagePath="runtimes\osx-x64\native\libdotnet_pprof_sampler.dylib" />
+    <None Update="runtimes\osx-$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())\native\libdotnet_pprof_sampler.dylib" Condition="$([MSBuild]::IsOSPlatform('OSX'))" Link="libdotnet_pprof_sampler.dylib" CopyToOutputDirectory="PreserveNewest" />
     <None Include="buildTransitive\DotNetPprof.targets" Pack="true" PackagePath="buildTransitive" />
   </ItemGroup>
 

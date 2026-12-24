@@ -150,7 +150,7 @@ internal sealed class SampleSet
 
 /// <summary>
 /// The OS-specific half of a native CPU profile: it samples the threads of this process and hands back
-/// raw addresses. Linux uses perf_event_open, Windows suspends the threads that run for a moment.
+/// raw addresses. Linux uses perf_event_open, Windows and macOS suspend the threads that run for a moment.
 /// </summary>
 internal interface ISampleSource : IDisposable
 {

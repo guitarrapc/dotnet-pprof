@@ -1,0 +1,287 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using static DotNetPprof.Native.Sampling.MacOS.MacInterop;
+
+namespace DotNetPprof.Native.Sampling.MacOS;
+
+/// <summary>
+/// Samples the threads of this process on macOS, without administrator rights: about every millisecond, each thread that
+/// is on a CPU at that moment is suspended for some microseconds, its registers are read and its frame pointers followed,
+/// and it runs on.
+/// </summary>
+/// <remarks>
+/// The loop is native code (native/dotnet_pprof_sampler.c says why, and what it may do while a thread is suspended). The
+/// reader thread here takes its records, and says what CPU time each stack has: <see cref="Take"/>.
+/// </remarks>
+internal sealed unsafe class MacCpuSource : ISampleSource
+{
+    private static readonly TimeSpan DrainInterval = TimeSpan.FromMilliseconds(10);
+    private const int BufferWords = 1 << 15;
+
+    // The flags of a record (native/dotnet_pprof_sampler.c).
+    internal const uint Running = 1, CallersMissing = 2, Link = 4, Name = 8, Ended = 16;
+    private const int HeaderWords = 4;
+
+    private sealed class ThreadState
+    {
+        public ulong Cpu;
+        public ulong[] Stack = [];  // of the sample before, while the thread has not waited since
+        public int Length;          // 0: no such sample
+        public long Carry;          // CPU time in the window that no sample has yet
+        public bool Any;            // the profile has something of this thread
+        public string? Name;
+    }
+
+    private readonly long _periodNanos;
+    private readonly SampleSet _set;
+    private readonly Action? _onDrain;
+    private readonly Dictionary<ulong, ThreadState> _threads = [];
+    private readonly ulong[] _buffer = new ulong[BufferWords];
+    private readonly ManualResetEventSlim _done = new(false);
+    private nint _native;
+    private Thread? _reader;
+    private long _from = long.MaxValue, _to = long.MaxValue;
+    private long _processCpu, _samplerCpu;
+    private long _seen, _without; // CPU time in the window: of the threads that were seen, and the part of it without a sample
+    private long _own;    // CPU time in the window of the profiler's managed threads
+    private long _unseen; // CPU time in the window of threads that ended before they were seen
+    private bool _stopped;
+
+    /// <summary>For the tests of <see cref="Take"/>: a window without a sampler, and what it has so far.</summary>
+    internal SampleSet Window(long from, long to)
+    {
+        (_from, _to) = (from, to);
+        return _set;
+    }
+
+    /// <summary>Statistics for the comment, tests and measurements.</summary>
+    internal SamplerStatistics Statistics { get; private set; }
+
+    /// <param name="periodNanos">The time between two looks at the threads, on average.</param>
+    /// <param name="onDrain">Called about every 100 ms while sampling (the memory map, for the symbols).</param>
+    public MacCpuSource(long periodNanos, Action? onDrain = null)
+    {
+        _periodNanos = periodNanos;
+        _onDrain = onDrain;
+        _set = new SampleSet { PeriodNanos = periodNanos };
+    }
+
+    public void Start()
+    {
+        try
+        {
+            if (dpp_sampler_size() != sizeof(SamplerStatistics)) throw new ProfilerUnavailableException($"lib{SamplerLibrary}.dylib is of another version of DotNetPprof.");
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            throw new ProfilerUnavailableException($"the OS CPU sampler needs lib{SamplerLibrary}.dylib next to the app, and it could not be loaded: {e.Message}", e);
+        }
+        _native = dpp_sampler_start((uint)_periodNanos);
+        if (_native == 0) throw new ProfilerUnavailableException("the OS CPU sampler could not start: no memory or no thread for it.");
+        using var ready = new ManualResetEventSlim();
+        _reader = new Thread(() =>
+        {
+            var id = ProfilerThreads.AddCurrent();
+            ready.Set();
+            try { Read(); }
+            finally { ProfilerThreads.Remove(id); }
+        }) { IsBackground = true, Name = "dotnet-pprof reader", Priority = ThreadPriority.Highest };
+        _reader.UnsafeStart();
+        ready.Wait();
+    }
+
+    public string CpuComment
+    {
+        get
+        {
+            var s = Statistics;
+            var every = s.Ticks == 0 ? 0 : s.ElapsedNanos / 1e6 / s.Ticks;
+            var held = s.Samples + s.Skipped == 0 ? 0 : s.WindowTotalNanos / 1e3 / (s.Samples + s.Skipped);
+            return string.Create(CultureInfo.InvariantCulture,
+                $"dotnet-pprof: on-CPU, sampled by the OS (macOS): the threads that are on a CPU were looked at every {every:0.0} ms on average " +
+                $"(1 ms, more with many threads) and stopped for {held:0} microseconds on average, {s.WindowMaxNanos / 1e3:0} at most; ") +
+                "CPU time of each thread from the kernel, user and kernel mode; stacks by frame pointers";
+        }
+    }
+
+    // A record's time is the clock of Stopwatch: mach_absolute_time in nanoseconds.
+    public void OpenWindow(long start)
+    {
+        _processCpu = ProcessCpuNanos();
+        _samplerCpu = (long)dpp_sampler_cpu(_native);
+        Volatile.Write(ref _from, start);
+    }
+
+    public void CloseWindow(long end)
+    {
+        _processCpu = ProcessCpuNanos() - _processCpu;
+        _samplerCpu = (long)dpp_sampler_cpu(_native) - _samplerCpu;
+        Volatile.Write(ref _to, end);
+    }
+
+    private void Read()
+    {
+        long snapshot = 0;
+        while (!_done.Wait(DrainInterval))
+        {
+            Drain();
+            if (_onDrain is null || Stopwatch.GetElapsedTime(snapshot).TotalMilliseconds < 100) continue;
+            snapshot = Stopwatch.GetTimestamp();
+            _onDrain();
+        }
+    }
+
+    private void Drain()
+    {
+        while (true)
+        {
+            uint bytes;
+            fixed (ulong* p = _buffer) bytes = dpp_sampler_read(_native, p, (uint)_buffer.Length * sizeof(ulong));
+            if (bytes == 0) return;
+            for (var rest = _buffer.AsSpan(0, (int)(bytes / sizeof(ulong))); rest.Length > 0;)
+            {
+                var words = (int)((uint)rest[0] / sizeof(ulong));
+                Take((uint)(rest[0] >> 32), rest[1], (long)rest[2], rest[3], rest[HeaderWords..words]);
+                rest = rest[words..];
+            }
+        }
+    }
+
+    /// <summary>
+    /// The CPU time between two samples of a thread belongs to both by half: what ran between them is not known, and where
+    /// samples come at random times this is right on average, also for functions that are shorter than the time between
+    /// two samples. What the thread used before it waited is the last sample's, and what it used after it woke up the
+    /// next one's. A stretch between two waits that has no sample counts for the thread's next sample.
+    /// </summary>
+    internal void Take(uint flags, ulong tid, long time, ulong cpu, ReadOnlySpan<ulong> data)
+    {
+        ref var state = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_threads, tid, out _);
+        var thread = state ??= new ThreadState();
+        if ((flags & Name) != 0)
+        {
+            thread.Name = NameOf(data);
+            return;
+        }
+        // The first record is the CPU time before the recording, or 0 for a thread that began later (then it is a sample or has used some).
+        var delta = cpu > thread.Cpu ? (long)(cpu - thread.Cpu) : 0;
+        thread.Cpu = cpu;
+        var id = unchecked((int)tid); // the low half, as in the runtime's events
+        if (time < Volatile.Read(ref _from) || time > Volatile.Read(ref _to)) thread.Length = 0;
+        else if (ProfilerThreads.Contains(id)) _own += delta;
+        else
+        {
+            _seen += delta;
+            if ((flags & Running) == 0)
+            {
+                if (thread.Length > 0) _set.AddMeasured(id, thread.Stack.AsSpan(0, thread.Length), 0, delta);
+                else thread.Carry += delta;
+                thread.Length = 0;
+            }
+            else Add(thread, id, flags, delta, data);
+        }
+        if ((flags & Ended) != 0) Finish(tid, thread);
+    }
+
+    private void Add(ThreadState thread, int id, uint flags, long delta, ReadOnlySpan<ulong> data)
+    {
+        _set.Records++;
+        if (thread.Length > 0)
+        {
+            _set.AddMeasured(id, thread.Stack.AsSpan(0, thread.Length), 0, delta / 2);
+            delta -= delta / 2;
+        }
+        var length = data.Length;
+        if (thread.Stack.Length < length + 1) thread.Stack = new ulong[length + 1 + length / 2];
+        if ((flags & CallersMissing) == 0) data.CopyTo(thread.Stack);
+        else
+        {
+            var frames = (flags & Link) != 0 ? length - 1 : length;
+            data[..frames].CopyTo(thread.Stack);
+            thread.Stack[frames] = SampleSet.TruncatedFrame;
+            if (frames < length) thread.Stack[length] = data[^1];
+            length++;
+        }
+        if ((flags & Link) != 0) thread.Stack[length - 1] |= SampleSet.LinkRegisterTag;
+        thread.Length = length;
+        _set.Add(id, thread.Stack.AsSpan(0, length), delta + thread.Carry);
+        thread.Carry = 0;
+        thread.Any = true;
+    }
+
+    private void Finish(ulong tid, ThreadState thread)
+    {
+        _threads.Remove(tid);
+        var id = unchecked((int)tid);
+        if (thread.Carry > 0)
+        {
+            _set.AddMeasured(id, [SampleSet.WithoutSampleFrame], 1, thread.Carry);
+            _without += thread.Carry;
+            thread.Any = true;
+        }
+        if (thread.Any && thread.Name is { } name) _set.NameThread(id, name);
+    }
+
+    private static string? NameOf(ReadOnlySpan<ulong> words)
+    {
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(words);
+        var end = bytes.IndexOf((byte)0);
+        return end == 0 ? null : Encoding.UTF8.GetString(end < 0 ? bytes : bytes[..end]);
+    }
+
+    private void AddNotes()
+    {
+        if (_set.Truncated > 0)
+            _set.Note(QualityIssueKind.StacksTruncated,
+                $"{_set.Truncated} of {_set.Samples} stacks have the root [truncated]: they are deeper than 1000 frames, or a function on them keeps no frame pointer. " +
+                "Their outer callers are missing", degrades: false);
+        // A sample that found no room leaves its CPU time to the next one of its thread: the total is right, the shares less so.
+        _set.Lost = (long)Statistics.Lost;
+        if (_set.LossRatio > 0)
+            _set.Note(QualityIssueKind.RecordsLost,
+                $"{_set.Lost} records ({_set.LossRatio:P2}) found no room, because the reader could not keep up: their CPU time is with the next sample of the thread", degrades: _set.LossRatio > 0.01);
+        var total = _seen + _unseen;
+        if (_without > total / 10 && _without > 10_000_000)
+            _set.Note(QualityIssueKind.ThreadsNotSampled,
+                $"{100.0 * _without / total:0} % of the CPU time has no sample (threads that end within some milliseconds, that wake up only for some microseconds at a time, or a very short recording): " +
+                "it is in the frame [cpu time without a sample]", degrades: true);
+    }
+
+    public SampleSet Stop()
+    {
+        if (_stopped) return _set;
+        StopThreads();
+        Drain(); // what the loop wrote last
+        foreach (var (tid, thread) in _threads.ToArray()) Finish(tid, thread);
+        // What the process used, less the threads that were seen and the profiler's own: threads that came and went
+        // between two looks at the list, and the last moments of the others that ended.
+        _unseen = Math.Max(0, _processCpu - _samplerCpu - _own - _seen);
+        if (_unseen > 1_000_000)
+        {
+            _set.AddMeasured(0, [SampleSet.WithoutSampleFrame], 1, _unseen);
+            _without += _unseen;
+        }
+        AddNotes();
+        _onDrain?.Invoke();
+        return _set;
+    }
+
+    private void StopThreads()
+    {
+        _stopped = true;
+        _done.Set();
+        _reader?.Join();
+        SamplerStatistics statistics;
+        dpp_sampler_stop(_native, &statistics);
+        Statistics = statistics;
+    }
+
+    public void Dispose()
+    {
+        if (_native == 0) return;
+        if (!_stopped) StopThreads();
+        dpp_sampler_free(_native);
+        _native = 0;
+        _done.Dispose();
+    }
+}

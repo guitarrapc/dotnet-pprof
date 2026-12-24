@@ -38,7 +38,7 @@ public sealed unsafe class DecoderTests : IDisposable
         SkipOffLinux();
         Bytes(0x100, 0x90, 0xE8); // nop; call rel32
         Int32(0x102, 0x300 - 0x106);
-        Assert.Equal(Base + 0x300, LinuxSymbolizer.X64CallTarget(Base + 0x106));
+        Assert.Equal(Base + 0x300, X64.CallTarget(Base + 0x106));
     }
 
     [Fact]
@@ -48,7 +48,7 @@ public sealed unsafe class DecoderTests : IDisposable
         Bytes(0x100, 0xFF, 0x15); // call [rip+disp32]
         Int32(0x102, 0x800 - 0x106);
         Pointer(0x800, 0x7f00_1234_5678);
-        Assert.Equal(0x7f00_1234_5678UL, LinuxSymbolizer.X64CallTarget(Base + 0x106));
+        Assert.Equal(0x7f00_1234_5678UL, X64.CallTarget(Base + 0x106));
     }
 
     [Fact]
@@ -56,7 +56,7 @@ public sealed unsafe class DecoderTests : IDisposable
     {
         SkipOffLinux();
         Bytes(0x100, 0x48, 0x89, 0xC7, 0x48, 0x89, 0xC6); // mov rdi, rax; mov rsi, rax
-        Assert.Null(LinuxSymbolizer.X64CallTarget(Base + 0x106));
+        Assert.Null(X64.CallTarget(Base + 0x106));
     }
 
     [Fact]
@@ -66,7 +66,7 @@ public sealed unsafe class DecoderTests : IDisposable
         Bytes(0x200, 0xFF, 0x25); // jmp [rip+disp32]
         Int32(0x202, 0x900 - 0x206);
         Pointer(0x900, 0x1111_2222);
-        Assert.Equal(0x1111_2222UL, LinuxSymbolizer.X64StubTarget(Base + 0x200));
+        Assert.Equal(0x1111_2222UL, X64.StubTarget(Base + 0x200));
     }
 
     [Fact]
@@ -77,7 +77,7 @@ public sealed unsafe class DecoderTests : IDisposable
         Bytes(0x207, 0xFF, 0x25);                   // jmp [rip+disp32]
         Int32(0x209, 0x900 - 0x20D);
         Pointer(0x900, 0x3333_4444);
-        Assert.Equal(0x3333_4444UL, LinuxSymbolizer.X64StubTarget(Base + 0x200));
+        Assert.Equal(0x3333_4444UL, X64.StubTarget(Base + 0x200));
     }
 
     // ---- arm64
