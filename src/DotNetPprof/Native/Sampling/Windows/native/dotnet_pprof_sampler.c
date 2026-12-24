@@ -4,7 +4,7 @@
 //
 // For each thread that is on a CPU at this moment: suspend it, read its registers, copy its stack, resume it. The stack
 // is walked later, in C#, from the copy. Between suspend and resume there are system calls on the target and nothing
-// else: no lock, no allocation, no loader, no runtime, so nothing can wait for the thread that is suspended.
+// else: no lock is taken, no memory allocated, no runtime called, so nothing can wait for the thread that is suspended.
 // ReadProcessMemory instead of a plain copy: it fails, where a copy would crash the app, if the stack is gone.
 //
 // No C runtime and no Windows headers: the few declarations are below, and scripts/build-native-windows.sh compiles it
@@ -36,9 +36,6 @@ IMPORT int WINAPI SetEvent(HANDLE);
 IMPORT int WINAPI SetThreadPriority(HANDLE, int);
 IMPORT u32 WINAPI SetThreadIdealProcessor(HANDLE, u32);
 IMPORT u32 WINAPI GetLastError(void);
-IMPORT HANDLE WINAPI GetProcessHeap(void);
-IMPORT int WINAPI HeapLock(HANDLE);
-IMPORT int WINAPI HeapUnlock(HANDLE);
 IMPORT int WINAPI QueryPerformanceFrequency(i64 *);
 
 #define CURRENT_PROCESS ((HANDLE)(i64)-1)
@@ -99,8 +96,8 @@ typedef struct
     u32 max_stack;
     volatile u32 slot_count;
     u32 processors;
-    u32 guard;           // EXPERIMENT: 0 none, 1 loader lock, 2 process heap
     i64 cycles_per_ms;   // of QueryThreadCycleTime
+    // LdrLockLoaderLock and LdrUnlockLoaderLock of ntdll.dll.
     int (WINAPI *lock_loader)(u32 flags, u32 *disposition, u64 *cookie);
     int (WINAPI *unlock_loader)(u32 flags, u64 cookie);
     // The ring: bytes written and read, ever growing.
@@ -194,6 +191,13 @@ static u8 *reserve(Sampler *s, u64 bytes)
     return written + bytes - read > s->ring_size ? 0 : s->ring + at;
 }
 
+// ExitProcess ends every other thread first, and only then the thread that called it. If this loop ended right after it had
+// suspended that thread, nobody would be left to resume it, and the process would stay for ever (2 of 1000 exits did). It
+// has the loader lock while it ends the threads, so a thread is only suspended by who has that lock. The lock is only
+// tried: this loop never waits for it, and leaves the sample out instead.
+#define LOCK_TRY_ONLY 2
+#define LOCK_TAKEN 1
+
 static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context)
 {
     // The room is there before the thread is stopped, and the stack is copied straight into it.
@@ -206,11 +210,9 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
         u32 disposition = 0;
         u64 cookie = 0;
         int taken;
-        if (s->guard == 1 && (s->lock_loader(2, &disposition, &cookie) < 0 || disposition != 1)) { s->failed++; return; }
-        if (s->guard == 2) HeapLock(GetProcessHeap());
+        if (s->lock_loader(LOCK_TRY_ONLY, &disposition, &cookie) < 0 || disposition != LOCK_TAKEN) { s->failed++; return; }
         taken = capture(s, slot, context, (u8 *)(record + 1), &record->stack_bytes, &record->flags);
-        if (s->guard == 2) HeapUnlock(GetProcessHeap());
-        if (s->guard == 1) s->unlock_loader(0, cookie);
+        s->unlock_loader(0, cookie);
         if (!taken) { s->failed++; return; }
         // The first sample of a thread, or one that runs on another stack now (a fiber).
         if (regs[REG_SP] >= slot->stack_low && regs[REG_SP] < slot->stack_high) break;
