@@ -71,6 +71,7 @@ internal struct NativeSlot
     public ulong StackLow, StackHigh;
     public ulong SeenCycles;
     public ulong SampledCycles;
+    public ulong ResumedCycles;
 }
 
 /// <summary>Record in native/dotnet_pprof_sampler.c; the copied stack follows it.</summary>
@@ -106,5 +107,5 @@ internal unsafe struct NativeSampler
     public nint Held;
     public ulong Holds;
     public ulong Ticks, Samples, Lost, Failed, Rescued, OffCpu;
-    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy;
+    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy, CrowdedTicks;
 }

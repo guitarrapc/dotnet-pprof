@@ -21,7 +21,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private const int MaxFrames = 1024;
     private const uint WatchMilliseconds = 20;
     private static readonly TimeSpan DrainInterval = TimeSpan.FromMilliseconds(10);
-    private static readonly TimeSpan ListInterval = TimeSpan.FromMilliseconds(int.Parse(Environment.GetEnvironmentVariable("DPP_LIST") ?? "20"));
+    private static readonly TimeSpan ListInterval = TimeSpan.FromMilliseconds(20);
 
     private static readonly TimeSpan SnapshotInterval = TimeSpan.FromMilliseconds(100);
 
@@ -96,7 +96,6 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
         _native->Period = _periodNanos / 100;
-        _native->Pad = Environment.GetEnvironmentVariable("DPP_NOSUSPEND") == "1" ? 1u : 0;
         _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
         _native->Data = _data.SafeWaitHandle.DangerousGetHandle();
 
