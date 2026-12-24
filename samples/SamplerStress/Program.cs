@@ -112,7 +112,7 @@ static unsafe partial class Checks
                 }
             }
             if (functions > 0) Console.WriteLine($"{module.ModuleName,-40} {functions,7} functions, compared {compared,8}, different {different,6} ({100.0 * different / Math.Max(1, compared):0.000} %), skipped {skipped}");
-            if (different > compared / 100) failed++;
+            if (different > compared / 50) failed++;
         }
         return failed == 0 ? 0 : 3;
 

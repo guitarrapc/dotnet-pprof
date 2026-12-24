@@ -43,6 +43,17 @@ internal static class X64Code
         return null;
     }
 
+    /// <summary>A push, or <c>sub rsp</c>: compilers make them at the beginning of a function only.</summary>
+    public static bool BeginsFrame(ReadOnlySpan<byte> code) =>
+        code is [(>= 0x50 and <= 0x57), ..] or [0x41, (>= 0x50 and <= 0x57), ..] or [0x48, 0x83 or 0x81, 0xEC, ..];
+
+    /// <summary><c>jmp</c> through a register or memory.</summary>
+    public static bool JumpsAway(ReadOnlySpan<byte> code)
+    {
+        var i = (code[0] & 0xF0) == 0x40 ? 1 : 0;
+        return code.Length > i + 1 && code[i] == 0xFF && (code[i + 1] & 0x38) == 0x20;
+    }
+
     /// <summary>The length of the instruction at the start of <paramref name="code"/>, 0 when it is none that a compiler makes, or is cut off.</summary>
     public static int Length(ReadOnlySpan<byte> code)
     {

@@ -35,7 +35,9 @@ internal sealed unsafe class X64Unwinder
     private readonly Dictionary<ulong, bool> _afterCall = [];
     private readonly List<Region> _regions = [];
     private readonly Dictionary<(ulong Start, uint Stamp), byte[]> _tables = [];
-    private readonly byte[] _code = new byte[4096];
+    private readonly byte[] _code = new byte[512];
+    private readonly HashSet<ulong> _seen = [];
+    private readonly Stack<ulong> _ways = new();
     private long _cleared = Environment.TickCount64;
 
     private byte* _stack;
@@ -354,7 +356,7 @@ internal sealed unsafe class X64Unwinder
             r[Rip] = beyond;
             return true;
         }
-        var push = next is [(>= 0x50 and <= 0x57), ..] or [0x41, (>= 0x50 and <= 0x57), ..];
+        var push = !next.StartsWith((ReadOnlySpan<byte>)[0x48]) && X64Code.BeginsFrame(next);
         if (!push && next is not [0x48, 0x83 or 0x81, 0xEC, ..]) return false;
         Span<int> pushed = stackalloc int[8];
         int count = 0, i = before;
@@ -371,20 +373,46 @@ internal sealed unsafe class X64Unwinder
         return true;
     }
 
-    /// <summary>Follows the instructions from the address on to the first epilog.</summary>
+    /// <summary>
+    /// Follows the instructions from the address on, through jumps and both ways of a branch, to an epilog: every way
+    /// that returns frees the same frame. Null when no way does (a block that only throws), or it is far.
+    /// </summary>
     private X64Code.Frame? NextEpilog(ulong pc, Region region)
     {
-        var length = (int)Math.Min((ulong)_code.Length, region.End - pc);
-        if (length <= 0 || !TryRead(pc, _code.AsSpan(0, length))) return null;
-        var code = _code.AsSpan(0, length);
-        while (code.Length >= 16)
+        const int MaxInstructions = 4000;
+        _seen.Clear();
+        _ways.Clear();
+        _ways.Push(pc);
+        var instructions = 0;
+        while (_ways.TryPop(out var at))
         {
-            // After a call that does not return there is an int3; two of them are the space between methods.
-            if (code is [0xCC, 0xCC, ..]) return null;
-            if (X64Code.Epilog(code) is { } epilog) return epilog;
-            var next = X64Code.Length(code);
-            if (next == 0 || next > code.Length) return null;
-            code = code[next..];
+            var code = Span<byte>.Empty;
+            while (_seen.Add(at))
+            {
+                if (++instructions > MaxInstructions) return null;
+                if (code.Length < 24)
+                {
+                    if (at < region.Start || at >= region.End) break;
+                    code = _code.AsSpan(0, (int)Math.Min((ulong)_code.Length, region.End - at));
+                    if (!TryRead(at, code)) break;
+                }
+                // The first instruction of another method, jumped to with nothing on the stack: a tail call.
+                if (X64Code.BeginsFrame(code)) return new X64Code.Frame(false, 0, []);
+                if (X64Code.Epilog(code) is { } epilog) return epilog;
+                var length = X64Code.Length(code);
+                if (length == 0 || length > code.Length || code[0] == 0xCC) break; // an int3 is behind a call that does not return
+                var next = at + (ulong)length;
+                if (code[0] is 0xE9 or 0xEB)
+                {
+                    _ways.Push(next + (ulong)(long)(code[0] == 0xEB ? (sbyte)code[1] : BinaryPrimitives.ReadInt32LittleEndian(code[1..])));
+                    break;
+                }
+                if (code[0] is >= 0x70 and <= 0x7F) _ways.Push(next + (ulong)(long)(sbyte)code[1]);
+                else if (code[0] == 0x0F && code[1] is >= 0x80 and <= 0x8F) _ways.Push(next + (ulong)(long)BinaryPrimitives.ReadInt32LittleEndian(code[2..]));
+                else if (X64Code.JumpsAway(code)) break; // a switch: where to is not in the code
+                code = code[length..];
+                at = next;
+            }
         }
         return null;
     }
