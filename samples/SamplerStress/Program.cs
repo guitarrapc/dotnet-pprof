@@ -614,6 +614,7 @@ static unsafe class Phase
         var bins = new long[WorkMicros / BinMicros];
         var timers = new long[40];
         long spun = 0;
+        var kinds = new long[3, 5];
         long outside = 0;
         void Look(NativeRecord* record)
         {
@@ -628,6 +629,14 @@ static unsafe class Phase
                 {
                     bins[micros / BinMicros]++;
                     // When did the timer of this look end, against the moment the thread woke?
+                    {
+                        // Which looks see the first, the second and the third half millisecond of the work?
+                        var row = micros < 100 ? -1 : micros < 500 ? 0 : micros < 1000 ? 1 : 2;
+                        var since = (record->Wake - best) * 1_000_000 / Stopwatch.Frequency;
+                        var spin = (record->Time - record->Wake) * 1_000_000 / Stopwatch.Frequency;
+                        var kind = record->Wake == 0 ? 0 : since is >= -100 and < 100 ? 1 : spin < 60 ? 2 : since < 0 ? 3 : 4;
+                        if (row >= 0) kinds[row, kind]++;
+                    }
                     if (record->Wake == 0) spun++;
                     else if ((record->Wake - best) * 1_000_000 / Stopwatch.Frequency is var timer && timer >= -1000 && timer < 1000) timers[(timer + 1000) / BinMicros]++;
                 }
@@ -654,6 +663,8 @@ static unsafe class Phase
         Console.WriteLine($"the timer of the look ended so long after the thread woke (looks without a timer: {spun})");
         for (var i = 0; i < timers.Length; i++) Console.Write($"{i * BinMicros - 1000}:{timers[i]} ");
         Console.WriteLine();
+        Console.WriteLine("looks by part of the work: without a timer / timer ended as the thread woke / look right at the end of the timer / timer ended before the thread woke / after");
+        for (var row = 0; row < 3; row++) Console.WriteLine($"part {row}: {kinds[row, 0]} / {kinds[row, 1]} / {kinds[row, 2]} / {kinds[row, 3]} / {kinds[row, 4]}");
         return 0;
     }
 }
