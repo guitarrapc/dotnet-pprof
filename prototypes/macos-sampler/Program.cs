@@ -14,7 +14,7 @@ using System.Text.Json;
 //   overhead                                                      what sampling costs the app
 var mode = args.Length > 0 ? args[0] : "accuracy";
 using var names = new Names();
-Console.WriteLine($"{mode} {string.Join(' ', args.Skip(1))}: {RuntimeInformation.OSDescription} {RuntimeInformation.ProcessArchitecture}, {Environment.ProcessorCount} cores, .NET {Environment.Version}, server GC {System.Runtime.GCSettings.IsServerGC}");
+if (mode != "exits-child") Console.WriteLine($"{mode} {string.Join(' ', args.Skip(1))}: {RuntimeInformation.OSDescription} {RuntimeInformation.ProcessArchitecture}, {Environment.ProcessorCount} cores, .NET {Environment.Version}, server GC {System.Runtime.GCSettings.IsServerGC}");
 string A(int i, string fallback) => args.Length > i ? args[i] : fallback;
 switch (mode)
 {
@@ -61,8 +61,8 @@ sealed class Names : IDisposable
 [StructLayout(LayoutKind.Sequential)]
 struct Stats
 {
-    public ulong Ticks, Samples, Waits, Lost, Failed, WindowTotal, WindowMax, Over100us, Over1ms, SamplerCpu, LateMax, Elapsed, Listed, StaleCpu;
-    public override readonly string ToString() => $"ticks={Ticks} samples={Samples} waits={Waits} lost={Lost} failed={Failed} window: mean={(Samples == 0 ? 0 : WindowTotal / 1000.0 / Samples):0.0}us max={WindowMax / 1000.0:0}us >100us={Over100us} >1ms={Over1ms}; " +
+    public ulong Ticks, Samples, Waits, Lost, Failed, WindowTotal, WindowMax, Over100us, Over1ms, SamplerCpu, LateMax, Elapsed, Listed, StaleCpu, Skipped;
+    public override readonly string ToString() => $"ticks={Ticks} samples={Samples} waits={Waits} skipped={Skipped} lost={Lost} failed={Failed} window: mean={(Samples == 0 ? 0 : WindowTotal / 1000.0 / Samples):0.0}us max={WindowMax / 1000.0:0}us >100us={Over100us} >1ms={Over1ms}; " +
         $"sampler cpu={100.0 * SamplerCpu / Math.Max(1, Elapsed):0.0}% of a core, latest tick={LateMax / 1000.0:0}us, cpu time not yet booked before the stop={StaleCpu / 1e6:0}ms";
 }
 
@@ -270,7 +270,7 @@ static class Accuracy
                 if (!seen.Any(f => f.StartsWith("Work.")))
                 {
                     unnamed += nanos;
-                    var key = string.Join(" < ", stack.Take(Math.Min(end, 5)).Select((x, i) => names.FindAny(i == 0 ? x : x - 1)));
+                    var key = string.Join(" < ", stack.Take(Math.Min(end, 7)).Select((x, i) => names.FindAny(i == 0 ? x : x - 1)).Select(n => n.StartsWith("0x") ? "?" : n.Length > 45 ? n[..45] : n));
                     lost[key] = lost.GetValueOrDefault(key) + nanos;
                 }
             }

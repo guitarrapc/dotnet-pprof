@@ -30,7 +30,7 @@ typedef struct { uint32_t bytes, flags; uint64_t tid, time, cpu; uint64_t frames
 typedef struct {
     uint64_t ticks, samples, waits, lost, failed;
     uint64_t window_total_ns, window_max_ns, window_over_100us, window_over_1ms;
-    uint64_t sampler_cpu_ns, late_max_ns, elapsed_ns, listed, stale_cpu_ns;
+    uint64_t sampler_cpu_ns, late_max_ns, elapsed_ns, listed, stale_cpu_ns, skipped;
 } stats_t;
 
 typedef struct { thread_t port; uint64_t tid, cpu; int seen; } known_t;
@@ -153,6 +153,13 @@ static void list_threads(sampler_t *s, thread_t self) {
     }
 }
 
+// ln(u) for u = (random + 1) / 2^32, without libm: ln(2^-n * m) with m in [1, 2).
+static double log_uniform(uint32_t random) {
+    uint64_t v = (uint64_t)random + 1; int bit = 63 - __builtin_clzll(v);
+    double m = (double)v / (double)(1ull << bit), t = (m - 1) / (m + 1), t2 = t * t;
+    return 2 * t * (1 + t2 * (1.0 / 3 + t2 * (1.0 / 5 + t2 * (1.0 / 7 + t2 / 9)))) + (bit - 32) * 0.693147180559945;
+}
+
 static void *run(void *arg) {
     sampler_t *s = arg;
     pthread_setname_np("dotnet-pprof sampler");
@@ -164,7 +171,7 @@ static void *run(void *arg) {
     } else pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
     uint64_t began = mach_absolute_time(), next = began, listed = 0;
-    uint32_t random = 2463534242u;
+    uint32_t random = 2463534242u; double average = 0;
     while (!atomic_load_explicit(&s->stop, memory_order_relaxed)) {
         uint64_t now = mach_absolute_time();
         if (listed == 0 || to_ns(now - listed) >= 10000000) { list_threads(s, self); listed = now; }
@@ -185,6 +192,9 @@ static void *run(void *arg) {
             } else frames = read_thread(s, k->port, &flags, &cpu);
             uint64_t end = mach_absolute_time(), window = to_ns(end - start);
             if (frames == 0) { s->stats.failed++; continue; }
+            // It did not run when this tick began (it is ready and has not run, or it woke up since): not a sample. The kernel
+            // lets timers of the app fire together with ours, so such threads are many, always at the start of their work.
+            if (cpu - k->cpu <= to_ns(end - now)) { s->stats.skipped++; continue; }
             s->stats.samples++;
             s->stats.stale_cpu_ns += cpu - before;
             s->stats.window_total_ns += window;
@@ -195,12 +205,18 @@ static void *run(void *arg) {
             emit(s, flags, k->tid, to_ns(start), cpu, frames);
         }
         s->stats.ticks++;
-        // 0.75 to 1.25 periods, so that the samples do not fall into step with a timer of the app.
+        // The time to the next tick is random (exponential, at most 4 periods): then it says nothing about where in its work
+        // a thread is, also when the thread was woken by this very tick. The period grows so that the ticks stay below 1/20 of a core.
         random ^= random << 13; random ^= random >> 17; random ^= random << 5;
-        next += from_ns(s->period_us * 1000ull * (768 + random % 512) / 1024);
+        uint64_t cost = to_ns(mach_absolute_time() - now);
+        average += ((double)cost - average) / 64;
+        double period = s->period_us * 1000.0; if (average * 20 > period) period = average * 20;
+        double wait = period * -log_uniform(random); if (wait > 4 * period) wait = 4 * period;
+        next = now + from_ns((uint64_t)wait);
         now = mach_absolute_time();
-        if (next < now) { if (to_ns(now - next) > s->stats.late_max_ns) s->stats.late_max_ns = to_ns(now - next); next = now + from_ns(s->period_us * 250ull); }
-        mach_wait_until(next);
+        if (next > now) mach_wait_until(next);
+        uint64_t late = mach_absolute_time() - next;
+        if (to_ns(late) > s->stats.late_max_ns) s->stats.late_max_ns = to_ns(late);
     }
     int running;
     for (int i = 0; i < s->count; i++) { // the last CPU times

@@ -12,15 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15-intel, what: "none all", runs: 4 }
-          - { os: macos-15-intel, what: "native all", runs: 4 }
-          - { os: macos-15-intel, what: "native", runs: 6 }
-          - { os: macos-15-intel, what: "none", runs: 6 }
           - { os: macos-15-intel, what: "others", runs: 1 }
-          - { os: macos-latest, what: "none all", runs: 4 }
-          - { os: macos-latest, what: "native all", runs: 4 }
-          - { os: macos-latest, what: "native", runs: 6 }
-          - { os: macos-latest, what: "none", runs: 6 }
           - { os: macos-latest, what: "others", runs: 1 }
     name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
@@ -38,5 +30,5 @@ jobs:
       - run: |
           set -- ${{ matrix.what }}
           [ -n "${2:-}" ] && export KINDS=$2
-          if [ $1 = others ]; then DOTNET_PerfMapEnabled=1 ./run.sh 200 accuracy; ./run.sh 200 exits; exit; fi
+          if [ $1 = others ]; then DOTNET_PerfMapEnabled=1 ./run.sh 200 accuracy; ./run.sh 200 overhead; exit; fi
           for i in $(seq ${{ matrix.runs }}); do SUDO=sudo ./watch.sh stress 60 $1 300; done
