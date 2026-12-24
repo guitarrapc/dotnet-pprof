@@ -71,9 +71,10 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             case HostSignal.BeforeActualRun:
                 try
                 {
-                    // The benchmark runs in another process, which the OS sampler cannot record: the runtime's sampler,
-                    // its cpu and wall profiles are degraded (RuntimeSampler), and the list of the run says so.
+                    // The benchmark runs in another process, which the OS sampler cannot record: the runtime's sampler.
+                    // Its cpu and wall profiles are degraded (RuntimeSampler), and the list of the run says so.
                     _recording = ProfileRecording.Start(_kinds, parameters.Process.Id, cpuSampler: CpuSampler.Runtime);
+                    _recording.Benchmark = true;
                 }
                 catch (Exception e)
                 {

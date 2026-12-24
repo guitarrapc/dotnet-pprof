@@ -72,36 +72,65 @@ public sealed class QualityTests : IDisposable
     }
 
     /// <summary>The share of a function, the top entry included, can be wrong: the profile must say so, to a reader and to a program.</summary>
-    private static void AssertSaysTheSharesMayBeWrong(PprofOutput output, string kind)
+    private static void AssertSaysTheSharesMayBeWrong(PprofOutput output)
     {
         var quality = output.Quality!;
         Assert.Equal(QualityLevel.Degraded, quality.Level);
         var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
         Assert.True(issue.Degrades);
-        Assert.StartsWith($"APPROXIMATE {kind}: ", issue.Message);
+        Assert.StartsWith("APPROXIMATE cpu: ", issue.Message);
         Assert.Contains("The share of a function, the top entry included, can be far from", issue.Message);
         Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);
     }
 
-    [Fact]
-    public void RuntimeSamplerByChoiceIsDegradedToo()
+    /// <summary>The amounts are the OS's: what is left to say is the sampler's limit with short code, and that does not degrade.</summary>
+    private static void AssertSaysOnlyTheLimit(PprofOutput output, string kind)
+    {
+        var issue = Assert.Single(output.Quality!.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
+        Assert.False(issue.Degrades);
+        Assert.StartsWith($"{kind}: ", issue.Message);
+        Assert.Contains("a function that runs for less than about a millisecond", issue.Message);
+        Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);
+    }
+
+    private PprofOutput RuntimeCpu()
     {
         var path = Path.Combine(_dir, "cpu.pb.gz");
         var session = Pprof.Start(new PprofOptions { Cpu = path, CpuSampler = CpuSampler.Runtime });
         Spin(TimeSpan.FromMilliseconds(300));
-        var output = Assert.Single(session.Stop().Outputs);
+        return Assert.Single(session.Stop().Outputs);
+    }
+
+    [Fact]
+    public void RuntimeSamplerWithTheCpuTimeOfTheOsIsOk()
+    {
+        var output = RuntimeCpu();
 
         var quality = Assert.IsType<RecordingQuality>(output.Quality);
         Assert.Equal(ProfileSource.Runtime, quality.Source);
         Assert.True(quality.Samples > 0);
         Assert.Equal(0, quality.LossRatio); // measured: nothing was dropped
-        // Asked for, so no fallback. What its values cannot be trusted for is the same as after one.
-        Assert.DoesNotContain(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback);
-        AssertSaysTheSharesMayBeWrong(output, "cpu");
+        Assert.DoesNotContain(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback); // asked for, so no fallback
+        Assert.Equal(QualityLevel.Ok, quality.Level);
+        AssertSaysOnlyTheLimit(output, "cpu");
+        Assert.Contains(Comments(output.Path), c => c.StartsWith("dotnet-pprof: CPU time of each thread from the OS"));
     }
 
     [Fact]
-    public void WallFromTheRuntimeSamplerIsDegraded()
+    public void RuntimeSamplerWithoutTheCpuTimeOfTheOsIsDegraded()
+    {
+        ThreadCpuLog.TestUnavailable = true;
+        PprofOutput output;
+        try { output = RuntimeCpu(); }
+        finally { ThreadCpuLog.TestUnavailable = false; }
+
+        Assert.True(output.Quality!.Samples > 0);
+        AssertSaysTheSharesMayBeWrong(output);
+        Assert.Contains("the CPU time that the OS counted for each thread could not be read", output.Quality.Issues.Single(i => i.Kind == QualityIssueKind.RuntimeSampler).Message);
+    }
+
+    [Fact]
+    public void WallFromTheRuntimeSamplerSaysItsLimit()
     {
         var path = Path.Combine(_dir, "wall.pb.gz");
         PerfEventSource.TestMmapErrno = 1; // no OS sampler (Linux): elsewhere the wall profile is the runtime's anyway
@@ -117,17 +146,18 @@ public sealed class QualityTests : IDisposable
         var output = Assert.Single(result.Outputs);
         Assert.True(output.Written, output.Error?.Message);
         Assert.Equal(ProfileSource.Runtime, output.Quality!.Source);
-        AssertSaysTheSharesMayBeWrong(output, "wall");
+        AssertSaysOnlyTheLimit(output, "wall");
     }
 
     [Fact]
     public void BenchmarkListSaysThatItsCpuProfilesAreApproximate()
     {
-        // A benchmark runs in another process: its cpu profile always comes from the runtime's sampler.
+        // A benchmark is made of short functions, which the runtime's sampler places badly whatever the OS counted.
         var diagnoser = new BenchmarkDotNet.PprofDiagnoser([ProfileKind.Cpu]);
         foreach (var benchmark in new[] { "Bench.A", "Bench.B" })
         {
             var recording = ProfileRecording.Start([ProfileKind.Cpu], Environment.ProcessId, cpuSampler: CpuSampler.Runtime);
+            recording.Benchmark = true; // as the diagnoser starts it
             Spin(TimeSpan.FromMilliseconds(100));
             var (profiles, errors) = recording.StopPartial(Stopwatch.GetTimestamp());
             diagnoser.Save(benchmark, _dir, benchmark, profiles, errors);
@@ -141,8 +171,8 @@ public sealed class QualityTests : IDisposable
         Assert.Contains("Bench.B: cpu [DEGRADED (RuntimeSampler), runtime, ", text);
         // The reason once for both, not once per benchmark.
         var reason = Assert.Single(diagnoser.DegradedLines());
-        Assert.StartsWith("2 profiles are degraded (marked above): APPROXIMATE cpu: ", reason);
-        Assert.Contains("The share of a function, the top entry included, can be far from", reason);
+        Assert.StartsWith("2 profiles are degraded (marked above): APPROXIMATE for a benchmark: ", reason);
+        Assert.Contains("a short call into native code (P/Invoke) can show many times its real share", reason);
         Assert.Contains(reason, text);
     }
 
@@ -177,7 +207,7 @@ public sealed class QualityTests : IDisposable
         var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback);
         Assert.True(issue.Degrades);
         Assert.Contains("mmap", issue.Message);
-        AssertSaysTheSharesMayBeWrong(output, "cpu");
+        AssertSaysOnlyTheLimit(output, "cpu"); // the amounts are the OS's CPU time, also after a fallback
         AssertCommentsHaveIssues(output);
         // One line on stderr says so.
         var line = Assert.Single(captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));

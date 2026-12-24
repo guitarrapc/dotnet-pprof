@@ -50,7 +50,7 @@ internal sealed class EventPipeRecording
         _startCost = startCost;
         _copy = new TraceCopy(session.EventStream, file);
         _ownThreads = inProcess ? ProfilerThreads.Ids : []; // another process has other threads, maybe with the same ids
-        if (ThreadCpuLog.Enabled && kinds.Contains(ProfileKind.Cpu)) _cpu = new ThreadCpuLog(pid);
+        if (kinds.Contains(ProfileKind.Cpu)) _cpu = ThreadCpuLog.Start(pid);
     }
 
     /// <summary>
@@ -115,6 +115,12 @@ internal sealed class EventPipeRecording
     /// <summary>Recording only for <see cref="Lines"/>, no profile of its own.</summary>
     public bool LinesOnly => _kinds.Length == 0;
 
+    /// <summary>The recording's window begins now: the CPU time that the threads used before is not the profile's.</summary>
+    public void OpenWindow() => _cpu?.Restart();
+
+    /// <summary>The recording's window ends now: the CPU time that the threads use from here on is not the profile's.</summary>
+    public void CloseWindow() => _cpu?.Stop();
+
     /// <summary>
     /// Stops the session and converts the trace: one profile per requested kind, and the error of each kind whose
     /// conversion failed (it is missing from the profiles; the others are still made). It throws only when the trace
@@ -134,7 +140,7 @@ internal sealed class EventPipeRecording
         {
             var sw = Stopwatch.StartNew();
             var degraded = false;
-            _cpu?.Stop();
+            _cpu?.Stop(); // its last reading, unless CloseWindow took it
             // The file and the session are released however the stop ends: a file left open could not be deleted
             // on Windows, and a session left running keeps the runtime writing events.
             try
@@ -192,7 +198,7 @@ internal sealed class EventPipeRecording
             // One failed conversion must not take the other profiles of the same trace with it.
             foreach (var kind in _kinds)
             {
-                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, kind == ProfileKind.Cpu ? _cpu : null, _ownThreads); }
+                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, kind == ProfileKind.Cpu && counted == window ? _cpu : null, _ownThreads); }
                 catch (Exception e) { errors[kind] = e; }
             }
             var loss = EventPipeLoss.Read(_nettrace, counted);
@@ -231,6 +237,7 @@ internal sealed class EventPipeRecording
     public void Abort()
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
+        _cpu?.Stop();
         try
         {
             try { _session.Stop(); }

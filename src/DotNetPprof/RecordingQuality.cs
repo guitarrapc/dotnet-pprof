@@ -1,3 +1,4 @@
+using System.Globalization;
 namespace DotNetPprof;
 
 /// <summary>Whether a profile's values can be taken as they are.</summary>
@@ -104,22 +105,52 @@ public enum QualityIssueKind
 /// <summary>What a cpu or wall profile from the runtime's SampleProfiler says about itself (<see cref="QualityIssueKind.RuntimeSampler"/>).</summary>
 internal static class RuntimeSamplerNote
 {
-    // What was measured (Linux x64, .NET 10): a P/Invoke of 0.03 % of a benchmark's time showed as 7 %, the idle
-    // finalizer thread (0 ms in /proc) as the top entry of a web app's cpu profile, and 12 busy threads on 4 cores as
-    // 165 s of CPU for 49 s used.
-    private const string Cpu =
-        "APPROXIMATE cpu: sampled by the .NET runtime's SampleProfiler, not by the OS. The share of a function, the top entry included, " +
-        "can be far from the CPU time it used: a call into native code (P/Invoke) can show many times its real share, a thread that only waits " +
-        "can show as busy, and with more busy threads than cores the total is too high. Check a hot spot another way before acting on it " +
-        "(a timer around the code, or the OS sampler: Linux, in the process itself, with perf_event allowed)";
+    // What cannot be corrected, on every OS (measured, .NET 10): of two functions of 0.2 and 0.6 ms called in turn,
+    // the first had 0 to 5 % of its CPU time in the profile; a P/Invoke of 0.03 % of a benchmark's time showed as 7 %.
+    private const string ShortCode =
+        "The runtime stops a thread only at certain points of its code (safe points), so a function that runs for less than about a millisecond " +
+        "at a time can lose its time to its caller or to the code next to it, and a short call into native code (P/Invoke) can show " +
+        "many times its real share. Time such code itself before acting on it (or use the OS sampler: Linux, in the process itself, with perf_event allowed)";
+
+    private const string Corrected =
+        "cpu: where a thread was is sampled by the .NET runtime's SampleProfiler, and how much CPU it used is what the OS counted for the thread. " + ShortCode;
+
+    // What was measured without the OS's CPU time (.NET 10): the idle finalizer thread (0 ms of CPU) as the top entry,
+    // and three times as many busy threads as cores as 1.9 (Windows) to 3.5 (macOS, Linux) times the CPU time used.
+    private const string Uncorrected =
+        "APPROXIMATE cpu: sampled by the .NET runtime's SampleProfiler alone, {0}. " +
+        "The share of a function, the top entry included, can be far from the CPU time it used: a thread that only waits can show as busy, " +
+        "with more busy threads than cores the total is too high, and time in native code is missing. " + ShortCode;
 
     private const string Wall =
-        "APPROXIMATE wall: sampled by the .NET runtime's SampleProfiler, not by the OS. The share of a function, the top entry included, " +
-        "can be far from the time spent in it: a call into native code (P/Invoke) can show several times its real share. " +
-        "Check a hot spot another way before acting on it (a timer around the code, or the OS sampler: Linux, in the process itself, with context switches allowed)";
+        "wall: sampled by the .NET runtime's SampleProfiler. " + ShortCode;
 
-    public static void AddTo(Proto.ProfileBuilder profile, bool wall) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, wall ? Wall : Cpu, degrades: true);
+    private const string Benchmark =
+        "APPROXIMATE for a benchmark: its functions are short, and that is what the .NET runtime's SampleProfiler places badly. " + ShortCode;
+
+    /// <summary>A cpu profile whose amounts are the OS's CPU time: only the limit of the sampler is left to say.</summary>
+    public static void AddCorrected(Proto.ProfileBuilder profile) =>
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected, degrades: false);
+
+    /// <summary>
+    /// A cpu profile whose amounts are the sampler's own count, wholly (<paramref name="share"/> is null: the OS's CPU
+    /// time per thread could not be read) or for that share of its total.
+    /// </summary>
+    public static void AddUncorrected(Proto.ProfileBuilder profile, double? share) =>
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, share is { } s
+            ? string.Create(CultureInfo.InvariantCulture, $"because the OS had no CPU time for the threads of {s * 100:0} % of it (threads that live for a few milliseconds)")
+            : "because the CPU time that the OS counted for each thread could not be read"), degrades: true);
+
+    public static void AddWall(Proto.ProfileBuilder profile) =>
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Wall, degrades: false);
+
+    /// <summary>A cpu or wall profile of a benchmark: degraded whatever else it says, and said once.</summary>
+    public static void AddBenchmark(Proto.ProfileBuilder profile)
+    {
+        var said = profile.Quality?.Issues.Where(i => i.Kind == QualityIssueKind.RuntimeSampler).ToList() ?? [];
+        if (said.Any(i => i.Degrades)) return;
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Benchmark, degrades: true);
+    }
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>

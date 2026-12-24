@@ -40,6 +40,12 @@ internal sealed class ProfileRecording
     private readonly long _start;
     private int _stopped;
 
+    /// <summary>
+    /// The recording is of a BenchmarkDotNet benchmark: its cpu and wall profiles are degraded whatever was measured,
+    /// because a benchmark is made of the short functions that the runtime's sampler places badly.
+    /// </summary>
+    public bool Benchmark { get; set; }
+
     private ProfileRecording(Parts parts, SemaphoreSlim? gate)
     {
         _native = parts.Native;
@@ -54,6 +60,7 @@ internal sealed class ProfileRecording
         _startTime = DateTimeOffset.UtcNow;
         _start = Stopwatch.GetTimestamp();
         _native?.OpenWindow(_start);
+        _eventPipe?.OpenWindow();
     }
 
     /// <summary>What a recording is made of; filled as each part starts, so a failure can stop the started ones.</summary>
@@ -236,6 +243,7 @@ internal sealed class ProfileRecording
     public Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
     {
         var stop = Stopwatch.GetTimestamp();
+        _eventPipe?.CloseWindow();
         return ProfilerThreads.Run("dotnet-pprof stop", () =>
         {
             var (profiles, errors) = StopPartial(stop);
@@ -357,11 +365,14 @@ internal sealed class ProfileRecording
             }
             foreach (var (kind, profile) in eventPipeProfiles)
             {
+                // Not what was asked for, and it can be had: so degraded also where the OS's CPU time makes the amounts
+                // right (RuntimeSampler says what is left). A profile that could only come from this sampler is not.
                 if (kind == ProfileKind.Cpu && _cpuFallback is not null)
                     profile.AddIssue(QualityIssueKind.SamplerFallback, "cpu from the .NET runtime's SampleProfiler, because " + _cpuFallback.TrimEnd('.') +
-                        ". It counts a thread as on CPU while it runs managed code, also while it waits for a core (preempted), and misses native code.", degrades: true);
+                        ". Native code has no frames of its own in it, and short functions can be misplaced.", degrades: true);
                 if (kind == ProfileKind.Wall && _wallFallback is not null)
                     profile.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
+                if (Benchmark && (kind is ProfileKind.Cpu or ProfileKind.Wall)) RuntimeSamplerNote.AddBenchmark(profile);
                 result[kind] = profile;
             }
             if (_aotWall is not null)

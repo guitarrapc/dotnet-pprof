@@ -1,3 +1,4 @@
+using System.Globalization;
 using DotNetPprof.Proto;
 using Microsoft.Diagnostics.Tracing.Etlx;
 
@@ -61,8 +62,8 @@ internal static class ProfileConverter
             .AddComment(wall
                 ? "dotnet-pprof: wall clock, all managed threads incl. waiting ones"
                 : "dotnet-pprof: on-CPU approximation, threads running managed code only");
-        // Whoever asked for this sampler, and why: what the profile cannot be trusted for is the same.
-        RuntimeSamplerNote.AddTo(b, wall);
+        if (wall) RuntimeSamplerNote.AddWall(b);
+        else RuntimeSamplerNote.AddUncorrected(b, null);
 
         // First every sample of every thread, so that each one can be weighted with the real interval.
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack, string State, bool Managed)>>();
@@ -103,9 +104,9 @@ internal static class ProfileConverter
     }
 
     /// <summary>
-    /// PROTOTYPE. The cpu profile with the OS's CPU time: between two readings, each thread's CPU time goes to the
-    /// stacks the runtime sampled there. First to the samples in managed code; what is left to the samples outside it
-    /// (native code under a P/Invoke, or a wait: only the CPU time tells them apart); the rest to one frame.
+    /// The cpu profile with the OS's CPU time: where a thread was comes from the runtime's samples, how much CPU it
+    /// used from <paramref name="cpu"/> (see <see cref="EventPipe.CpuTimeShares"/>). The total is the CPU time of the
+    /// process, also with more busy threads than cores, and a thread that only waits has no time.
     /// </summary>
     private static ProfileBuilder ConvertCpu(TraceLog log, SourceLines lines, RecordingWindow window, int[] ownThreads, EventPipe.ThreadCpuLog cpu)
     {
@@ -114,8 +115,7 @@ internal static class ProfileConverter
             .AddSampleType("samples", "count")
             .AddSampleType("cpu", "nanoseconds")
             .SetPeriod("cpu", "nanoseconds", SampleIntervalNanos)
-            .AddComment("dotnet-pprof: CPU time from the OS per thread, given to the stacks the .NET runtime sampled (PROTOTYPE)");
-        var readings = cpu.Readings;
+            .AddComment($"dotnet-pprof: CPU time of each thread from the OS (read every {EventPipe.ThreadCpuLog.IntervalMs} ms), given to the stacks that the .NET runtime sampled");
         var byThread = new Dictionary<int, List<(long Ticks, long Time, ulong[] Stack, bool Managed)>>();
         var stacks = new StackSet();
         foreach (var ev in log.Events)
@@ -126,74 +126,62 @@ internal static class ProfileConverter
             if (!byThread.TryGetValue(ev.ThreadID, out var list)) byThread[ev.ThreadID] = list = [];
             list.Add((Ticks(ev), (long)(ev.TimeStampRelativeMSec * 1_000_000), stacks.Intern(stack), managed));
         }
-        long samples = 0, osNanos = 0, managedNanos = 0, nativeNanos = 0, unsampledNanos = 0, sampledManaged = 0, stretchedNanos = 0;
-        var noCpu = 0;
-        var sums = new Dictionary<(int Tid, ulong[] Stack), double>();
-        void Add(int tid, ulong[] stack, double nanos)
-        {
-            if (nanos <= 0 || stack.Length == 0) return;
-            sums[(tid, stack)] = sums.GetValueOrDefault((tid, stack)) + nanos;
-        }
-        var unsampled = b.Location("[cpu time without a sample]");
-        // Every thread the OS knows, also one the runtime never sampled.
-        var tids = byThread.Keys.Union(readings.SelectMany(r => r.Nanos.Keys)).Distinct().Where(t => !ownThreads.Contains(t)).ToArray();
-        foreach (var tid in tids)
+        double total = 0, unsampled = 0, uncorrected = 0, samplerNanos = 0;
+        long samples = 0;
+        var sums = new Dictionary<ulong[], double>();
+        var noSample = b.Location("[cpu time without a sample]");
+        // Every thread that the OS knows, also one that the runtime never sampled (its JIT and GC threads).
+        foreach (var tid in byThread.Keys.Union(cpu.Threads.Keys).Where(t => !ownThreads.Contains(t) && t != cpu.ReaderThreadId).Order())
         {
             byThread.TryGetValue(tid, out var list);
             list ??= [];
-            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos);
-            var next = 0;
-            for (var r = 0; r + 1 < readings.Count; r++)
+            cpu.Threads.TryGetValue(tid, out var thread);
+            if (list.Count == 0 && thread?.Name is { } runtimeThread && SamplerThreads.Contains(runtimeThread))
             {
-                var known = readings[r].Nanos.TryGetValue(tid, out var c0) & readings[r + 1].Nanos.TryGetValue(tid, out var c1);
-                var last = r + 2 == readings.Count;
-                var first = next;
-                while (next < list.Count && (last || list[next].Ticks < readings[r + 1].Ticks)) next++;
-                double m = 0, e = 0;
-                for (var i = first; i < next; i++) { if (list[i].Managed) m += weights[i]; else e += weights[i]; }
-                sampledManaged += (long)m;
-                if (!known)
-                {
-                    // A thread that began or ended between the readings: as the runtime's sampler has it.
-                    if (next > first) noCpu++;
-                    for (var i = first; i < next; i++) if (list[i].Managed) { Add(tid, list[i].Stack, weights[i]); managedNanos += weights[i]; }
-                    continue;
-                }
-                double c = Math.Max(0, c1 - c0);
-                osNanos += (long)c;
-                // Managed samples first, then the ones outside managed code; CPU time beyond both (a GC or the JIT on
-                // this thread, where the runtime takes no sample) goes to the same samples in proportion.
-                var fm = m <= 0 ? 0 : Math.Min(1, c / m);
-                var rest = c - m * fm;
-                var fe = e <= 0 ? 0 : Math.Min(1, rest / e);
-                rest -= e * fe;
-                var given = m * fm + e * fe;
-                var up = given > 0 && rest > 0 ? 1 + rest / given : 1;
-                if (up > 1) { stretchedNanos += (long)rest; rest = 0; }
-                for (var i = first; i < next; i++)
-                {
-                    var w = weights[i] * (list[i].Managed ? fm : fe) * up;
-                    Add(tid, list[i].Stack, w);
-                    if (list[i].Managed) managedNanos += (long)w; else nativeNanos += (long)w;
-                }
-                if (rest > 0)
-                {
-                    var name = "?";
-                    try { if (OperatingSystem.IsLinux()) name = File.ReadAllText($"/proc/self/task/{tid}/comm").Trim(); } catch (IOException) { }
-                    Add(tid, [b.Location($"[thread {name}{(list.Count == 0 ? ", never sampled" : "")}]"), unsampled], rest); unsampledNanos += (long)rest;
-                }
+                // The runtime's threads that take and write the samples: the profiler's work, like our own threads.
+                samplerNanos += EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, []).Unsampled;
+                continue;
             }
+            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos);
+            var input = new EventPipe.CpuTimeShares.Sample[list.Count];
+            for (var i = 0; i < input.Length; i++) input[i] = new(list[i].Ticks, weights[i], list[i].Managed);
+            var shares = EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, input);
+            sums.Clear();
+            for (var i = 0; i < input.Length; i++)
+                if (shares.Nanos[i] > 0 && list[i].Stack.Length > 0) sums[list[i].Stack] = sums.GetValueOrDefault(list[i].Stack) + shares.Nanos[i];
+            if (shares.Unsampled > 0)
+            {
+                var name = thread?.Name is { Length: > 0 } n ? n : "?";
+                sums[[b.Location($"[thread {name}{(list.Count == 0 ? ", never sampled" : "")}]"), noSample]] = shares.Unsampled;
+            }
+            foreach (var (stack, nanos) in sums)
+            {
+                var value = (long)Math.Round(nanos);
+                if (value <= 0) continue;
+                b.AddSample(stack, [1, value], [("thread", null, tid)]);
+                total += value;
+            }
+            samples += list.Count;
+            unsampled += shares.Unsampled;
+            uncorrected += shares.Uncorrected;
         }
-        foreach (var ((tid, stack), nanos) in sums)
-        {
-            b.AddSample(stack, [1, (long)Math.Round(nanos)], [("thread", null, tid)]);
-            samples++;
-        }
-        b.Quality!.Samples = byThread.Values.Sum(l => (long)l.Count);
-        b.AddComment($"dotnet-pprof cpu: os={osNanos / 1_000_000}ms sampled_managed={sampledManaged / 1_000_000}ms -> managed={managedNanos / 1_000_000}ms native={nativeNanos / 1_000_000}ms " +
-            $"(stretched {stretchedNanos / 1_000_000}ms) unsampled={unsampledNanos / 1_000_000}ms readings={readings.Count} threads_without_cpu={noCpu}");
+        b.Quality!.Samples = samples;
+        b.AddComment(string.Create(CultureInfo.InvariantCulture,
+            $"dotnet-pprof cpu: {total / 1e6:0} ms of CPU time, {unsampled / 1e6:0} ms of it where the runtime took no sample of the thread (the frame \"[cpu time without a sample]\"), " +
+            $"{samplerNanos / 1e6:0} ms of the runtime's own sampling threads left out, {cpu.Ticks.Count} readings"));
+        // What a recording cannot be corrected for is measured, not assumed from the OS it ran on.
+        if (total > 0 && uncorrected > UncorrectedLimit * total)
+            RuntimeSamplerNote.AddUncorrected(b, uncorrected / total);
+        else
+            RuntimeSamplerNote.AddCorrected(b);
         return b;
     }
+
+    // The names of the runtime's event threads, as the OS has them (Linux cuts a name at 15 characters).
+    private static readonly string[] SamplerThreads = [".NET EventPipe", ".NET SampleProfiler", ".NET SampleProf"];
+
+    /// <summary>The share of a cpu profile that may be the sampler's own count and not the OS's CPU time.</summary>
+    private const double UncorrectedLimit = 0.05;
 
     // Randomized allocation sampling (.NET 10, AllocationSampled): every allocated byte is a trial that succeeds with
     // probability 1/102400, and an object is sampled when one of its bytes succeeds.
