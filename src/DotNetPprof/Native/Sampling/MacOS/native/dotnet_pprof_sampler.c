@@ -13,6 +13,7 @@
 #include "macos_abi.h"
 
 #define EXPORT __attribute__((visibility("default")))
+#define SYS_BSDTHREAD_TERMINATE 361
 #define MAX_FRAMES 1000
 #define STACK_BYTES 16384 // of a stack, copied at once
 #define RING_BYTES (16u << 20)
@@ -39,7 +40,13 @@ typedef struct {
     uint64_t cpu_ns, elapsed_ns, most_threads, unlisted;
 } stats_t;
 
-typedef struct { dpp_port port; int seen, seldom; uint64_t worked, awake, tid, cpu, name[8]; } known_t;
+typedef struct {
+    dpp_port port; int seen, seldom, main;
+    uint64_t worked, awake, tid, cpu, name[8];
+    uint64_t handle;    // what pthread keeps in a register of this thread: a place just above its stack
+    uint64_t low, high; // its stack; 0: not known yet
+    int foreign;        // a stack that pthread did not make: only the kernel may read it
+} known_t;
 
 typedef struct {
     dpp_pthread thread;
@@ -69,41 +76,79 @@ static int look(dpp_port port, dpp_thread_extended_info *info, uint64_t *cpu) {
     return 1;
 }
 
-// Runs while the thread is suspended: see the rule above. The frames go to s->scratch; returns how many, 0 for none.
-__attribute__((noinline)) static uint32_t read_thread(sampler_t *s, dpp_port port, uint32_t *flags, uint64_t *cpu) {
+typedef struct { uint64_t pc, lr, fp, sp, call; } registers_t; // call: the number of the last system call, if it is still there
+
+static int get_registers(dpp_port port, registers_t *r) {
 #if defined(__aarch64__)
     dpp_arm_thread_state64 state;
     uint32_t n = DPP_COUNT(state, uint32_t);
     if (thread_get_state(port, DPP_ARM_THREAD_STATE64, (uint32_t *)&state, &n) != 0) return 0;
-    uint64_t pc = state.pc, fp = state.fp, sp = state.sp;
+    *r = (registers_t){ state.pc, state.lr, state.fp, state.sp, state.x[16] };
 #else
     dpp_x86_thread_state64 state;
     uint32_t n = DPP_COUNT(state, uint32_t);
     if (thread_get_state(port, DPP_X86_THREAD_STATE64, (uint32_t *)&state, &n) != 0) return 0;
-    uint64_t pc = state.rip, fp = state.rbp, sp = state.rsp;
+    *r = (registers_t){ state.rip, 0, state.rbp, state.rsp, state.rax & 0xFFFFFF };
 #endif
+    return 1;
+}
+
+// Where the stack of a thread is. Nothing is suspended here: the kernel's map of the memory has a lock, and a thread
+// that has it can wait long for a core when the machine is crowded.
+static void find_stack(known_t *k) {
+    registers_t r;
+    if (!get_registers(k->port, &r)) return;
+    uint64_t start = r.sp, size = 0;
+    dpp_vm_region_basic_info_64 region; uint32_t n = DPP_COUNT(region, int32_t); dpp_port object = 0;
+    if (mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &n, &object) != 0 ||
+        start > r.sp || !(region.protection & DPP_VM_PROT_READ)) return;
+    k->low = start;
+    k->high = start + size;
+    int own = k->handle > r.sp && k->handle < k->high;
+    if (own) k->high = k->handle & ~7ull;
+    k->foreign = !own && !k->main;
+}
+
+uint64_t g_stage[8]; EXPORT uint64_t *dpp_stages(void) { return g_stage; }
+int g_old; EXPORT int *dpp_old(void) { return &g_old; }
+static uint64_t mark(int stage, uint64_t since) { uint64_t now = mach_absolute_time(), d = to_ns(now - since); if (d > g_stage[stage]) g_stage[stage] = d; return now; }
+
+// Runs while the thread is suspended: see the rule above. The frames go to s->scratch; returns how many, 0 for none.
+__attribute__((noinline)) static uint32_t read_thread(sampler_t *s, known_t *k, uint32_t *flags, uint64_t *cpu) {
+    uint64_t t = mach_absolute_time();
+    registers_t r;
+    if (!get_registers(k->port, &r)) return 0;
+    t = mark(0, t);
     dpp_thread_extended_info info;
-    if (!look(port, &info, cpu)) return 0; // exact now: the thread is off the core
+    if (!look(k->port, &info, cpu)) return 0; // exact now: the thread is off the core
+    t = mark(1, t);
+    if (r.call == SYS_BSDTHREAD_TERMINATE) return 0; // it is ending: the kernel may have taken its stack already
 
     uint32_t count = 0;
-    s->scratch[count++] = strip(pc);
-    uint64_t start = sp, size = 0;
-    dpp_vm_region_basic_info_64 region; uint32_t rn = DPP_COUNT(region, int32_t); dpp_port object = 0;
-    if (mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &rn, &object) == 0 &&
-        start <= sp && (region.protection & DPP_VM_PROT_READ)) {
-        uint64_t end = start + size, low = sp, from = 0, to = 0; // s->stack has what is at [from, to)
+    s->scratch[count++] = strip(r.pc);
+    uint64_t low = r.sp, high = k->high, fp = r.fp, from = 0, to = 0; // s->stack has what is at [from, to)
+    if (g_old) {
+        uint64_t start = r.sp, size = 0;
+        dpp_vm_region_basic_info_64 region; uint32_t n = DPP_COUNT(region, int32_t); dpp_port object = 0;
+        mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &n, &object);
+        t = mark(2, t);
+    }
+    if (r.sp >= k->low && r.sp < high) {
         while (count < MAX_FRAMES) {
             if (fp == 0) break;
-            if (fp < low || (fp & 7) || end - fp < 16 || fp >= end) { *flags |= FLAG_TRUNCATED; break; }
-            if (fp < from || fp + 16 > to) {
-                // The kernel copies it, although the thread is stopped: one that is just ending can still give its stack
-                // back, inside the kernel, and a plain read would then end the app.
-                from = fp - (sp & ~7ull) < STACK_BYTES - 16 ? sp & ~7ull : fp;
-                uint64_t want = end - from < STACK_BYTES ? end - from : STACK_BYTES, got = 0;
-                to = from + want;
-                if (mach_vm_read_overwrite(mach_task_self_, from, want, (uint64_t)(uintptr_t)s->stack, &got) != 0 || got != want) { *flags |= FLAG_TRUNCATED; break; }
+            if (fp < low || (fp & 7) || fp >= high || high - fp < 16) { *flags |= FLAG_TRUNCATED; break; }
+            const uint64_t *at = (const uint64_t *)(uintptr_t)fp;
+            if (k->foreign || g_old) {
+                if (fp < from || fp + 16 > to) {
+                    from = fp - (r.sp & ~7ull) < STACK_BYTES - 16 ? r.sp & ~7ull : fp;
+                    uint64_t want = high - from < STACK_BYTES ? high - from : STACK_BYTES, got = 0;
+                    to = from + want;
+                    uint64_t t2 = mach_absolute_time();
+                    if (mach_vm_read_overwrite(mach_task_self_, from, want, (uint64_t)(uintptr_t)s->stack, &got) != 0 || got != want) { *flags |= FLAG_TRUNCATED; break; }
+                    mark(3, t2);
+                }
+                at = s->stack + (fp - from) / 8;
             }
-            const uint64_t *at = s->stack + (fp - from) / 8;
             uint64_t next = at[0], ret = strip(at[1]);
             if (ret == 0) break; // the first frame of the thread
             s->scratch[count++] = ret;
@@ -111,9 +156,13 @@ __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, dpp_port por
             fp = next;
         }
         if (count == MAX_FRAMES) *flags |= FLAG_TRUNCATED;
-    } else *flags |= FLAG_TRUNCATED;
+    } else { // on another stack, as a signal handler is
+        *flags |= FLAG_TRUNCATED;
+        k->high = 0;
+    }
+    mark(4, t);
 #if defined(__aarch64__)
-    s->scratch[count++] = strip(state.lr);
+    s->scratch[count++] = strip(r.lr);
     *flags |= FLAG_LINK;
 #endif
     return count;
@@ -173,7 +222,7 @@ static void list_threads(sampler_t *s, dpp_port self, int first) {
             s->known = more; s->capacity *= 2;
         }
         known_t *fresh = &s->known[s->count++]; // it keeps the right to the port, so that the name is not used again
-        *fresh = (known_t){ .port = ports[i], .seen = 1, .tid = id.thread_id, .worked = mach_absolute_time() };
+        *fresh = (known_t){ .port = ports[i], .seen = 1, .tid = id.thread_id, .worked = mach_absolute_time(), .handle = id.thread_handle, .main = first && i == 0 };
         dpp_thread_extended_info info; uint64_t cpu;
         if (first && look(ports[i], &info, &cpu)) { // one that begins later counts from 0
             fresh->cpu = cpu;
@@ -218,12 +267,15 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
         if (emit(s, 0, k->tid, now_ns(), before, 0, 0)) k->cpu = before;
         return;
     }
+    if (k->high == 0) find_stack(k);
     uint32_t flags = FLAG_RUNNING; uint64_t cpu = before;
     uint64_t start = mach_absolute_time();
     if (thread_suspend(k->port) != 0) { s->stats.failed++; return; }
     uint64_t stopped = mach_absolute_time();
-    uint32_t frames = read_thread(s, k->port, &flags, &cpu);
+    uint32_t frames = read_thread(s, k, &flags, &cpu);
+    uint64_t t = mach_absolute_time();
     thread_resume(k->port);
+    mark(5, t);
     uint64_t end = mach_absolute_time(), held = to_ns(end - stopped), wait = to_ns(stopped - start);
     s->stats.held_total_ns += held;
     if (held > s->stats.held_max_ns) s->stats.held_max_ns = held;
@@ -248,7 +300,7 @@ static void *run(void *argument) {
     atomic_store(&s->port, self);
     // Real time, as audio threads have it: the thread runs when its time comes, also when every core is busy.
     dpp_time_constraint_policy policy = { (uint32_t)from_ns(s->period_ns), (uint32_t)from_ns(200000), (uint32_t)from_ns(500000), 1 };
-    thread_policy_set(self, DPP_THREAD_TIME_CONSTRAINT_POLICY, (int32_t *)&policy, DPP_COUNT(policy, int32_t));
+    g_stage[6] = 1000 * (uint64_t)thread_policy_set(self, DPP_THREAD_TIME_CONSTRAINT_POLICY, (int32_t *)&policy, DPP_COUNT(policy, int32_t));
 
     uint64_t began = mach_absolute_time(), listed = 0, list_every = LIST_NANOS;
     uint32_t random = (uint32_t)began | 1;
