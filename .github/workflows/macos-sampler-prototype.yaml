@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, macos-15-intel]
-        what: [exit, "stress stress", "stress stress server", "stress stress x old"]
+        what: ["stress stress", "stress stress x 2"]
     name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -72,6 +72,6 @@ jobs:
             exit) limit 300 $app exit 40; DOTNET_gcServer=1 limit 300 $app exit 40 ;;
             stress*) set -- ${{ matrix.what }}
               [ "${3:-}" = server ] && export DOTNET_gcServer=1
-              [ "${4:-}" = old ] && export DPP_OLD=1
+              [ -n "${4:-}" ] && export DPP_MODE=$4
               for i in 1 2 3; do limit 170 $app $2 90; done ;;
           esac

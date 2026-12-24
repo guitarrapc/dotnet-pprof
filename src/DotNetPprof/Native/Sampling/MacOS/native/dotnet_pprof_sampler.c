@@ -109,6 +109,7 @@ static void find_stack(known_t *k) {
     k->foreign = !own && !k->main;
 }
 
+uint64_t g_longest, g_blocked; int g_longest_pri, g_longest_policy; EXPORT uint64_t dpp_longest(void) { uint64_t v = (uint64_t)g_longest_pri | (uint64_t)g_longest_policy << 16 | (g_longest / 1000) << 32; g_longest = 0; return v; }
 uint64_t g_stage[8]; EXPORT uint64_t *dpp_stages(void) { return g_stage; }
 int g_old; EXPORT int *dpp_old(void) { return &g_old; }
 static uint64_t mark(int stage, uint64_t since) { uint64_t now = mach_absolute_time(), d = to_ns(now - since); if (d > g_stage[stage]) g_stage[stage] = d; return now; }
@@ -269,6 +270,8 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     }
     if (k->high == 0) find_stack(k);
     uint32_t flags = FLAG_RUNNING; uint64_t cpu = before;
+    dpp_thread_extended_info mine; uint64_t mine_before = 0, mine_after = 0; // TEMPORARY
+    look(atomic_load(&s->port), &mine, &mine_before);
     uint64_t start = mach_absolute_time();
     if (thread_suspend(k->port) != 0) { s->stats.failed++; return; }
     uint64_t stopped = mach_absolute_time();
@@ -278,6 +281,11 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     mark(5, t);
     uint64_t end = mach_absolute_time(), held = to_ns(end - stopped), wait = to_ns(stopped - start);
     s->stats.held_total_ns += held;
+    look(atomic_load(&s->port), &mine, &mine_after);
+    if (200 - (uint64_t)mine.curpri > g_stage[6]) g_stage[6] = 200 - (uint64_t)mine.curpri;
+    if (held > g_longest) { g_longest = held; g_stage[7] = mine_after - mine_before; g_longest_pri = mine.curpri; g_longest_policy = mine.policy; }
+    // A short real wait now and then: a real-time thread that computes for long without one loses its priority.
+    if (g_old == 2 && to_ns(end - g_blocked) > 1000000) { mach_wait_until(end + from_ns(20000)); g_blocked = mach_absolute_time(); }
     if (held > s->stats.held_max_ns) s->stats.held_max_ns = held;
     if (wait > s->stats.wait_max_ns) s->stats.wait_max_ns = wait;
     if (frames == 0) { s->stats.failed++; return; }
@@ -300,7 +308,7 @@ static void *run(void *argument) {
     atomic_store(&s->port, self);
     // Real time, as audio threads have it: the thread runs when its time comes, also when every core is busy.
     dpp_time_constraint_policy policy = { (uint32_t)from_ns(s->period_ns), (uint32_t)from_ns(200000), (uint32_t)from_ns(500000), 1 };
-    g_stage[6] = 1000 * (uint64_t)thread_policy_set(self, DPP_THREAD_TIME_CONSTRAINT_POLICY, (int32_t *)&policy, DPP_COUNT(policy, int32_t));
+    thread_policy_set(self, DPP_THREAD_TIME_CONSTRAINT_POLICY, (int32_t *)&policy, DPP_COUNT(policy, int32_t));
 
     uint64_t began = mach_absolute_time(), listed = 0, list_every = LIST_NANOS;
     uint32_t random = (uint32_t)began | 1;

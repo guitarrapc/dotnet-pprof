@@ -536,13 +536,15 @@ static unsafe partial class Diagnostics // TEMPORARY
 {
     [LibraryImport("dotnet_pprof_sampler")] private static partial ulong* dpp_stages();
     [LibraryImport("dotnet_pprof_sampler")] private static partial int* dpp_old();
+    [LibraryImport("dotnet_pprof_sampler")] private static partial ulong dpp_longest();
     public static string Text()
     {
         if (!OperatingSystem.IsMacOS()) return "";
-        *dpp_old() = Environment.GetEnvironmentVariable("DPP_OLD") == "1" ? 1 : 0;
+        *dpp_old() = int.Parse(Environment.GetEnvironmentVariable("DPP_MODE") ?? "0");
+        var longest = dpp_longest();
         var p = dpp_stages();
-        var text = $"longest us: registers {p[0] / 1000}, cpu time {p[1] / 1000}, region {p[2] / 1000}, kernel copy {p[3] / 1000}, stack in all {p[4] / 1000}, resume {p[5] / 1000}, policy {p[6] / 1000}";
-        for (var i = 0; i < 6; i++) p[i] = 0;
+        var text = $"longest us: registers {p[0] / 1000}, cpu time {p[1] / 1000}, region {p[2] / 1000}, kernel copy {p[3] / 1000}, stack in all {p[4] / 1000}, resume {p[5] / 1000}; lowest priority {200 - (long)p[6]}; the longest hold: {longest >> 32} us with {p[7] / 1000} us of the sampler's CPU, priority {longest & 0xFFFF}, policy {(longest >> 16) & 0xFFFF}";
+        for (var i = 0; i < 8; i++) p[i] = 0;
         return text;
     }
 }
