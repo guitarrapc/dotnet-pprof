@@ -49,7 +49,8 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
     private readonly ProfileKind[] _kinds = kinds.Count == 0 ? [ProfileKind.Cpu] : kinds.Distinct().ToArray();
     private readonly List<(string Benchmark, ProfileKind Kind, string Path, RecordingQuality? Quality)> _written = [];
     private readonly List<string> _errors = [];
-    private readonly List<string> _degraded = [];
+    // What degrades the profiles, and the profiles each message is about: the same one for every benchmark is said once.
+    private readonly List<(string Message, List<string> Profiles)> _degraded = [];
     private ProfileRecording? _recording;
 
     public IEnumerable<string> Ids => ["PprofDiagnoser"];
@@ -70,9 +71,10 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             case HostSignal.BeforeActualRun:
                 try
                 {
-                    // The benchmark runs in another process, which the OS sampler cannot record: the runtime's sampler,
-                    // by choice and not as a fallback (its profile says it is an approximation).
+                    // The benchmark runs in another process, which the OS sampler cannot record: the runtime's sampler.
+                    // Its cpu and wall profiles are degraded (RuntimeSampler), and the list of the run says so.
                     _recording = ProfileRecording.Start(_kinds, parameters.Process.Id, cpuSampler: CpuSampler.Runtime);
+                    _recording.Benchmark = true;
                 }
                 catch (Exception e)
                 {
@@ -152,8 +154,12 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             }
             _written.Add((benchmark, kind, path, profile.Quality));
             if (profile.Quality is { Level: QualityLevel.Degraded } quality)
-                _degraded.Add($"{benchmark}: the {label} profile is degraded: " +
-                    string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
+            {
+                var message = string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message));
+                var same = _degraded.Find(d => d.Message == message);
+                if (same.Profiles is null) _degraded.Add(same = (message, []));
+                same.Profiles.Add($"{benchmark}: {label}");
+            }
         }
     }
 
@@ -170,11 +176,15 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             if (quality is { Level: QualityLevel.Degraded }) logger.WriteLineHint(line);
             else logger.WriteLineInfo(line);
         }
-        foreach (var degraded in _degraded)
-            logger.WriteLineHint(degraded);
+        foreach (var line in DegradedLines())
+            logger.WriteLineHint(line);
         foreach (var error in _errors)
             logger.WriteLineError(error);
     }
+
+    /// <summary>Why profiles are degraded: each reason once, with the profiles it is about.</summary>
+    internal IEnumerable<string> DegradedLines() => _degraded.Select(d =>
+        (d.Profiles.Count == 1 ? $"{d.Profiles[0]}: degraded: " : $"{d.Profiles.Count} profiles are degraded (marked above): ") + d.Message);
 
     // The file name of each benchmark of this run, unique within the run (see BenchmarkFileNames).
     private readonly Dictionary<BenchmarkCase, string> _names = [];

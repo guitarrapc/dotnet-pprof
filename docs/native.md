@@ -5,7 +5,7 @@ The API is the same under JIT and NativeAOT: `Pprof.Start`, `MapPprof` and `/deb
 | | cpu | wall | block | allocs, mutex, heap |
 |---|---|---|---|---|
 | JIT (Linux) | the OS (Linux perf_event), names from the runtime's jitdump, source lines from the JIT's events | the OS (on-CPU samples + context switches); EventPipe where switches are refused | the OS (perf_event context switches) | EventPipe |
-| JIT where perf_event cannot run (Windows, macOS, perf_event refused, another process) | the runtime (EventPipe SampleProfiler), marked `APPROXIMATE` in the profile's comments | EventPipe | not available | EventPipe |
+| JIT where perf_event cannot run (Windows, macOS, perf_event refused, another process) | the stacks from the runtime (EventPipe SampleProfiler), the amounts from the CPU time that the OS counted for each thread | EventPipe | not available | EventPipe |
 | NativeAOT (Linux) | the OS (Linux perf_event), names from ELF symbols, source lines from DWARF | the OS; where switches are refused, the SampleProfiler, read without TraceEvent, names from ELF symbols | the OS | **not available**: refused at the start with `ProfilerUnavailableException` (503 on the endpoints) |
 
 Why allocs, mutex and heap are not available under NativeAOT: in .NET 10 the AOT runtime records allocation and contention events without call stacks (its `EventPipeEnableStackwalk` setting is off, and turning it on crashed the process at the start of a session in our test), and the type name of an allocation is `NULL`. A profile without stacks would only be a total.
@@ -14,7 +14,7 @@ The wall profile comes from the OS where it can: on-CPU samples of the task cloc
 
 The SampleProfiler fallback of an AOT app needs EventPipe in the binary: the DotNetPprof package sets `<EventSourceSupport>true</EventSourceSupport>` for projects with `PublishAot` unless the project sets it. That adds about 2.5 MB to the binary.
 
-The CPU profile comes from the OS wherever it can (`CpuSampler.Auto`, the default) because that is the real CPU time. The runtime's SampleProfiler counts a thread as on CPU while it runs managed code, also while it waits for a core: with more busy threads than cores it shows more CPU than the threads used. Where the OS sampler cannot run, the profile falls back to it and says so (`go tool pprof -comments cpu.pb.gz` shows `APPROXIMATE cpu: ... because <reason>`). `CpuSampler.Runtime` picks the runtime's sampler on purpose, `CpuSampler.Os` fails instead of falling back.
+The CPU profile comes from the OS wherever it can (`CpuSampler.Auto`, the default) because that is the real CPU time of all code. The runtime's SampleProfiler alone cannot say how much CPU a thread used: it counts a thread as on CPU while it runs managed code, also while it waits for a core or for a signal, and not while it is in native code. So where the OS sampler cannot run, dotnet-pprof reads the CPU time that the OS counted for each thread about every 20 ms (Linux `/proc/<pid>/task/<tid>/schedstat`, Windows `QueryThreadCycleTime`, macOS `proc_pidinfo`) and gives it to the stacks that the runtime sampled of that thread in between: first to the samples in managed code, what is left to the samples outside it (native code under a P/Invoke; the runtime's own waits, such as a thread-pool thread waiting for work, get none), and CPU time of threads that the runtime never samples (its JIT and GC threads) to the frame `[cpu time without a sample]` under `[thread <name>, never sampled]`. The total is the CPU time of the process, without the profiler's own threads and the runtime's sampling threads. What this cannot repair is where the runtime takes its samples: it stops a thread only at certain points of its code (safe points), so a function that runs for less than about a millisecond at a time can lose its time to its caller or to the code next to it, and a short call into native code (P/Invoke) can show many times its real share. Such a profile is `Ok`, which here means: the total and the time of each thread are the OS's, and a function that runs for a long time at a stretch has its time; the share of a function made of short pieces is approximate ([measured](#accuracy)). It says that in its comments (`RuntimeSampler`: `The share of a function is APPROXIMATE: ...`), and the HTTP header and BenchmarkDotNet's list name that note next to the `ok`. It is `Degraded`, with `APPROXIMATE cpu: ...`, when the recording itself shows that it could not be corrected: the CPU time could not be read for more than 5 % of it (an OS without a way that we know, or many threads that live for a few milliseconds); more than 10 % of the CPU time of sampled threads has no sample near it; or the CPU time could be read less than every 40 ms on average (reading it is slow with many threads and on macOS: there work in 1.5 ms pieces between waits was at 0.44 to 0.94 of its CPU time, and a native call that blocks at 13 to 27 % of the profile). Threads that waited for cores are not a degradation of their own: the profile says so in the same comment when more than 10 % of the CPU time was used by threads that got less than half of the time their samples stand for (the runtime then finds a thread where it can stop it more often than where it computes), but how much that is did not tell right profiles from wrong ones when measured. A profile is also `Degraded` for a BenchmarkDotNet benchmark (short functions are what a benchmark is made of), and after a fallback from the OS sampler, with the reason and its fix. `CpuSampler.Runtime` picks the runtime's sampler on purpose; `CpuSampler.Os` fails instead of falling back.
 
 The OS sampler also covers what the runtime's sampler cannot:
 
@@ -189,12 +189,28 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 
 ## Accuracy
 
-`samples/ProfileCheck` runs threads with a known workload (spin 1000 ms, spin 500 ms, sleep 1000 ms, hold a lock 600 ms, wait for it) and writes what the kernel says each thread used (`/proc/thread-self/stat`) next to the profiles; `scripts/smoke.sh` checks that each profile is within 15% of it, and that without perf_event (a seccomp filter) the JIT cpu profile falls back and says it is approximate. On a 4-vCPU Linux VM (.NET 10):
+`samples/ProfileCheck` runs threads with a known workload (spin 1000 ms, spin 500 ms, sleep 1000 ms, hold a lock 600 ms, wait for it) and writes what the kernel says each thread used (`/proc/thread-self/stat`) next to the profiles; `scripts/smoke.sh` checks that each profile is within 15% of it, and that without perf_event (a seccomp filter) the JIT cpu profile falls back, says so, and is within the same 15% (a sleeping thread: below 20 ms). On a 4-vCPU Linux VM (.NET 10):
 
 | | cpu (vs kernel user time) | wall (vs elapsed) | block (vs elapsed) |
 |---|---|---|---|
 | NativeAOT | spin 972 / 960 ms, lock holder 592 / 570 ms | sleep 996.9 / 1000, lock waiter 595.9 / 596 | sleep 1000.1 / 1000, lock waiter 595.9 / 596 |
 | JIT | spin 867 / 890 ms, lock holder 528 / 520 ms | sleep 999.3 / 1001, lock waiter 599.2 / 601 | sleep 1000.1 / 1001, lock waiter 598.8 / 601 |
-| JIT, `CpuSampler.Runtime` | spin 1000 / 890 ms (counts the time it waited for a core) | | |
+| JIT without perf_event (the runtime's stacks, the OS's CPU time per thread) | spin 872 / 850 ms, lock holder 474 / 470 ms | | |
+
+What the cpu profile of the runtime's sampler (with the OS's CPU time per thread) gives per function, as profile / the function's own CPU time from the thread's CPU clock (`scripts/sampler-check.sh runtime`, .NET 10; Linux on GitHub runners with 4 cores, Windows on a runner and on a 16-core desktop PC, macOS on an Apple M4 with 10 cores):
+
+| workload | Linux | Windows | macOS (arm64) |
+|---|---|---|---|
+| one thread, 8 functions of 0.2 to 0.4 s each | 1.00 | 0.96 to 1.02 | 0.95 to 1.02 |
+| as many busy threads as cores, functions of 0.3 to 0.5 s | 0.94 to 1.01 | 0.94 to 1.14 | 0.99 to 1.01 |
+| one busy thread among waiting ones | 1.00, the waiting ones 0 | 0.98 to 1.02, the waiting ones 0 | 1.00, the waiting ones 0 |
+| 1.5 ms pieces between waits of 20 ms | 0.93 to 1.01 | 0.64 to 1.10 | 0.87 to 0.98 (on a GitHub runner, which reads the CPU time only every 50 to 60 ms: 0.44 to 0.94, `Degraded`) |
+| a web API under light load, 1 to 2 ms per function | | 0.56 to 1.08 | |
+| async methods of 0.6 to 1.7 ms on the thread pool | | 0.30 to 1.32 | |
+| three times as many busy threads as cores, 1.5 ms pieces | 0.73 to 1.01 | 0.74 to 3.14 | 0.87 to 1.18 |
+| two functions of 0.2 and 0.6 ms called in turn | 0.20 and 0.98 | 0.06 and 0.97 | 0.00 and 1.13 to 1.20 |
+| a native call that blocks for 3 ms between work (CPU time: under 1 %) | 2 % of the profile | 2 to 5 % | 8 to 13 % (runner: 13 to 27 %) |
+
+The first three rows are what `Ok` stands for, and `scripts/smoke.sh` fails on every OS when a profile that says `Ok` has one of those functions outside 0.75 to 1.3. The rows below them are why the profile says that the share of a function is approximate. The OS sampler on Linux has the same workloads within 3 %.
 
 The runtime's SampleProfiler fires every ~1.2–1.4 ms, not every 1 ms; each sample is weighted by the time to the thread's next sample, so wall time adds up.

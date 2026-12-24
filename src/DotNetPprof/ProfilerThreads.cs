@@ -57,7 +57,14 @@ internal static partial class ProfilerThreads
             try { done.SetResult(work()); }
             catch (Exception e) { done.SetException(e); }
         }
-        try { new Thread(Work) { IsBackground = true, Name = name }.UnsafeStart(); }
+        // The thread is the profiler's own; the caller's, which does the work where there is no thread, is not.
+        void OwnThread()
+        {
+            var id = AddCurrent();
+            try { Work(); }
+            finally { Remove(id); }
+        }
+        try { new Thread(OwnThread) { IsBackground = true, Name = name }.UnsafeStart(); }
         catch (OutOfMemoryException) { Work(); } // what the runtime throws at a limit of threads (ulimit -u, a container's pids)
         return done.Task;
     }

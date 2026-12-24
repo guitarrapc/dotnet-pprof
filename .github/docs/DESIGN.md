@@ -44,7 +44,7 @@ For timing data, prefer the OS over the runtime. Any loss of accuracy is a regre
 
 If dotnet-pprof cannot produce accurate data, it rejects the request or fails the recording. It explains why and how to resolve the problem. It never writes a profile that looks accurate but contains incorrect values.
 
-When dotnet-pprof switches to a less accurate source, it explains why in a profile comment (`APPROXIMATE cpu: ... because <reason>`). If dotnet-pprof cannot attribute a known portion of a value, it preserves that portion in a separate frame. Frames such as `[kernel, not sampled]` and `[truncated]` keep totals accurate.
+When a source cannot measure something, dotnet-pprof takes it from one that can (the runtime's sampler knows where a thread was, the OS how much CPU it used) and says in the profile's comments what is still not exact. A profile is marked degraded for what was measured in that recording, such as CPU time that could not be read, or only seldom (`APPROXIMATE cpu: ...`), or for a fallback that the user can undo, with the reason; not for the OS it ran on. If dotnet-pprof cannot attribute a known portion of a value, it preserves that portion in a separate frame. Frames such as `[kernel, not sampled]` and `[truncated]` keep totals accurate.
 
 ### 5. Keep overhead low (DP-LOW-OVERHEAD)
 
@@ -111,7 +111,7 @@ GoのpprofのAPIの形に合わせ、Goのツールを知っている人が新�
 
 正しいデータを出せないとき、dotnet-pprofは理由と対処を示して拒否するか失敗します。正しく見えて正しくないプロファイルは書きません。
 
-精度の低い出どころにフォールバックしたときは、プロファイルのコメントに書きます（`APPROXIMATE cpu: ... because <reason>`）。値の一部が、量はわかるが割り当て先がわからないときは、捨てずに独立したフレームとして示し（`[kernel, not sampled]`、`[truncated]`）、合計を正しく保ちます。
+ある出どころで測れないものは、測れる出どころから取ります（スレッドがどこにいたかは .NET ランタイムのサンプラー、CPU をどれだけ使ったかは OS）。それでも正確でない点はプロファイルのコメントに書きます。劣化の印は、その記録で実際に測れなかったもの（CPU 時間が読めなかった、まばらにしか読めなかった、など。`APPROXIMATE cpu: ...`）と、利用者が解消できるフォールバック（理由つき）に付け、動かした OS だけを理由には付けません。値の一部が、量はわかるが割り当て先がわからないときは、捨てずに独立したフレームとして示し（`[kernel, not sampled]`、`[truncated]`）、合計を正しく保ちます。
 
 ### 5. オーバーヘッドを低く保つ（DP-LOW-OVERHEAD）
 
