@@ -31,7 +31,7 @@ internal static unsafe partial class WindowsInterop
     [LibraryImport("kernel32")] public static partial nint LocalFree(nint memory);
     [LibraryImport("kernel32", SetLastError = true)] public static partial void* VirtualAlloc(void* address, nuint size, uint type, uint protect);
     [LibraryImport("kernel32")] public static partial int VirtualFree(void* address, nuint size, uint type);
-    [LibraryImport("kernel32")] public static partial int ReadProcessMemory(nint process, ulong address, void* buffer, nuint size, nuint* read);
+    [LibraryImport("kernel32", SetLastError = true)] public static partial int ReadProcessMemory(nint process, ulong address, void* buffer, nuint size, nuint* read);
     [LibraryImport("kernel32")] public static partial nuint VirtualQuery(void* address, MemoryInformation* info, nuint size);
 
     [LibraryImport("kernel32")] public static partial int PssCaptureSnapshot(nint process, uint flags, uint contextFlags, out nint snapshot);
