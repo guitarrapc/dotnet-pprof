@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [mem 1, mem 1b, mem 1c, mem 1d, mem 1e, mem 1f, mem none, mem noneb]
+        run: [mem 1, mem 1 b, mem 1 c, mem 1 d, mem 1 e, mem 1 f, mem none, mem none b]
         options: [0, 1]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -33,7 +33,7 @@ jobs:
           fi
           if [[ "$run" == mem* ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
-            arg=${run#mem }; arg=${arg%[b-f]}
+            set -- $run; arg=$2
             timeout -k 5 1000 ./out/SamplerStress.exe stress 840 $arg | grep -E "memory after|^ok|FROZEN|DIAGNOSE"; exit
           fi
           if [[ "$run" == walk* ]]; then
