@@ -70,6 +70,8 @@ internal struct SamplerStatistics
 {
     public ulong Ticks, Samples, Lost, Failed, Skipped;
     /// <summary>How long threads were suspended, together and at most.</summary>
-    public ulong WindowTotalNanos, WindowMaxNanos;
+    public ulong HeldTotalNanos, HeldMaxNanos;
+    /// <summary>How long it took a thread to stop, at most: one that is ready to run needs a core for it first.</summary>
+    public ulong WaitMaxNanos;
     public ulong CpuNanos, ElapsedNanos, MostThreads, Unlisted;
 }

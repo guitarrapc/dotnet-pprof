@@ -32,7 +32,8 @@ typedef struct { uint32_t bytes, flags; uint64_t tid, time, cpu; uint64_t frames
 // Read by the managed side after the stop (MacInterop.SamplerStatistics).
 typedef struct {
     uint64_t ticks, samples, lost, failed, skipped;
-    uint64_t window_total_ns, window_max_ns; // how long a thread was suspended
+    uint64_t held_total_ns, held_max_ns; // how long a thread was suspended
+    uint64_t wait_max_ns; // how long it took a thread to stop: one that is ready to run needs a core for it first
     uint64_t cpu_ns, elapsed_ns, most_threads, unlisted;
 } stats_t;
 
@@ -211,11 +212,13 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     uint32_t flags = FLAG_RUNNING; uint64_t cpu = before;
     uint64_t start = mach_absolute_time();
     if (thread_suspend(k->port) != 0) { s->stats.failed++; return; }
+    uint64_t stopped = mach_absolute_time();
     uint32_t frames = read_thread(s, k->port, &flags, &cpu);
     thread_resume(k->port);
-    uint64_t end = mach_absolute_time(), window = to_ns(end - start);
-    s->stats.window_total_ns += window;
-    if (window > s->stats.window_max_ns) s->stats.window_max_ns = window;
+    uint64_t end = mach_absolute_time(), held = to_ns(end - stopped), wait = to_ns(stopped - start);
+    s->stats.held_total_ns += held;
+    if (held > s->stats.held_max_ns) s->stats.held_max_ns = held;
+    if (wait > s->stats.wait_max_ns) s->stats.wait_max_ns = wait;
     if (frames == 0) { s->stats.failed++; return; }
     // This very tick woke it: not a sample. The kernel lets timers of the app fire together with ours, so these are many,
     // always at the start of their work. Nor one that was woken and has not run yet: its stack is that of the wait. (Its
