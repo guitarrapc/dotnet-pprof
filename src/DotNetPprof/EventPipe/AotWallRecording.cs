@@ -151,6 +151,7 @@ internal sealed class AotWallRecording
         var b = NativeProfileConverter.Convert(samples, _symbolizer, "wall",
             "dotnet-pprof: wall clock, all managed threads incl. waiting ones (NativeAOT SampleProfiler, names from ELF symbols)",
             source: ProfileSource.Runtime);
+        RuntimeSamplerNote.AddWall(b);
         EventPipeLoss.Of(reader).AddTo(b, ProfileKind.Wall);
         b.AddComment($"dotnet-pprof nettrace: {_trace.Length / 1024}KB events={reader.EventCount}");
         return b;
