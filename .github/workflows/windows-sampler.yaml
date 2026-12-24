@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["1", "1 A=1", "check", "check A=1"]
+        run: ["1 NOGC=1", "1 NOGC=1 A=1", "none NOGC=1", "runtime NOGC=1", "overhead 4", "overhead 12", "overhead 40"]
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
@@ -24,6 +24,10 @@ jobs:
           cache: false
       - shell: bash
         run: |
+          if [[ "$run" == overhead* ]]; then
+            dotnet build benchmarks/Overhead -c Release -p:PublishAot=false --nologo -v q -o ovh
+            for i in 1 2 3; do dotnet ovh/Overhead.dll --seconds 3 --runs 5 --threads ${run#* } --scenario "cpu,cpu(runtime)"; done; exit
+          fi
           dotnet build samples/SamplerStress -c Release --nologo -v q -o out
           run="${{ matrix.run }}"
           if [[ "$run" == check* ]]; then ./scripts/sampler-check.sh os; exit; fi

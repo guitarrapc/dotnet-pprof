@@ -13,7 +13,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
 //   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them:
 //                                    exit code 3 when more than 0.5 % have a wrong caller or 2 % stop too early
-//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, for comparison]
+//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, or "none", for comparison]
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
@@ -250,9 +250,9 @@ static unsafe partial class Stress
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
         var cores = Environment.ProcessorCount;
         Add("allocate", cores, Allocate);
-        Add("gc0", 1, () => GC.Collect(0));
-        Add("gc2", 1, () => { GC.Collect(2, GCCollectionMode.Forced, blocking: true); Thread.Sleep(5); });
-        Add("gcBackground", 1, () => { GC.Collect(2, GCCollectionMode.Optimized, blocking: false); Thread.Sleep(3); });
+        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gc0", 1, () => GC.Collect(0));
+        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gc2", 1, () => { GC.Collect(2, GCCollectionMode.Forced, blocking: true); Thread.Sleep(5); });
+        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gcBackground", 1, () => { GC.Collect(2, GCCollectionMode.Optimized, blocking: false); Thread.Sleep(3); });
         Add("exception", 2, Throw);
         Add("jit", 2, Jit);
         Add("assembly", 1, LoadAssembly);
@@ -283,6 +283,13 @@ static unsafe partial class Stress
             if (native)
             {
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
+                if (sampler == "none")
+                {
+                    if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
+                    frozen = Check(workers);
+                    recordings++;
+                    continue;
+                }
                 if (sampler == "runtime")
                 {
                     using (DotNetPprof.Pprof.Start(new() { Cpu = Path.Combine(Path.GetTempPath(), $"stress-{Environment.ProcessId}.pb.gz"), CpuSampler = DotNetPprof.CpuSampler.Runtime }))
