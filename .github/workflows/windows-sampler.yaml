@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [check, check b, check c, mem 1]
+        run: [check, check b, phase]
         options: [0]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -48,4 +48,5 @@ jobs:
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
             for a in "sleep" "event" "idle" "sleep busy"; do timeout -k 5 120 ./out/SamplerStress.exe phase 40 $a; done; exit
           fi
-          for i in 1 2 3 4; do ./scripts/sampler-check.sh os wakes,busy,bursts,blocking,leaves,parallel; done
+          sed -i 's/ | cut -c1-110//' scripts/sampler-check.sh
+          for i in 1 2 3 4; do ./scripts/sampler-check.sh os wakes,busy,bursts,blocking,leaves,parallel | grep -oE "^== .*|^[A-Z][A-Za-z]+ +[0-9]+ +[0-9]+ +[0-9.]+|^[a-z]+: (Ok|Degraded)|StartsAtClockTicks: [0-9]+ %"; done

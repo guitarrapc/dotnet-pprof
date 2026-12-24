@@ -689,6 +689,7 @@ static unsafe class Phase
             }
         }
         NativeSampler statistics;
+        string? note;
         var cpu = Environment.CpuUsage.TotalTime;
         using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Look })
         {
@@ -696,7 +697,7 @@ static unsafe class Phase
             source.OpenWindow(Stopwatch.GetTimestamp());
             Thread.Sleep(seconds * 1000);
             source.CloseWindow(Stopwatch.GetTimestamp());
-            source.Stop();
+            note = source.Stop().Notes.Find(n => n.Kind == DotNetPprof.QualityIssueKind.StartsAtClockTicks)?.Message;
             statistics = source.Statistics;
         }
         cpu = Environment.CpuUsage.TotalTime - cpu;
@@ -711,6 +712,7 @@ static unsafe class Phase
             Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
         double Part(int from, int to) => bins.Skip(from / BinMicros).Take((to - from) / BinMicros).Sum() / (double)((to - from) / BinMicros) / mean;
         Console.WriteLine($"by parts: 100 to 500 us {Part(100, 500):0.00}, 500 to 1000 us {Part(500, 1000):0.00}, 1000 to 1500 us {Part(1000, 1500):0.00}");
+        Console.WriteLine($"note: {(note is null ? "none" : note[..note.IndexOf('(')])}");
         return 0;
     }
 }
