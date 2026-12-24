@@ -111,7 +111,8 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             var held = s.Samples + s.Skipped == 0 ? 0 : s.HeldTotalNanos / 1e3 / (s.Samples + s.Skipped);
             return string.Create(CultureInfo.InvariantCulture,
                 $"dotnet-pprof: on-CPU, sampled by the OS (macOS): the threads that are on a CPU were looked at every {every:0.0} ms on average " +
-                $"(1 ms, more with many threads) and stopped for {held:0} microseconds on average, {s.HeldMaxNanos / 1e3:0} at most; ") +
+                $"(1 ms, more with many threads) and stopped for {held:0} microseconds on average, {s.HeldMaxNanos / 1e3:0} at most" +
+                $"{(s.Rescued == 0 ? "" : $" ({s.Rescued} resumed by the watching thread, as the loop itself stood still)")}; ") +
                 "CPU time of each thread from the kernel, user and kernel mode; stacks by frame pointers";
         }
     }

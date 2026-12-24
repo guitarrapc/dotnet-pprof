@@ -45,6 +45,7 @@ typedef struct {
     uint64_t held_total_ns, held_max_ns; // how long a thread was suspended
     uint64_t wait_max_ns; // how long it took a thread to stop: one that is ready to run needs a core for it first
     uint64_t cpu_ns, elapsed_ns, most_threads, unlisted;
+    uint64_t watcher_cpu_ns; // of cpu_ns, what the watching thread used
     uint64_t rescued; // threads that the watching thread resumed, because the loop was stopped while it held them
 } stats_t;
 
@@ -386,6 +387,7 @@ static void *run(void *argument) {
         mach_port_deallocate(mach_task_self_, k->port);
     }
     s->stats.cpu_ns = dpp_sampler_cpu(s);
+    if (look(atomic_load(&s->watcher_port), &info, &cpu)) s->stats.watcher_cpu_ns = cpu;
     s->stats.elapsed_ns = to_ns(mach_absolute_time() - began);
     return 0;
 }

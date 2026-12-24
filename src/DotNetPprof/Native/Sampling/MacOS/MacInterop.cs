@@ -74,6 +74,8 @@ internal struct SamplerStatistics
     /// <summary>How long it took a thread to stop, at most: one that is ready to run needs a core for it first.</summary>
     public ulong WaitMaxNanos;
     public ulong CpuNanos, ElapsedNanos, MostThreads, Unlisted;
+    /// <summary>Of <see cref="CpuNanos"/>, what the watching thread used.</summary>
+    public ulong WatcherCpuNanos;
     /// <summary>Threads that the watching thread resumed, because the loop itself was stopped while it held them.</summary>
     public ulong Rescued;
 }
