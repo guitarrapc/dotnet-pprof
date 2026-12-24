@@ -110,6 +110,8 @@ public partial class MacSamplerTests
             source.CloseWindow(Stopwatch.GetTimestamp());
             set = source.Stop();
             Assert.Equal(0UL, source.Statistics.Lost);
+            // Every 10 ms at the very least, and what a loaded machine adds: a long function must not go without samples.
+            Assert.True(source.Statistics.Ticks > 40, $"{source.Statistics.Ticks} looks at the threads in a second");
         }
         _stop = true;
         burns.Join();

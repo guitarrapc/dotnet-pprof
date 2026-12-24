@@ -17,6 +17,7 @@
 #define STACK_BYTES 16384 // of a stack, copied at once
 #define RING_BYTES (16u << 20)
 #define LIST_NANOS 10000000 // between two lists of the threads, up to 5 times this when a list takes long
+#define MAX_PERIOD_NANOS 10000000 // between two ticks on average, whatever they cost: with fewer, long functions get lost
 #define QUIET_NANOS 200000000 // a thread that waits for longer is looked at seldom
 #define AWAKE_NANOS 20000000 // a thread that is looked at seldom and has worked for so long is looked at in every tick again
 
@@ -275,10 +276,14 @@ static void *run(void *argument) {
         // a thread is, whatever rhythm the work has. The period grows so that the ticks take about 1/20 of a core: this
         // thread's own CPU time counts, not how long the tick took, because it can be interrupted.
         if (look(self, &info, &cpu)) {
-            average += ((double)(cpu - own) - average) / (s->stats.ticks < 64 ? (double)s->stats.ticks : 64);
+            // Not the first one: it lists every thread, and all code and memory is new to it. On a slow machine it alone
+            // would put the next ticks some hundred milliseconds apart.
+            uint64_t ticks = s->stats.ticks - 1;
+            if (ticks > 0) average += ((double)(cpu - own) - average) / (ticks < 64 ? (double)ticks : 64);
             own = cpu;
         }
         double period = s->period_ns; if (average * 20 > period) period = average * 20;
+        if (period > MAX_PERIOD_NANOS) period = MAX_PERIOD_NANOS;
         random = next_random(random);
         double wait = period * -log_uniform(random); if (wait > 4 * period) wait = 4 * period;
         uint64_t next = tick + from_ns((uint64_t)wait);

@@ -277,7 +277,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         if (Statistics.Ticks > 0 && Statistics.ElapsedNanos / Statistics.Ticks is var every && every > SeldomNanos)
             _set.Note(QualityIssueKind.Throttled,
                 $"the threads were looked at only every {(every / 1e6).ToString("0.0", CultureInfo.InvariantCulture)} ms on average, to keep the sampler at 1/20 of a core (many threads, or a slow virtual machine): " +
-                "functions that run for less than that at a time are APPROXIMATE, above all right after a wait. The total and functions that run for long are right", degrades: true);
+                "the share of a function is APPROXIMATE, above all right after a wait and where it has few samples. The total and the time of each thread are right", degrades: true);
         var total = _seen + _unseen;
         if (_without > total / 10 && _without > 10_000_000)
             _set.Note(QualityIssueKind.ThreadsNotSampled,
