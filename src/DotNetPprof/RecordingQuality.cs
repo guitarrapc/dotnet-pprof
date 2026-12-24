@@ -49,6 +49,7 @@ public enum QualityIssueKind
     /// <summary>
     /// The kernel throttled the sampling (kernel.perf_event_max_sample_rate): samples are missing, and how many is not known.
     /// An event profile is refused for it (its counts would be too low); the others are degraded.
+    /// On macOS: the sampler looked at the threads only every 3 ms or less often, to keep its own cost low.
     /// </summary>
     Throttled,
     /// <summary>

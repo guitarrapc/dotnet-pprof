@@ -25,6 +25,9 @@ internal sealed unsafe class MacCpuSource : ISampleSource
 
     /// <summary>So many samples share their CPU time: enough for any work between two waits that has few, and still local in work that goes on.</summary>
     internal const int GroupSamples = 16;
+    // Looked at less often than this, a wait of some milliseconds can pass unseen: then the loop cannot tell a thread that
+    // its own timer woke (always at the start of its work) from one that it met by chance.
+    private const ulong SeldomNanos = 3_000_000;
     // Two samples with less CPU time between them are one: the thread was ready to run, and waited for a core there.
     internal const long SameNanos = 20_000;
 
@@ -271,6 +274,10 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         if (_set.LossRatio > 0)
             _set.Note(QualityIssueKind.RecordsLost,
                 $"{_set.Lost} records ({_set.LossRatio:P2}) found no room, because the reader could not keep up: their CPU time is with the next sample of the thread", degrades: _set.LossRatio > 0.01);
+        if (Statistics.Ticks > 0 && Statistics.ElapsedNanos / Statistics.Ticks is var every && every > SeldomNanos)
+            _set.Note(QualityIssueKind.Throttled,
+                $"the threads were looked at only every {(every / 1e6).ToString("0.0", CultureInfo.InvariantCulture)} ms on average, to keep the sampler at 1/20 of a core (many threads, or a slow virtual machine): " +
+                "functions that run for less than that at a time are APPROXIMATE, above all right after a wait. The total and functions that run for long are right", degrades: true);
         var total = _seen + _unseen;
         if (_without > total / 10 && _without > 10_000_000)
             _set.Note(QualityIssueKind.ThreadsNotSampled,
