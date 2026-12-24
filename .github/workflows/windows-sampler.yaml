@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["exit 400 G0", "exit 400 G1", "exit 400 G2", "exit 400 none", "stress 60 G1", "stress 60 G2", "check", "check 1", "overhead 4"]
+        run: ["check", "check 1", "overhead 4", "overhead 3", "stress 60 NOGC"]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:

@@ -232,12 +232,18 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
 // values are CPU time: they stay right.
 #define LOOP_SHARE 30
 #define WAKE_MICROSECONDS 30 // from the interrupt to the first look
+#define SHORTEST_WAIT 6000   // 0.6 ms in 100 ns: a timer of Windows cannot wait for less than 0.5 ms
 
-// Half to one and a half times the mean, so that the looks do not run in step with work that repeats.
+// The time to the next look, exponentially distributed: then at every moment the next look is as near as at any other,
+// whatever the app does in step with a clock, with this loop, or with a wait that has just ended.
 static i64 random_time(u64 *random, i64 mean)
 {
+    u32 zeros;
+    i64 fraction;
     *random ^= *random << 13; *random ^= *random >> 7; *random ^= *random << 17;
-    return mean / 2 + (i64)(*random % (u64)mean);
+    zeros = (u32)__builtin_clzll(*random | 1);
+    fraction = (i64)((*random << zeros << 1) >> 54); // of 1024
+    return mean * ((i64)(zeros + 1) * 1024 - fraction) / 1024 * 693 / 1000; // -ln of a number from 0 to 1
 }
 
 // Runs until the stop event is set. 0, or the error of the call that failed.
@@ -260,19 +266,31 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     handles[1] = timer;
     for (;;)
     {
-        i64 due, before, now, period = s->period;
+        i64 due, asked, before, now, period = s->period;
+        int waited;
         i64 least = busy * 10000 / s->cycles_per_ms * LOOP_SHARE;
         u32 i, count, woke;
         u64 own;
         if (period < least) period = least;
-        due = -random_time(&random, period);
+        due = random_time(&random, period);
+        waited = due >= SHORTEST_WAIT;
         // Every time on another core: where all are busy, the thread that has to make room is not always the same one.
         SetThreadIdealProcessor(CURRENT_THREAD, (u32)(s->ticks % s->processors));
-        if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
-        woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
-        if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
+        if (waited)
+        {
+            due = -due;
+            if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
+            woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
+            if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
+            QueryPerformanceCounter(&before);
+        }
+        else
+        {
+            if (WaitForSingleObject(s->stop, 0) == 0) break;
+            QueryPerformanceCounter(&asked);
+            do QueryPerformanceCounter(&before); while ((before - asked) * 10000000 / frequency < due);
+        }
         s->ticks++;
-        QueryPerformanceCounter(&before);
         count = __atomic_load_n(&s->slot_count, __ATOMIC_ACQUIRE);
         for (i = 0; i < count; i++)
         {
@@ -289,9 +307,9 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             if (second == first) { s->off_cpu++; continue; }
             // The clock interrupt that ended our wait wakes threads of the app whose timers are due as well. One that has run
             // no longer than since then was not running at the moment of the look; without this, whatever a thread does
-            // first after a wait had up to three times its CPU time.
+            // first after a wait had up to three times its CPU time. The next look can be as near as any: it is not lost.
             QueryPerformanceCounter(&now);
-            if ((i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; continue; }
+            if (waited && (i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; continue; }
             sample(s, slot, second, period, context);
         }
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);
