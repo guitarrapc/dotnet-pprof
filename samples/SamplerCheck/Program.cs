@@ -1,0 +1,389 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using DotNetPprof;
+
+// Workloads whose CPU time per function is known, on every OS: each function is timed with the CPU clock of its
+// thread (the OS's accounting), and the cpu profile of the same run is written next to it. scripts/sampler-check.sh
+// compares the two. It answers how far a sampler is off per function, not only in total.
+//
+//   SamplerCheck <out-dir> [--sampler auto|runtime|os] [--scenario name,...]
+var dir = args.Length > 0 ? args[0] : "out";
+Directory.CreateDirectory(dir);
+string Arg(string name, string fallback) { var i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback; }
+var sampler = Arg("--sampler", "auto") switch { "runtime" => CpuSampler.Runtime, "os" => CpuSampler.Os, _ => CpuSampler.Auto };
+var wanted = Arg("--scenario", "ordinary,parallel,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
+
+// Before any recording: what one cheap native call costs.
+var tinyNativeUnits = Timed.Calibrate(() => Work.TinyNative(), 2_000_000);
+
+var leafOneUnits = Timed.Calibrate(Work.LeafOne, 20_000);
+var leafThreeUnits = Timed.Calibrate(Work.LeafThree, 20_000);
+var small = new (string Name, Action Body)[] { ("SmallSort", Work.SmallSort), ("SmallJson", Work.SmallJson), ("SmallHash", Work.SmallHash), ("SmallStrings", Work.SmallStrings) };
+var smallUnits = small.Select(x => Timed.Calibrate(x.Body, 3000)).ToArray();
+
+var scenarios = new Dictionary<string, Action>
+{
+    // One thread, the usual kinds of managed work, one after another.
+    ["ordinary"] = () => OnThread(() =>
+    {
+        Timed.Run("Sort", () => Work.Sort(400));
+        Timed.Run("Linq", () => Work.Linq(400));
+        Timed.Run("Strings", () => Work.Strings(400));
+        Timed.Run("Dictionary", () => Work.Dictionary(400));
+        Timed.Run("Json", () => Work.Json(400));
+        Timed.Run("Regex", () => Work.Regex(400));
+        Timed.Run("Hash", () => Work.Hash(400));
+        Timed.Run("Allocate", () => Work.Allocate(400));
+    }),
+    // As many threads as cores, each with its own mix.
+    ["parallel"] = () => OnThreads(Environment.ProcessorCount, i =>
+    {
+        Timed.Run("Sort", () => Work.Sort(300 + 100 * (i % 3)));
+        Timed.Run("Json", () => Work.Json(500 - 100 * (i % 3)));
+        Timed.Run("Hash", () => Work.Hash(300));
+    }),
+    // Many short calls: two leaves with a 1 : 3 split of the work, called in turn, with nothing in between.
+    // The reference is the cost of one call, measured before the recording, times the calls.
+    ["leaves"] = () => OnThread(() =>
+    {
+        long calls = 0;
+        for (var end = Stopwatch.GetTimestamp() + 2 * Stopwatch.Frequency; Stopwatch.GetTimestamp() < end; calls++)
+        {
+            Work.LeafOne();
+            Work.LeafThree();
+        }
+        Timed.Add("LeafOne", (long)(leafOneUnits * calls));
+        Timed.Add("LeafThree", (long)(leafThreeUnits * calls));
+    }),
+    // Short calls of ordinary work in turn, each a fraction of a millisecond, as in a request handler.
+    ["interleaved"] = () => OnThread(() =>
+    {
+        long calls = 0;
+        for (var end = Stopwatch.GetTimestamp() + 3 * Stopwatch.Frequency; Stopwatch.GetTimestamp() < end; calls++)
+        {
+            Work.SmallSort();
+            Work.SmallJson();
+            Work.SmallHash();
+            Work.SmallStrings();
+        }
+        for (var i = 0; i < small.Length; i++) Timed.Add(small[i].Name, (long)(smallUnits[i] * calls));
+    }),
+    // A loop that computes for about half a millisecond and then makes one cheap native call.
+    ["pinvoke"] = () => OnThread(() =>
+    {
+        var calls = 0L;
+        Timed.Run("ComputeWithNativeCall", () => calls = Work.ComputeWithNativeCall(2000));
+        Timed.Add("TinyNative", (long)(tinyNativeUnits * calls));
+    }),
+    // Three times as many busy threads as cores.
+    ["oversubscribed"] = () => OnThreads(3 * Environment.ProcessorCount, _ => Timed.Run("Spin", () => Work.Spin(600_000_000))),
+    // One busy thread, and threads that only wait in the usual ways.
+    ["idle"] = () =>
+    {
+        using var stop = new ManualResetEventSlim();
+        var gate = new object();
+        using var semaphore = new SemaphoreSlim(0);
+        var waiters = new[]
+        {
+            new Thread(() => Timed.Run("WaitEvent", () => Work.WaitEvent(stop))),
+            new Thread(() => Timed.Run("WaitMonitor", () => Work.WaitMonitor(gate))),
+            new Thread(() => Timed.Run("WaitSemaphore", () => Work.WaitSemaphore(semaphore))),
+            new Thread(() => Timed.Run("Sleep", () => Work.Sleep(stop))),
+        };
+        foreach (var t in waiters) t.Start();
+        OnThread(() => Timed.Run("Sort", () => Work.Sort(2000)));
+        stop.Set();
+        lock (gate) Monitor.PulseAll(gate);
+        semaphore.Release();
+        foreach (var t in waiters) t.Join();
+    },
+};
+
+foreach (var name in wanted)
+{
+    Timed.Reset();
+    // Everything once before the recording: the JIT's work is not what is compared.
+    if (name is "ordinary" or "parallel") { Work.Sort(20); Work.Linq(20); Work.Strings(20); Work.Dictionary(20); Work.Json(20); Work.Regex(20); Work.Hash(20); Work.Allocate(20); }
+    var process = Process.GetCurrentProcess();
+    var session = Pprof.Start(new() { Cpu = Path.Combine(dir, $"{name}.cpu.pb.gz"), CpuSampler = sampler });
+    var cpu0 = process.TotalProcessorTime;
+    var clock = Stopwatch.StartNew();
+    scenarios[name]();
+    process.Refresh();
+    var cpu = process.TotalProcessorTime - cpu0;
+    var elapsed = clock.Elapsed;
+    var result = session.Stop();
+    var lines = Timed.Results().Select(r => $"{r.Name} {r.Nanos / 1e6:0.0}")
+        .Append($"[process] {cpu.TotalMilliseconds:0.0}").Append($"[elapsed] {elapsed.TotalMilliseconds:0.0}").ToArray();
+    File.WriteAllLines(Path.Combine(dir, $"{name}.expected.txt"), lines);
+    Console.WriteLine($"{name}: {result.Outputs[0].Quality}");
+}
+
+static void OnThread(Action body) => OnThreads(1, _ => body());
+
+static void OnThreads(int count, Action<int> body)
+{
+    var threads = Enumerable.Range(0, count).Select(i => new Thread(() => { Timed.Begin(); body(i); Timed.End(); })).ToArray();
+    foreach (var t in threads) t.Start();
+    foreach (var t in threads) t.Join();
+}
+
+/// <summary>The CPU time of each named function, summed over the threads, from the CPU clock of the calling thread.</summary>
+static class Timed
+{
+    private static readonly Dictionary<string, long> Totals = [];
+    [ThreadStatic] private static Dictionary<string, long>? t_units;
+    [ThreadStatic] private static long t_startUnits, t_startNanos;
+
+    public static void Reset() { lock (Totals) Totals.Clear(); }
+
+    public static void Begin() { t_units = []; t_startUnits = ThreadCpu.Units(); t_startNanos = ThreadCpu.Nanos(); }
+
+    /// <summary>Units to nanoseconds with the thread's own totals (Windows counts cycles), then into the totals.</summary>
+    public static void End()
+    {
+        var units = ThreadCpu.Units() - t_startUnits;
+        var nanos = ThreadCpu.Nanos() - t_startNanos;
+        var perUnit = units > 0 ? (double)nanos / units : 0;
+        lock (Totals)
+            foreach (var (name, u) in t_units!) Totals[name] = Totals.GetValueOrDefault(name) + (long)(u * perUnit);
+    }
+
+    public static void Run(string name, Action body)
+    {
+        if (t_units is null) { Begin(); try { Run(name, body); } finally { End(); } return; }
+        var start = ThreadCpu.Units();
+        body();
+        var used = ThreadCpu.Units() - start;
+        t_units[name] = t_units.GetValueOrDefault(name) + used;
+    }
+
+    public static void Add(string name, long units) => t_units![name] = t_units.GetValueOrDefault(name) + units;
+
+    /// <summary>Units of one call, from many.</summary>
+    public static double Calibrate(Action body, int calls)
+    {
+        for (var i = 0; i < 10_000; i++) body();
+        var start = ThreadCpu.Units();
+        for (var i = 0; i < calls; i++) body();
+        return (double)(ThreadCpu.Units() - start) / calls;
+    }
+
+    public static (string Name, long Nanos)[] Results() { lock (Totals) return Totals.Select(kv => (kv.Key, kv.Value)).OrderBy(r => r.Key).ToArray(); }
+}
+
+/// <summary>The CPU clock of the calling thread. Units are nanoseconds, on Windows CPU cycles (its times tick every 15.6 ms).</summary>
+static unsafe partial class ThreadCpu
+{
+    public static long Units()
+    {
+        if (!OperatingSystem.IsWindows()) return Nanos();
+        QueryThreadCycleTime(GetCurrentThread(), out var cycles);
+        return (long)cycles;
+    }
+
+    public static long Nanos()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            GetThreadTimes(GetCurrentThread(), out _, out _, out var kernel, out var user);
+            return (kernel + user) * 100;
+        }
+        long* time = stackalloc long[2];
+        clock_gettime(OperatingSystem.IsMacOS() ? 16 : 3, time); // CLOCK_THREAD_CPUTIME_ID
+        return time[0] * 1_000_000_000 + time[1];
+    }
+
+    [LibraryImport("libc")] private static partial int clock_gettime(int clock, long* time);
+    [LibraryImport("kernel32")] private static partial nint GetCurrentThread();
+    [LibraryImport("kernel32")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool QueryThreadCycleTime(nint thread, out ulong cycles);
+    [LibraryImport("kernel32")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool GetThreadTimes(nint thread, out long creation, out long exit, out long kernel, out long user);
+}
+
+static partial class Work
+{
+    private static bool Until(long end) => Stopwatch.GetTimestamp() < end;
+    private static long In(int ms) => Stopwatch.GetTimestamp() + ms * Stopwatch.Frequency / 1000;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Sort(int ms)
+    {
+        var random = new Random(1);
+        var data = new int[50_000];
+        long sum = 0;
+        for (var end = In(ms); Until(end);)
+        {
+            for (var i = 0; i < data.Length; i++) data[i] = random.Next();
+            Array.Sort(data);
+            sum += data[100];
+        }
+        return sum;
+    }
+
+    private sealed record Order(int Id, string Customer, decimal Amount, DateTime At);
+    private static readonly Order[] Orders = Enumerable.Range(0, 20_000)
+        .Select(i => new Order(i, "customer-" + i % 500, i % 97 * 1.5m, new DateTime(2026, 1, 1).AddMinutes(i))).ToArray();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Linq(int ms)
+    {
+        long sum = 0;
+        for (var end = In(ms); Until(end);)
+            sum += Orders.Where(o => o.Amount > 10).GroupBy(o => o.Customer)
+                .Select(g => (g.Key, Total: g.Sum(o => o.Amount), Last: g.Max(o => o.At)))
+                .OrderByDescending(x => x.Total).Take(50).Count();
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Strings(int ms)
+    {
+        long sum = 0;
+        for (var end = In(ms); Until(end);)
+        {
+            var sb = new StringBuilder();
+            for (var i = 0; i < 2000; i++) sb.Append("Item ").Append(i).Append(": ").Append((i * 7).ToString("X8")).Append(';');
+            var text = sb.ToString();
+            sum += text.ToUpperInvariant().Split(';').Count(s => s.Contains("A1", StringComparison.Ordinal)) + text.Replace("Item", "Row").Length;
+        }
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Dictionary(int ms)
+    {
+        long sum = 0;
+        for (var end = In(ms); Until(end);)
+        {
+            var map = new Dictionary<string, int>();
+            for (var i = 0; i < 20_000; i++) map["key" + (i % 5000)] = map.GetValueOrDefault("key" + (i % 5000)) + i;
+            sum += map.Count;
+        }
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Json(int ms)
+    {
+        long sum = 0;
+        var orders = Orders.AsSpan(0, 2000).ToArray();
+        for (var end = In(ms); Until(end);)
+        {
+            var json = JsonSerializer.Serialize(orders);
+            sum += JsonSerializer.Deserialize<Order[]>(json)!.Length;
+        }
+        return sum;
+    }
+
+    [GeneratedRegex(@"customer-(\d+)\D+(\d+\.\d)")] private static partial Regex CustomerPattern();
+    private static readonly string Log = string.Join('\n', Orders.Take(5000).Select(o => $"{o.At:O} {o.Customer} paid {o.Amount:0.0}"));
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Regex(int ms)
+    {
+        long sum = 0;
+        for (var end = In(ms); Until(end);)
+            foreach (Match m in CustomerPattern().Matches(Log)) sum += m.Groups[1].Length;
+        return sum;
+    }
+
+    // Native code under a P/Invoke: OpenSSL, CNG or CommonCrypto.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Hash(int ms)
+    {
+        var data = new byte[64 * 1024];
+        long sum = 0;
+        for (var end = In(ms); Until(end);) sum += SHA256.HashData(data)[0];
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Allocate(int ms)
+    {
+        long sum = 0;
+        for (var end = In(ms); Until(end);)
+        {
+            var list = new List<byte[]>();
+            for (var i = 0; i < 20_000; i++) list.Add(new byte[64 + i % 200]);
+            sum += list.Count;
+        }
+        return sum;
+    }
+
+    private static double s_sink;
+    private static readonly int[] SmallData = new int[2000];
+    private static readonly Order[] SmallOrders = Orders.AsSpan(0, 40).ToArray();
+    private static readonly byte[] SmallBytes = new byte[32 * 1024];
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void SmallSort()
+    {
+        var x = 12345u;
+        for (var i = 0; i < SmallData.Length; i++) { x = x * 1664525 + 1013904223; SmallData[i] = (int)x; }
+        Array.Sort(SmallData);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void SmallJson() => s_sink += JsonSerializer.Deserialize<Order[]>(JsonSerializer.Serialize(SmallOrders))!.Length;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void SmallHash() => s_sink += SHA256.HashData(SmallBytes)[0];
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void SmallStrings()
+    {
+        var sb = new StringBuilder();
+        for (var i = 0; i < 300; i++) sb.Append("Item ").Append(i).Append(';');
+        s_sink += sb.ToString().ToUpperInvariant().Split(';').Length;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void LeafOne() => s_sink += Compute(20_000);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void LeafThree() => s_sink += Compute(60_000);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double Compute(int iterations)
+    {
+        var x = 1.0;
+        for (var i = 0; i < iterations; i++) x = x * 1.0000001 + 1;
+        return x;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Spin(long iterations)
+    {
+        long x = 1;
+        for (long i = 0; i < iterations; i++) x = x * 6364136223846793005 + 1442695040888963407;
+        return x;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static int TinyNative() => OperatingSystem.IsWindows() ? (int)GetCurrentThreadId() : getpid();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long ComputeWithNativeCall(int ms)
+    {
+        long calls = 0;
+        for (var end = In(ms); Until(end); calls++)
+        {
+            s_sink += Compute(400_000);
+            s_sink += TinyNative();
+        }
+        return calls;
+    }
+
+    [LibraryImport("libc")] private static partial int getpid();
+    [LibraryImport("kernel32")] private static partial uint GetCurrentThreadId();
+
+    [MethodImpl(MethodImplOptions.NoInlining)] public static void WaitEvent(ManualResetEventSlim stop) => stop.Wait();
+    [MethodImpl(MethodImplOptions.NoInlining)] public static void WaitMonitor(object gate) { lock (gate) Monitor.Wait(gate); }
+    [MethodImpl(MethodImplOptions.NoInlining)] public static void WaitSemaphore(SemaphoreSlim semaphore) => semaphore.Wait();
+    [MethodImpl(MethodImplOptions.NoInlining)] public static void Sleep(ManualResetEventSlim stop) { while (!stop.IsSet) Thread.Sleep(50); }
+}

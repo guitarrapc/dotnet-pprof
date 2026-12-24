@@ -38,8 +38,9 @@ internal sealed class EventPipeRecording
     private readonly TimeSpan _startCost;
     private readonly bool _inProcess;
     private int _stopped;
+    private readonly ThreadCpuLog? _cpu;
 
-    private EventPipeRecording(ProfileKind[] kinds, RuntimeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess)
+    private EventPipeRecording(ProfileKind[] kinds, RuntimeSession session, FileStream file, string nettrace, TimeSpan startCost, bool inProcess, int pid)
     {
         _inProcess = inProcess;
         _kinds = kinds;
@@ -49,6 +50,7 @@ internal sealed class EventPipeRecording
         _startCost = startCost;
         _copy = new TraceCopy(session.EventStream, file);
         _ownThreads = inProcess ? ProfilerThreads.Ids : []; // another process has other threads, maybe with the same ids
+        if (ThreadCpuLog.Enabled && kinds.Contains(ProfileKind.Cpu)) _cpu = new ThreadCpuLog(pid);
     }
 
     /// <summary>
@@ -84,7 +86,7 @@ internal sealed class EventPipeRecording
             }
             // No buffer: a full disk shows at the write, not when the file is closed.
             file = new FileStream(nettrace, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, bufferSize: 0);
-            return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, sw.Elapsed, inProcess);
+            return new EventPipeRecording(kinds.Distinct().ToArray(), session, file, nettrace, sw.Elapsed, inProcess, pid);
         }
         catch
         {
@@ -132,6 +134,7 @@ internal sealed class EventPipeRecording
         {
             var sw = Stopwatch.StartNew();
             var degraded = false;
+            _cpu?.Stop();
             // The file and the session are released however the stop ends: a file left open could not be deleted
             // on Windows, and a session left running keeps the runtime writing events.
             try
@@ -189,7 +192,7 @@ internal sealed class EventPipeRecording
             // One failed conversion must not take the other profiles of the same trace with it.
             foreach (var kind in _kinds)
             {
-                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, _ownThreads); }
+                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, kind == ProfileKind.Cpu ? _cpu : null, _ownThreads); }
                 catch (Exception e) { errors[kind] = e; }
             }
             var loss = EventPipeLoss.Read(_nettrace, counted);

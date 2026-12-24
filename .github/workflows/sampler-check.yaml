@@ -1,0 +1,52 @@
+# TEMPORARY (investigation for PR 41): how far the runtime's sampler is off per function on each OS,
+# as it is and with the OS's CPU time per thread. To be removed before the PR is merged.
+name: Sampler check (temporary)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: sampler check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Machine
+        shell: bash
+        run: |
+          dotnet --version
+          echo "cores: $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo "$NUMBER_OF_PROCESSORS")"
+      - name: Runtime sampler, as it is
+        shell: bash
+        run: ./scripts/sampler-check.sh runtime 2>&1 | grep -v '^dotnet-pprof: the cpu profile'
+      - name: Runtime sampler with the OS's CPU time per thread (read every 20 ms)
+        shell: bash
+        env:
+          DOTNET_PPROF_CPU_CORRECTION: "1"
+          DOTNET_PPROF_CPU_INTERVAL: "20"
+        run: ./scripts/sampler-check.sh runtime 2>&1 | grep -v '^dotnet-pprof: the cpu profile'
+      - name: Runtime sampler with the OS's CPU time per thread (read every 100 ms)
+        shell: bash
+        env:
+          DOTNET_PPROF_CPU_CORRECTION: "1"
+          DOTNET_PPROF_CPU_INTERVAL: "100"
+        run: ./scripts/sampler-check.sh runtime 2>&1 | grep -v '^dotnet-pprof: the cpu profile'
+      - name: OS sampler (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: ./scripts/sampler-check.sh os 2>&1 | grep -v '^dotnet-pprof: the cpu profile'
