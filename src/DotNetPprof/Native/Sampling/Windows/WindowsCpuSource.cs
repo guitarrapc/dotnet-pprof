@@ -174,6 +174,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
     }
 
+    /// <summary>For tests: the threads whose handles are held now (listed, and ended with a slot not yet given back).</summary>
+    internal (int Listed, int Retiring) Held { get { lock (_gate) return (_threads.Count, _retiring.Count); } }
+
     private static ulong Cycles(ThreadState thread) => QueryThreadCycleTime(thread.Handle, out var cycles) != 0 ? cycles : thread.Last;
 
     private void Read()

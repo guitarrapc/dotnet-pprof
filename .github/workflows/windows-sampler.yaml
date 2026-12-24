@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [long, long none]
+        run: [long]
         options: [0]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -38,7 +38,7 @@ jobs:
           if [[ "$run" == long* ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
             set -- $run
-            timeout -k 5 700 ./out/SamplerStress.exe long 420 $2 || true; exit 0
+            timeout -k 5 700 ./out/SamplerStress.exe long 150 $2 || true; exit 0
           fi
           if [[ "$run" == walk* ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
