@@ -17,19 +17,19 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, or "none", for comparison]
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s (macOS: 40 s)
-//   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
+//   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 //   SamplerStress none <seconds>     the same work without a sampler: what the runtime does on its own
 var mode = args.Length > 0 ? args[0] : "stress";
-var seconds = args.Length > 1 ? int.Parse(args[1]) : 30;
+var seconds = args.Length > 1 && int.TryParse(args[1], out var number) ? number : 30;
 return mode switch
 {
     "running" => Checks.Running(),
     "unwind" => Checks.Unwind(),
     "walk" => Checks.Walk(seconds),
     "stress" => Stress.Run(seconds, native: true, args.Length > 2 ? args[2] : "1"),
-    "exit" => Exits.Run(seconds),
-    "exit-child" => Exits.Child(args[1]),
+    "exit" => Exits.Run(seconds, sampler: args is not [.., "none"]),
+    "exit-child" => Exits.Child(args[1], sampler: args is not [.., "none"]),
     "managed" => Stress.Run(seconds, native: false),
     "none" => Stress.Run(seconds, native: false, "none"),
     _ => 1,
@@ -335,7 +335,7 @@ static unsafe partial class Stress
                 var set = source.Stop();
                 var s = source.Statistics;
                 totals.Ticks += s.Ticks; totals.Samples += s.Samples; totals.Lost += s.Lost; totals.Failed += s.Failed; totals.Rescued += s.Rescued;
-                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy;
+                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy; totals.Woken += s.Woken;
                 walked += source.Walked; incomplete += source.Incomplete;
                 recordings++;
                 if (recordings % 4 == 0) Print();
@@ -365,7 +365,7 @@ static unsafe partial class Stress
         void Print()
         {
             double micros = 1e6 / Stopwatch.Frequency;
-            Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, failed {totals.Failed}, rescued {totals.Rescued}, " +
+            Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, woken {totals.Woken}, failed {totals.Failed}, rescued {totals.Rescued}, " +
                 $"stopped for {totals.HeldTotal * micros / Math.Max(1, totals.Samples):0.0} us on average, {totals.HeldMax * micros:0} us at most, after a wait of {totals.WaitTotal * micros / Math.Max(1, totals.Samples):0.0} us, {totals.WaitMax * micros:0} at most; " +
                 $"loop {totals.Busy * micros / Math.Max(1, totals.Ticks):0} us a tick; {100.0 * incomplete / Math.Max(1, walked):0.00} % of the stacks not to the root; {GC.CollectionCount(0)} GCs");
         }
@@ -553,54 +553,65 @@ static partial class Exits
     /// that moment would stay stopped, as nobody is left to resume it. Dispose ends the sampler before an ordinary exit;
     /// here it never does.
     /// </summary>
-    public static int Run(int times)
+    public static int Run(int times, bool sampler)
     {
         var hung = 0;
         foreach (var way in s_ways)
         {
-            int ways = 0, next = 0;
+            int ways = 0, next = 0, wrong = 0;
             var slowest = 0L;
             var runners = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
             {
                 while (Interlocked.Increment(ref next) <= times)
                 {
                     var clock = Stopwatch.StartNew();
-                    using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["exit-child", way]) { RedirectStandardError = true, RedirectStandardOutput = true })!;
+                    using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, ["exit-child", way, sampler ? "sampler" : "none"]) { RedirectStandardError = true, RedirectStandardOutput = true })!;
                     child.ErrorDataReceived += (_, _) => { };
-                    child.OutputDataReceived += (_, _) => { };
+                    var ready = false;
+                    child.OutputDataReceived += (_, e) => ready |= e.Data == "ready";
                     child.BeginErrorReadLine();
                     child.BeginOutputReadLine();
                     if (!child.WaitForExit(20_000)) { Interlocked.Increment(ref ways); child.Kill(); }
-                    else lock (s_ways) slowest = Math.Max(slowest, clock.ElapsedMilliseconds);
+                    else
+                    {
+                        child.WaitForExit(); // the output to its end
+                        lock (s_ways) slowest = Math.Max(slowest, clock.ElapsedMilliseconds);
+                        // It must have come to its end, and ended in this way.
+                        if (!ready || (way is "ExitProcess" or "_exit" or "Exit" or "return" ? child.ExitCode != 7 : way == "exec" ? child.ExitCode != 1 : child.ExitCode is 0 or 7)) Interlocked.Increment(ref wrong);
+                    }
                 }
             })).ToArray();
             foreach (var r in runners) r.Start();
             foreach (var r in runners) r.Join();
-            Console.WriteLine($"{way,-17} {times} times, hung {ways}, slowest of the others {slowest} ms");
-            hung += ways;
+            Console.WriteLine($"{way,-17} {times} times, hung {ways}, not as expected {wrong}, slowest of the others {slowest} ms");
+            hung += ways + wrong;
         }
         return hung == 0 ? 0 : 2;
     }
 
-    public static int Child(string way)
+    public static int Child(string way, bool sampler)
     {
         ISampleSource source = OperatingSystem.IsMacOS() ? new MacCpuSource(1_000_000) : new WindowsCpuSource(1_000_000);
-        source.Start();
-        source.OpenWindow(Stopwatch.GetTimestamp());
+        if (sampler)
+        {
+            source.Start();
+            source.OpenWindow(Stopwatch.GetTimestamp());
+        }
         for (var i = 0; i < 3; i++) new Thread(() => { while (true) { } }) { IsBackground = true }.Start();
         var clock = Stopwatch.StartNew();
         while (clock.ElapsedMilliseconds < 100) { }
+        Console.WriteLine("ready");
         switch (way)
         {
-            case "ExitProcess": ExitProcess(0); break;
-            case "_exit": _exit(0); break;
-            case "exec": Execute("/usr/bin/true"); break;
-            case "Exit": Environment.Exit(0); break;
+            case "ExitProcess": ExitProcess(7); break;
+            case "_exit": _exit(7); break;
+            case "exec": Execute("/usr/bin/false"); break;
+            case "Exit": Environment.Exit(7); break;
             case "FailFast": Environment.FailFast("test"); break;
             case "TerminateProcess" or "Kill": Process.GetCurrentProcess().Kill(); break;
         }
         GC.KeepAlive(source);
-        return 0;
+        return 7;
     }
 
     // The process becomes another program: its other threads, the sampler's and one that it holds included, end first.

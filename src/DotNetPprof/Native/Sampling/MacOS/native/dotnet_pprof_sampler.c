@@ -18,6 +18,7 @@
 #define RING_BYTES (16u << 20)
 #define LIST_NANOS 10000000 // between two lists of the threads, up to 5 times this when a list takes long
 #define QUIET_LOOKS 16
+#define AWAKE_NANOS 20000000 // a thread that is looked at seldom and has worked for so long is looked at in every tick again
 
 enum {
     FLAG_RUNNING = 1,   // a sample. Without it (and the two below): the thread waits, and used this CPU time before
@@ -37,7 +38,7 @@ typedef struct {
     uint64_t cpu_ns, elapsed_ns, most_threads, unlisted;
 } stats_t;
 
-typedef struct { dpp_port port; int seen; uint32_t quiet; uint64_t tid, cpu, name[8]; } known_t;
+typedef struct { dpp_port port; int seen, seldom; uint32_t quiet; uint64_t awake, tid, cpu, name[8]; } known_t;
 
 typedef struct {
     dpp_pthread thread;
@@ -198,12 +199,19 @@ static double log_uniform(uint32_t random) {
 
 static uint32_t next_random(uint32_t r) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; return r; }
 
+// tick: when the timer of this tick fired, or when it began if it had none.
 static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     dpp_thread_extended_info info; uint64_t before;
     if (!look(k->port, &info, &before)) return;
     int running = info.run_state == DPP_TH_STATE_RUNNING;
-    k->quiet = running || before != k->cpu ? 0 : k->quiet + 1;
-    if (k->quiet) return;
+    if (!running && before == k->cpu) {
+        k->awake = 0;
+        if (++k->quiet >= QUIET_LOOKS) k->seldom = 1;
+        return;
+    }
+    k->quiet = 0;
+    if (k->awake == 0) k->awake = tick;
+    else if (k->seldom && to_ns(tick - k->awake) > AWAKE_NANOS) k->seldom = 0;
     name_thread(s, k, &info);
     if (!running) {
         if (emit(s, 0, k->tid, now_ns(), before, 0, 0)) k->cpu = before;
@@ -243,11 +251,12 @@ static void *run(void *argument) {
 
     uint64_t began = mach_absolute_time(), listed = 0, list_every = LIST_NANOS;
     uint32_t random = (uint32_t)began | 1;
+    uint64_t due = 0; // when the timer was to fire; this thread may run only some time after it did
     double average = 0; // the CPU time of a tick
     dpp_thread_extended_info info; uint64_t cpu, own = 0;
     if (look(self, &info, &cpu)) own = cpu;
     while (!atomic_load_explicit(&s->stop, memory_order_relaxed)) {
-        uint64_t tick = mach_absolute_time();
+        uint64_t tick = mach_absolute_time(), fired = due ? due : tick;
         if (listed == 0 || to_ns(tick - listed) >= list_every) {
             list_threads(s, self, listed == 0);
             listed = tick;
@@ -256,9 +265,10 @@ static void *run(void *argument) {
         }
         for (uint32_t i = 0; i < s->count; i++) {
             // A thread that did nothing for a while is looked at in one of 8 ticks, chosen at random: that a program has
-            // hundreds of waiting threads must not cost much. When it wakes up it gets fewer samples at first, not wrong ones.
-            if (s->known[i].quiet >= QUIET_LOOKS && ((random = next_random(random)) & 0x700)) continue;
-            sample(s, &s->known[i], tick);
+            // hundreds of waiting threads must not cost much. This stays so while it works for a short time between waits:
+            // looking closely from the first sample on would give more to what comes late in that work.
+            if (s->known[i].seldom && ((random = next_random(random)) & 0x700)) continue;
+            sample(s, &s->known[i], fired);
         }
         s->stats.ticks++;
         // The time to the next tick is random (exponential, at most 4 periods): so it says nothing about where in its work
@@ -272,7 +282,8 @@ static void *run(void *argument) {
         random = next_random(random);
         double wait = period * -log_uniform(random); if (wait > 4 * period) wait = 4 * period;
         uint64_t next = tick + from_ns((uint64_t)wait);
-        if (next > mach_absolute_time()) mach_wait_until(next);
+        due = 0;
+        if (next > mach_absolute_time()) { due = next; mach_wait_until(next); }
     }
     for (uint32_t i = 0; i < s->count; i++) { // the last CPU times
         known_t *k = &s->known[i];
