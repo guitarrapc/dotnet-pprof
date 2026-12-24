@@ -215,8 +215,8 @@ static unsafe partial class Checks
             var caller = registers[16];
             var read = caller > 16 && WindowsInterop.TryRead(caller - 16, before);
             var callerTable = caller == 0 ? null : RtlLookupFunctionEntry(caller - 1, out var callerImage, null);
-            if (examples[key] == 1 && dumps.Count < 60 && table != null)
-                dumps.Add((key, $"DUMP {key} at {at:x} method {its + table[0]:x} rsp {registers[4]:x} rbp {registers[5]:x} caller {caller:x} ({(callerTable == null ? "no table" : "table")}, {(read ? Convert.ToHexString(before) : "unreadable")}) {Convert.ToHexString(new ReadOnlySpan<byte>((void*)(its + table[0]), (int)Math.Min(table[1] - table[0], 9000)))}"));
+            if (examples[key] is 1 or 50 && dumps.Count < 60 && table != null)
+                dumps.Add((key, $"DUMP {key} at {at:x} method {its + table[0]:x} rsp {registers[4]:x} rbp {registers[5]:x} [{unwinder.Explain(n <= 1 ? at : at - 1)}] caller {caller:x} ({(callerTable == null ? "no table" : "table")}, {(read ? Convert.ToHexString(before) : "unreadable")}) {Convert.ToHexString(new ReadOnlySpan<byte>((void*)(its + table[0]), (int)Math.Min(table[1] - table[0], 9000)))}"));
         }
         Thread.Sleep(2000);
         using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Compare })

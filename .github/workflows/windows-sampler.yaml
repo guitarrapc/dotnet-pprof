@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [walk, walk2, walk3, walk4]
+        run: [walk, walk2, walk3, walk4, walk5, walk6]
         options: [0]
     runs-on: windows-latest
     timeout-minutes: 12

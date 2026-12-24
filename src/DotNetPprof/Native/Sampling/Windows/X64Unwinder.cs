@@ -238,6 +238,16 @@ internal sealed unsafe class X64Unwinder
         return true;
     }
 
+    /// <summary>Tests: what the walk takes the memory at an address for.</summary>
+    internal string Explain(ulong address)
+    {
+        var region = RegionOf(address);
+        MemoryInformation info = default;
+        VirtualQuery((void*)address, &info, (nuint)sizeof(MemoryInformation));
+        return (region is null ? "no region" : $"region {region.Start:x}-{region.End:x} executable {region.Executable} table {region.Table?.Length.ToString() ?? "none"} first {_regions.IndexOf(region)} of {_regions.Count}") +
+            $"; now allocation {info.AllocationBase:x} base {info.Base:x} size {info.Size:x} state {info.State:x} protect {info.Protect:x} type {info.Type:x}";
+    }
+
     /// <summary>Tests: the walk reads this memory as the stack.</summary>
     internal void Use(ulong address, byte* stack, int bytes) 
     {
