@@ -204,12 +204,12 @@ What the cpu profile of the runtime's sampler (with the OS's CPU time per thread
 | one thread, 8 functions of 0.2 to 0.4 s each | 1.00 | 0.96 to 1.02 | 0.95 to 1.02 |
 | as many busy threads as cores, functions of 0.3 to 0.5 s | 0.94 to 1.01 | 0.94 to 1.14 | 0.99 to 1.01 |
 | one busy thread among waiting ones | 1.00, the waiting ones 0 | 0.98 to 1.02, the waiting ones 0 | 1.00, the waiting ones 0 |
-| 1.5 ms pieces between waits of 20 ms | 0.93 to 1.01 | 0.64 to 1.10 | 0.91 to 0.98 (on a GitHub runner, which reads the CPU time only every 50 to 60 ms: 0.44 to 0.94, `Degraded`) |
+| 1.5 ms pieces between waits of 20 ms | 0.93 to 1.01 | 0.64 to 1.10 | 0.87 to 0.98 (on a GitHub runner, which reads the CPU time only every 50 to 60 ms: 0.44 to 0.94, `Degraded`) |
 | a web API under light load, 1 to 2 ms per function | | 0.56 to 1.08 | |
 | async methods of 0.6 to 1.7 ms on the thread pool | | 0.30 to 1.32 | |
 | three times as many busy threads as cores, 1.5 ms pieces | 0.73 to 1.01 | 0.74 to 3.14 | 0.87 to 1.18 |
 | two functions of 0.2 and 0.6 ms called in turn | 0.20 and 0.98 | 0.06 and 0.97 | 0.00 and 1.13 to 1.20 |
-| a native call that blocks for 3 ms between work (CPU time: under 1 %) | 2 % of the profile | 2 to 5 % | 9 to 10 % (runner: 13 to 27 %) |
+| a native call that blocks for 3 ms between work (CPU time: under 1 %) | 2 % of the profile | 2 to 5 % | 8 to 13 % (runner: 13 to 27 %) |
 
 The first three rows are what `Ok` stands for, and `scripts/smoke.sh` fails on every OS when a profile that says `Ok` has one of those functions outside 0.75 to 1.3. The rows below them are why the profile says that the share of a function is approximate. The OS sampler on Linux has the same workloads within 3 %.
 
