@@ -181,12 +181,12 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         Walked++;
         if (!complete)
         {
-            if ((record->Flags & NativeRecord.StackCut) != 0 || count == MaxFrames - 1) _frames[count++] = SampleSet.TruncatedFrame;
-            else
+            if ((record->Flags & NativeRecord.StackCut) == 0 && count < MaxFrames - 1)
             {
                 Incomplete++;
                 IncompleteHook?.Invoke(_frames.AsSpan(0, count), record->Flags, record->StackBytes);
             }
+            _frames[count++] = SampleSet.TruncatedFrame;
         }
         _set.Records++;
         _set.Add((int)record->Tid, _frames.AsSpan(0, count), Nanos(record->Cycles));
@@ -237,6 +237,27 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
             _retiring.Add(thread);
         }
+    }
+
+    private void AddNotes()
+    {
+        if (_set.Truncated > 0)
+            _set.Note(QualityIssueKind.StacksTruncated,
+                $"{_set.Truncated} of {_set.Samples} stacks have the root [truncated]: they are deeper than {MaxStackBytes >> 10} KB, or a caller could not be told from the code " +
+                "(it was freed meanwhile, or generated without unwind information). Their outer callers are missing", degrades: false);
+        // A sample that found no room leaves its CPU time to the next one of its thread: the total is right, the shares less so.
+        var lost = Statistics.Lost;
+        _set.Lost = (long)lost;
+        if (_set.LossRatio > 0)
+            _set.Note(QualityIssueKind.RecordsLost,
+                $"{lost} samples ({_set.LossRatio:P2}) found no room, because the reader could not keep up: their CPU time is with the next sample of the thread", degrades: _set.LossRatio > 0.01);
+        if (_unlisted > 0)
+            _set.Note(QualityIssueKind.ThreadsNotSampled, $"{_unlisted} threads were not sampled (more than {MaxThreads} at once): their CPU time is in the frame [cpu time without a sample]", degrades: true);
+        ulong total = 0, without = 0;
+        foreach (var thread in _finished) { total += thread.Total; without += thread.Total - Math.Min(thread.Total, thread.Sampled); }
+        if (without > total / 10 && Nanos(without) > 10_000_000)
+            _set.Note(QualityIssueKind.ThreadsNotSampled,
+                $"{100.0 * without / total:0} % of the CPU time has no sample (threads that end within some milliseconds, or a very short recording): it is in the frame [cpu time without a sample]", degrades: true);
     }
 
     private void Finish(ThreadState thread)
@@ -312,6 +333,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
                 if (thread.Total > thread.Sampled && Nanos(thread.Total - thread.Sampled) is var rest and > 0)
                     _set.AddMeasured(thread.Tid, [SampleSet.WithoutSampleFrame], 1, rest);
             }
+            AddNotes();
         }
         if (_loopResult != 0) throw new ProfilerUnavailableException($"the sampler ended with Windows error {_loopResult}.");
         return _set;
