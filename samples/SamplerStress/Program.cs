@@ -17,7 +17,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
-//   SamplerStress phase <seconds> [sleep|event] [busy]  how long after a thread woke do the looks of the sampler see it?
+//   SamplerStress phase <seconds> [sleep|event|idle] [busy]  how long after a thread woke do the looks of the sampler see it?
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 var mode = args.Length > 0 ? args[0] : "stress";
 var seconds = args.Length > 1 && int.TryParse(args[1], out var number) ? number : 30;
@@ -572,6 +572,7 @@ static partial class Exits
 /// is counted by the time since that thread woke. Looks at moments that have nothing to do with the app give the same
 /// number for every part of the work; a sampler in step with the waits of the app does not.
 /// "sleep": the wait is a timer (Thread.Sleep). "event": another thread wakes them, at moments of its own.
+/// "idle": they wait for a second, so the app does next to nothing: what does the sampler cost then?
 /// "busy" as a fourth argument: every core has a thread that never waits, so that the sampler does not spin.
 /// </summary>
 static unsafe class Phase
@@ -590,14 +591,14 @@ static unsafe class Phase
             w.Tid = WindowsInterop.GetCurrentThreadId();
             while (!Volatile.Read(ref stop))
             {
-                if (wait == "sleep") Thread.Sleep(5); else signal.Wait();
+                if (wait == "sleep") Thread.Sleep(5); else if (wait == "idle") Thread.Sleep(1000); else signal.Wait();
                 var start = Stopwatch.GetTimestamp();
                 Volatile.Write(ref w.Starts[w.Count % History], start);
                 Volatile.Write(ref w.Count, w.Count + 1);
                 while (Stopwatch.GetTimestamp() - start < work) { }
             }
         }) { IsBackground = true }).ToList();
-        if (wait != "sleep")
+        if (wait == "event")
             threads.Add(new Thread(() =>
             {
                 // It spins, so that the moment has nothing to do with the clock of the timers.
@@ -629,6 +630,7 @@ static unsafe class Phase
             }
         }
         NativeSampler statistics;
+        var cpu = Environment.CpuUsage.TotalTime;
         using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Look })
         {
             source.Start();
@@ -638,12 +640,13 @@ static unsafe class Phase
             source.Stop();
             statistics = source.Statistics;
         }
+        cpu = Environment.CpuUsage.TotalTime - cpu;
         Volatile.Write(ref stop, true);
         var bursts = workers.Sum(w => Volatile.Read(ref w.Count));
         // The first 100 us are not counted: a thread is seen only some ten microseconds after it has started.
         var mean = bins.Skip(2).Average();
         Console.WriteLine($"{wait}{(busy ? ", every core busy" : "")}: {statistics.Ticks} looks, {statistics.Exact} of them at moments of their own, {statistics.Samples} samples, " +
-            $"{statistics.Woken} left out as just woken, a timer takes {statistics.Clock / 10.0:0} us, {bursts} times at work, {outside} samples outside the work");
+            $"{statistics.Woken} left out as just woken, a timer takes {statistics.Clock / 10.0:0} us, {bursts} times at work, {outside} samples outside the work; the process used {cpu.TotalMilliseconds:0} ms of CPU time in {seconds} s");
         Console.WriteLine("microseconds since the thread woke: looks that saw it there, and against the mean (1.00 everywhere: no bias)");
         for (var i = 0; i < bins.Length; i++)
             Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
