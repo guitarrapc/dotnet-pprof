@@ -282,11 +282,11 @@ static unsafe partial class Stress
         {
             if (native)
             {
-                if (recordings % 4 == 3) rates.Add(Measure(workers, 5_000));
+                if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
                 if (sampler == "runtime")
                 {
                     using (DotNetPprof.Pprof.Start(new() { Cpu = Path.Combine(Path.GetTempPath(), $"stress-{Environment.ProcessId}.pb.gz"), CpuSampler = DotNetPprof.CpuSampler.Runtime }))
-                        if (recordings % 4 == 3) under.Add(Measure(workers, 5_000)); else Thread.Sleep(300);
+                        if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                     frozen = Check(workers);
                     recordings++;
                     continue;
@@ -295,7 +295,7 @@ static unsafe partial class Stress
                 source.Start();
                 source.OpenWindow(Stopwatch.GetTimestamp());
                 // Short recordings and long ones: the start and the stop are part of the test.
-                if (recordings % 4 == 3) under.Add(Measure(workers, 5_000)); else Thread.Sleep(300);
+                if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                 frozen = Check(workers);
                 source.CloseWindow(Stopwatch.GetTimestamp());
                 var set = source.Stop();
@@ -316,6 +316,7 @@ static unsafe partial class Stress
         }
         if (frozen != "") { Console.WriteLine("FROZEN: " + frozen); Environment.Exit(2); }
         foreach (var (where, n) in s_where.OrderByDescending(x => x.Value).Take(12)) Console.WriteLine($"  not to the root {n,7}: {where}");
+        foreach (var (name, ms) in WindowsCpuSource.Used) Console.WriteLine($"  {name}: {ms:0} ms of CPU time");
         Console.WriteLine("steps a second without and with the sampler:");
         foreach (var name in workers.Select(w => w.Name).Distinct())
         {
@@ -357,7 +358,13 @@ static unsafe partial class Stress
     }
 
     private static readonly Dictionary<string, int> s_where = [];
-    private static readonly (ulong Start, ulong End, string Name)[] s_modules = Process.GetCurrentProcess().Modules.Cast<ProcessModule>().Select(m => ((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName)).ToArray();
+    private static readonly (ulong Start, ulong End, string Name)[] s_modules = Modules().Cast<ProcessModule>().Select(m => ((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName)).ToArray();
+
+    // It fails while another thread loads or unloads a library.
+    private static ProcessModuleCollection Modules()
+    {
+        while (true) try { return Process.GetCurrentProcess().Modules; } catch (System.ComponentModel.Win32Exception) { }
+    }
 
     private static int s_details;
 

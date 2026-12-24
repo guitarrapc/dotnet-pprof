@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["stress 90 1", "stress 91 1", "stress 90 10", "stress 91 10", "stress 90 runtime", "stress 91 runtime"]
+        run: ["1", "1 DPP_NOSUSPEND=1", "1 DPP_LIST=1000", "10 DPP_NOSUSPEND=1", "10", "50", "runtime"]
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
@@ -21,4 +21,5 @@ jobs:
       - shell: bash
         run: |
           dotnet build samples/SamplerStress -c Release --nologo -v q -o out
-          timeout -k 5 200 ./out/SamplerStress.exe ${{ matrix.run }}
+          run="${{ matrix.run }}"
+          env $([[ "$run" == *=* ]] && echo "${run#* }") timeout -k 5 200 ./out/SamplerStress.exe stress 120 ${run%% *}
