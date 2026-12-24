@@ -63,7 +63,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     internal NativeSampler Statistics { get; private set; }
     internal long Incomplete { get; private set; }
     internal long Walked { get; private set; }
-    internal delegate void IncompleteStack(ReadOnlySpan<ulong> frames, uint flags, uint bytes);
+    internal delegate void IncompleteStack(ReadOnlySpan<ulong> frames, NativeRecord* record);
     internal IncompleteStack? IncompleteHook;
     internal delegate void RecordTaken(NativeRecord* record);
     internal RecordTaken? RecordHook;
@@ -177,14 +177,16 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     {
         if (record->Time < _from || record->Time > Volatile.Read(ref _to) || _own.Contains((int)record->Tid)) return;
         RecordHook?.Invoke(record);
+        var sp = record->Registers[4];
         var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
+        record->Registers[4] = sp;
         Walked++;
         if (!complete)
         {
             if ((record->Flags & NativeRecord.StackCut) == 0 && count < MaxFrames - 1)
             {
                 Incomplete++;
-                IncompleteHook?.Invoke(_frames.AsSpan(0, count), record->Flags, record->StackBytes);
+                IncompleteHook?.Invoke(_frames.AsSpan(0, count), record);
             }
             _frames[count++] = SampleSet.TruncatedFrame;
         }

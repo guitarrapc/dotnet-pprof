@@ -345,9 +345,22 @@ static unsafe partial class Stress
     private static readonly Dictionary<string, int> s_where = [];
     private static readonly (ulong Start, ulong End, string Name)[] s_modules = Process.GetCurrentProcess().Modules.Cast<ProcessModule>().Select(m => ((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName)).ToArray();
 
-    private static void Where(ReadOnlySpan<ulong> frames, uint flags, uint bytes)
+    private static int s_details;
+
+    private static void Where(ReadOnlySpan<ulong> frames, NativeRecord* record)
     {
+        uint flags = record->Flags, bytes = record->StackBytes;
         string Name(ulong a) => s_modules.FirstOrDefault(m => a >= m.Start && a < m.End) is { Name: { } n } m ? $"{n}+{a - m.Start:x}" : "?";
+        if (frames.Length > 2 && s_details < 8 && Name(frames[^1]).StartsWith("ntdll", StringComparison.Ordinal) && Name(frames[^2]).StartsWith("KERNEL32", StringComparison.OrdinalIgnoreCase))
+        {
+            s_details++;
+            var sp = record->Registers[4];
+            MemoryInformation info;
+            var top = sp + bytes;
+            _ = WindowsInterop.VirtualQuery((void*)top, &info, (nuint)sizeof(MemoryInformation));
+            Console.WriteLine($"  detail: sp {sp:x}, {bytes} bytes, up to {top:x}; there: allocation {info.AllocationBase:x}, state {info.State:x}, protect {info.Protect:x}, {info.Size:x} bytes; {string.Join(" < ", frames.ToArray().Select(Name))}");
+            Console.WriteLine("  top: " + Convert.ToHexString(new ReadOnlySpan<byte>((byte*)(record + 1) + Math.Max(0, (int)bytes - 256), (int)Math.Min(bytes, 256))));
+        }
         var key = $"flags {flags} {(bytes == 0 ? "no stack " : "")}{(frames.Length > 1 ? frames.Length > 2 ? "3+" : "2" : "1")} frames, last {Name(frames[^1])}{(frames.Length > 1 ? " below " + Name(frames[^2]) : "")}";
         lock (s_where) s_where[key] = s_where.GetValueOrDefault(key) + 1;
     }

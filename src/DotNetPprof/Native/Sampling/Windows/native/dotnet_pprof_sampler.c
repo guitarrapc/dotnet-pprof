@@ -158,13 +158,16 @@ static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_by
     return ok;
 }
 
-// Where the stack of the thread is: the committed memory around its stack pointer, up to its base.
+// Where the stack of the thread is: the committed memory around its stack pointer, up to its base. VirtualQuery gives
+// one stretch of pages with the same protection at a time, and a stack can have several.
 static int find_stack(Slot *slot, u64 sp)
 {
     MemoryInfo info;
     if (VirtualQuery((const void *)sp, &info, sizeof info) == 0 || info.state != 0x1000) return 0;
     slot->stack_low = info.allocation_base;
     slot->stack_high = info.base + info.size;
+    while (VirtualQuery((const void *)slot->stack_high, &info, sizeof info) != 0 && info.state == 0x1000 && info.allocation_base == slot->stack_low)
+        slot->stack_high = info.base + info.size;
     return 1;
 }
 

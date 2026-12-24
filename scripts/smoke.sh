@@ -63,7 +63,7 @@ windows=""
 case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
 if [ -n "$windows" ]; then
   os_sampler "$console/out/cpu.pb.gz"
-  expect "$console/out/cpu.pb.gz" '\[bcryptprimitives\.dll\]'
+  expect "$console/out/cpu.pb.gz" '\[bcryptPrimitives\.dll\]'
   echo "ok: the Windows sampler, with native frames under Work.Hash"
 fi
 
