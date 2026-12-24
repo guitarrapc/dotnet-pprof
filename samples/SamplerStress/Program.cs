@@ -576,7 +576,7 @@ static partial class Exits
 static unsafe class Phase
 {
     private const int History = 256, WorkMicros = 1500, BinMicros = 50;
-    private sealed class Worker { public uint Tid; public readonly long[] Starts = new long[History]; public long Count; }
+    private sealed class Worker { public uint Tid; public readonly long[] Starts = new long[History]; public long Count; public readonly long[] All = new long[1 << 16]; }
 
     public static int Run(int seconds, string wait)
     {
@@ -592,6 +592,7 @@ static unsafe class Phase
                 if (wait == "sleep") Thread.Sleep(5); else signal.Wait();
                 var start = Stopwatch.GetTimestamp();
                 Volatile.Write(ref w.Starts[w.Count % History], start);
+                w.All[w.Count & 0xFFFF] = start;
                 Volatile.Write(ref w.Count, w.Count + 1);
                 while (Stopwatch.GetTimestamp() - start < work) { }
             }
@@ -608,6 +609,10 @@ static unsafe class Phase
                     signal.Release(workers.Length);
                 }
             }) { IsBackground = true });
+        // One thread that always runs: every look has a sample of it, with the moment it was planned for.
+        uint beacon = 0;
+        threads.Add(new Thread(() => { beacon = WindowsInterop.GetCurrentThreadId(); while (!Volatile.Read(ref stop)) { } }) { IsBackground = true });
+        var looks = new List<(long Target, long Wake, long Time)>();
         foreach (var t in threads) t.Start();
         Thread.Sleep(500);
 
@@ -618,6 +623,7 @@ static unsafe class Phase
         long outside = 0;
         void Look(NativeRecord* record)
         {
+            if (record->Tid == beacon) looks.Add((record->Target, record->Wake, record->Time));
             foreach (var w in workers)
             {
                 if (w.Tid != record->Tid) continue;
@@ -662,6 +668,26 @@ static unsafe class Phase
             Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
         Console.WriteLine($"the timer of the look ended so long after the thread woke (looks without a timer: {spun})");
         for (var i = 0; i < timers.Length; i++) Console.Write($"{i * BinMicros - 1000}:{timers[i]} ");
+        Console.WriteLine();
+        // Every look, by the time from the last waking of a worker to the moment it was planned for.
+        var starts = workers.SelectMany(w => w.All.Take((int)Math.Min(w.Count, w.All.Length))).Order().ToArray();
+        var planned = new long[30]; var done = new long[30]; var late = new long[30]; var lateness = new long[30];
+        foreach (var (target, wake, time) in looks)
+        {
+            if (target == 0) continue;
+            foreach (var (moment, counts) in new[] { (target, planned), (time, done) })
+            {
+                var at = Array.BinarySearch(starts, moment);
+                if (at < 0) at = ~at - 1;
+                if (at < 0) continue;
+                var bin = (moment - starts[at]) * 1_000_000 / Stopwatch.Frequency / 100;
+                if (bin >= 30) continue;
+                counts[bin]++;
+                if (counts == planned && wake > target) { late[bin]++; lateness[bin] += (wake - target) * 1_000_000 / Stopwatch.Frequency; }
+            }
+        }
+        Console.WriteLine($"all {looks.Count} looks by the time since a worker woke, in steps of 100 us: planned / done / of the planned ones late (mean us late)");
+        for (var i = 0; i < 30; i++) Console.Write($"{i * 100}:{planned[i]}/{done[i]}/{late[i]}({(late[i] > 0 ? lateness[i] / late[i] : 0)}) ");
         Console.WriteLine();
         Console.WriteLine("looks by part of the work: without a timer / timer ended as the thread woke / look right at the end of the timer / timer ended before the thread woke / after");
         for (var row = 0; row < 3; row++) Console.WriteLine($"part {row}: {kinds[row, 0]} / {kinds[row, 1]} / {kinds[row, 2]} / {kinds[row, 3]} / {kinds[row, 4]}");

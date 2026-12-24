@@ -85,6 +85,7 @@ internal unsafe struct NativeRecord
     public ulong Cycles;
     public long Interval;
     public long Wake;
+    public long Target;
     public uint StackBytes;
     public uint Flags;
     public fixed ulong Registers[17]; // Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8 .. R15, Rip

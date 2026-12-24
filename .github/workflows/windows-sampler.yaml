@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [check, check2, overhead 4, overhead 3]
-        options: [0, 5, 3845, 2053]
+        run: [phase]
+        options: [5, 2053]
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -25,10 +25,6 @@ jobs:
           cache: false
       - shell: bash
         run: |
-          run="${{ matrix.run }}"
+          dotnet build samples/SamplerStress -c Release --nologo -v q -o out
           export DPP_OPTIONS=${{ matrix.options }}
-          if [[ "$run" == overhead* ]]; then
-            dotnet build benchmarks/Overhead -c Release -p:PublishAot=false --nologo -v q -o ovh
-            for i in 1 2 3; do dotnet ovh/Overhead.dll --seconds 3 --runs 5 --threads ${run#* } --scenario "cpu"; done; exit
-          fi
-          for i in 1 2; do ./scripts/sampler-check.sh os wakes,bursts,busy,blocking,leaves,parallel; done
+          for i in 1 2; do timeout -k 5 120 ./out/SamplerStress.exe phase 40 sleep; done

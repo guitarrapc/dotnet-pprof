@@ -78,6 +78,7 @@ typedef struct
     u64 cycles; // of the thread, since its start
     i64 interval; // the mean time between two looks at this moment, in 100 ns
     i64 wake;     // EXPERIMENT: when the timer of this look ended, or 0
+    i64 target;   // EXPERIMENT: when the look was to be
     u32 stack_bytes;
     u32 flags;
     u64 regs[REG_COUNT];
@@ -202,7 +203,7 @@ static u8 *reserve(Sampler *s, u64 bytes)
 #define LOCK_TRY_ONLY 2
 #define LOCK_TAKEN 1
 
-static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context, i64 wake)
+static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context, i64 wake, i64 target)
 {
     // The room is there before the thread is stopped, and the stack is copied straight into it.
     Record *record = (Record *)reserve(s, sizeof(Record) + s->max_stack);
@@ -226,6 +227,7 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
     record->cycles = cycles;
     record->interval = interval;
     record->wake = wake;
+    record->target = target;
     for (i = 0; i < REG_COUNT; i++) record->regs[i] = ((u64 *)(context + CONTEXT_REGS))[i];
     record->size = (u32)((sizeof(Record) + record->stack_bytes + 7) & ~7ull);
     __atomic_store_n(&s->written, s->written + record->size, __ATOMIC_RELEASE);
@@ -377,7 +379,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             // first after a wait had up to three times its CPU time. The next look can be as near as any: it is not lost.
             QueryPerformanceCounter(&now);
             if (waited && !(s->options & 1) && (i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; continue; }
-            sample(s, slot, second, period, context, wake);
+            sample(s, slot, second, period, context, wake, guard ? target : 0);
         }
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);
         QueryPerformanceCounter(&now);
