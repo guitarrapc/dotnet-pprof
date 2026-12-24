@@ -22,6 +22,8 @@ switch (mode)
     case "accuracy": Accuracy.Run(names, A(1, "suspend") == "optimistic" ? 1u : 0, uint.Parse(A(2, "1")), A(3, "")); return 0;
     case "edges": Edges.Run(names, A(1, "suspend") == "optimistic" ? 1u : 0); return 0;
     case "overhead": Overhead.Run(); return 0;
+    case "exits": return Exits.Run();
+    case "exits-child": Exits.Child(args[1]); return 0;
     default: return 2;
 }
 
@@ -96,6 +98,7 @@ sealed unsafe class Sampling
     private readonly Dictionary<ulong, PerThread> _threads = [];
     public readonly List<(ulong Tid, ulong[] Stack, uint Flags, double Nanos)> Samples = [];
     public double Unplaced;
+    public long NotYetRun;
     public readonly List<double> Heads = [];
     public Stats Stats;
 
@@ -144,6 +147,7 @@ sealed unsafe class Sampling
             t.Previous = null;
             return;
         }
+        if (delta == 0) { NotYetRun++; return; } // ready to run, and did not since: the stack is still the one before, often that of a wait
         var stack = frames.ToArray();
         if (t.Previous is { } before)
         {
@@ -317,6 +321,47 @@ static class Edges
     }
 }
 
+/// <summary>A process that ends, or becomes another program, while its threads are being sampled: it must not stay.</summary>
+static unsafe partial class Exits
+{
+    public static int Run()
+    {
+        var bad = 0;
+        foreach (var how in new[] { "exec", "exit", "_exit", "return" })
+        {
+            var times = new List<double>();
+            for (var i = 0; i < 40; i++)
+            {
+                var start = Stopwatch.GetTimestamp();
+                using var p = Process.Start(Environment.ProcessPath!, [typeof(Exits).Assembly.Location, "exits-child", how]);
+                if (!p.WaitForExit(20_000)) { bad++; p.Kill(); }
+                times.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            }
+            Console.WriteLine($"{how}: 40 processes, stayed: {bad}, ms: median {times.Order().ElementAt(20):0} max {times.Max():0}");
+        }
+        return bad == 0 ? 0 : 3;
+    }
+
+    public static void Child(string how)
+    {
+        _ = Native.dpp_start(50, 0, 1);
+        for (var i = 0; i < 6; i++) new Thread(() => { while (true) Work.Json(); }) { IsBackground = true }.Start();
+        Thread.Sleep(Random.Shared.Next(20, 60));
+        var path = Marshal.StringToCoTaskMemUTF8("/usr/bin/true");
+        var argv = (nint*)NativeMemory.Alloc(16); argv[0] = path; argv[1] = 0;
+        var env = (nint*)NativeMemory.Alloc(8); env[0] = 0;
+        switch (how)
+        {
+            case "exec": Console.WriteLine($"execve failed {execve(path, argv, env)}"); break;
+            case "exit": Environment.Exit(0); break;
+            case "_exit": _exit(0); break;
+        }
+    }
+
+    [LibraryImport("libSystem")] private static partial int execve(nint path, nint* argv, nint* env);
+    [LibraryImport("libSystem")] private static partial void _exit(int code);
+}
+
 static class Overhead
 {
     public static void Run()
@@ -402,10 +447,11 @@ static partial class Stress
     {
         var stop = false;
         var only = Environment.GetEnvironmentVariable("KINDS")?.Split(',');
+        if (only is ["all"]) only = Kinds.Where(k => k != "deep").ToArray();
         for (var kind = 0; kind < Kinds.Length; kind++)
         {
             var k = kind;
-            if (only is null ? Kinds[k] == "deep" : !only.Contains(Kinds[k])) continue;
+            if (only is null ? Kinds[k] is "deep" or "recursion" : !only.Contains(Kinds[k])) continue;
             for (var copy = 0; copy < (Kinds[k] is "gc" or "processes" or "assemblies" ? 1 : 2); copy++)
                 new Thread(() => { while (!Volatile.Read(ref stop)) { One(Kinds[k]); Interlocked.Increment(ref Progress[k]); } }, 16 << 20) { IsBackground = true, Name = Kinds[k] }.Start();
         }
@@ -428,7 +474,7 @@ static partial class Stress
             for (var k = 0; k < Kinds.Length; k++)
             {
                 var now = Volatile.Read(ref Progress[k]);
-                still[k] = now == last[k] && (only is null ? Kinds[k] != "deep" : only.Contains(Kinds[k])) ? still[k] + 1 : 0;
+                still[k] = now == last[k] && (only is null ? Kinds[k] is not ("deep" or "recursion") : only.Contains(Kinds[k])) ? still[k] + 1 : 0;
                 last[k] = now;
                 if (still[k] == 400) { Console.WriteLine($"FROZEN after {clock.Elapsed.TotalSeconds:0.0}s: {Kinds[k]} made no progress for 40 s"); Console.Out.Flush(); Native_exit(3); }
             }
