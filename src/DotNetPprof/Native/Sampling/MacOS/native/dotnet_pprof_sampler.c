@@ -52,7 +52,7 @@ typedef struct { dpp_port port; int seen, seldom; uint64_t worked, awake, tid, c
 
 typedef struct {
     dpp_pthread thread, watcher;
-    _Atomic int stop;
+    _Atomic int stop, watcher_stop; // the watching thread leaves after the loop: the loop may hold a thread to its end
     _Atomic dpp_port port, watcher_port;
     // The thread that the loop is about to suspend or holds: a number for this very time (30 bits), its port (32 bits)
     // and PENDING or HELD. 0: none. Whoever takes it out resumes the thread.
@@ -308,7 +308,7 @@ static void *watch(void *argument) {
     dpp_port self = pthread_mach_thread_np(pthread_self());
     real_time(self, WATCH_NANOS);
     atomic_store(&s->watcher_port, self);
-    while (!atomic_load_explicit(&s->stop, memory_order_relaxed)) {
+    while (!atomic_load_explicit(&s->watcher_stop, memory_order_relaxed)) {
         mach_wait_until(mach_absolute_time() + from_ns(WATCH_NANOS));
         uint64_t hold = atomic_load(&s->hold);
         if (hold == 0) continue;
@@ -405,7 +405,7 @@ EXPORT sampler_t *dpp_sampler_start(uint32_t period_ns) {
     if (s->ring != 0 && s->known != 0 && pthread_create(&s->watcher, 0, watch, s) == 0) {
         while (atomic_load(&s->watcher_port) == 0) mach_wait_until(mach_absolute_time() + from_ns(50000));
         if (pthread_create(&s->thread, 0, run, s) == 0) return s;
-        atomic_store(&s->stop, 1);
+        atomic_store(&s->watcher_stop, 1);
         pthread_join(s->watcher, 0);
     }
     free(s->ring); free(s->known); free(s);
@@ -438,6 +438,7 @@ EXPORT uint32_t dpp_sampler_read(sampler_t *s, uint64_t *buffer, uint32_t bytes)
 EXPORT void dpp_sampler_stop(sampler_t *s, stats_t *stats) {
     atomic_store(&s->stop, 1);
     pthread_join(s->thread, 0);
+    atomic_store(&s->watcher_stop, 1);
     pthread_join(s->watcher, 0);
     *stats = s->stats;
 }
