@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, macos-15-intel]
-        what: [checks, exit, "stress none", "stress stress", "stress none server", "stress stress server"]
+        what: [checks, contend]
     name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -35,7 +35,20 @@ jobs:
           tail -8 /tmp/t.txt; exit ${bad:-0}
       - if: matrix.what == 'checks' && !cancelled()
         run: ./scripts/smoke.sh
-      - if: matrix.what != 'checks'
+      - if: matrix.what == 'contend'
+        run: |
+          cd samples/ConsoleSample; dotnet build -c Release --nologo -v q | grep -v warning
+          one() {
+            rm -rf out; dotnet run -c Release --no-build 2>&1 | grep "lock count" | tr '\n' ' '
+            go tool pprof -comments out/mutex.pb.gz | grep -c "OS\|dropped" | tr '\n' ' '
+            go tool pprof -top -cum out/mutex.pb.gz 2>/dev/null | awk 'NR < 12 && /Total|Work.Contend|Showing/' | tr '\n' ' '; echo
+          }
+          echo "== own sampler"; for i in 1 2 3 4 5 6 7 8 9 10; do one; done
+          go tool pprof -comments out/cpu.pb.gz | head -5; go tool pprof -top -cum out/mutex.pb.gz | head -20; go tool pprof -comments out/mutex.pb.gz
+          find bin -name "libdotnet_pprof_sampler.dylib" -delete
+          echo "== runtime sampler"; for i in 1 2 3 4 5 6 7 8 9 10; do one; done
+          go tool pprof -comments out/cpu.pb.gz | head -5
+      - if: matrix.what != 'checks' && matrix.what != 'contend'
         run: |
           dotnet build samples/SamplerStress -c Release --nologo -v q | grep -v warning
           app=samples/SamplerStress/bin/Release/net10.0/SamplerStress
