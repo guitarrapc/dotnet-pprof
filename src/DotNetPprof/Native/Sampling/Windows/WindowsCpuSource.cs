@@ -5,7 +5,7 @@ using static DotNetPprof.Native.Sampling.Windows.WindowsInterop;
 namespace DotNetPprof.Native.Sampling.Windows;
 
 /// <summary>
-/// Samples the threads of this process on Windows, without administrator rights: about every millisecond, each thread
+/// Samples the threads of this process on Windows, without administrator rights: at random moments, some hundred times a second, each thread
 /// that is on a CPU at that moment is suspended for some microseconds, its registers and its stack are copied, and it
 /// runs on. A sample has the CPU time that the thread used since its sample before (QueryThreadCycleTime).
 /// </summary>
@@ -145,8 +145,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     }
 
     public string CpuComment =>
-        "dotnet-pprof: on-CPU, sampled by the OS (Windows): about every millisecond the threads that are on a CPU are stopped for some microseconds; " +
-        "CPU time of each thread from its cycle counter, user and kernel mode; stacks by unwind tables";
+        "dotnet-pprof: on-CPU, sampled by the OS (Windows): at random moments the threads that are on a CPU are stopped for some microseconds; " +
+        "CPU time of each thread from its cycle counter, user and kernel mode; stacks by unwind tables; " +
+        "a function that runs for less than about 0.3 ms at a time right after a wait is approximate";
 
     public void OpenWindow(long start)
     {

@@ -230,8 +230,8 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
 
 // The loop may use a thirtieth of a core. It runs before everything else, so where every core is busy some thread has to
 // make room for it, and a thread that it stops can lose its core to another one and wait for its next turn. So with more
-// busy threads the looks are further apart, and it comes to 1000 to 2000 samples a second of all threads together. The
-// values are CPU time: they stay right.
+// to do the looks are further apart, and it comes to some hundred samples a second of all threads together. The values are
+// CPU time: they stay right.
 #define LOOP_SHARE 30
 #define WAKE_MICROSECONDS 30 // from the interrupt to the first look
 #define SHORTEST_WAIT 6000   // 0.6 ms in 100 ns: a timer of Windows cannot wait for less than 0.5 ms
