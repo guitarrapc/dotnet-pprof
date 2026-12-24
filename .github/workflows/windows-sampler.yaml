@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["check", "check 1", "overhead 4", "overhead 3", "stress 60 NOGC"]
+        run: ["check", "check 1", "check 2", "overhead 4", "overhead 3", "stress 60"]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:

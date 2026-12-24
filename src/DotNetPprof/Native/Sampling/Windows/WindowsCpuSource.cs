@@ -103,6 +103,10 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         {
             throw new ProfilerUnavailableException($"the OS CPU sampler needs {SamplerLibrary}.dll next to the app, and it could not be loaded: {e.Message}", e);
         }
+        // Exported by every Windows, but not documented: without them a process that ends while it is sampled could hang.
+        if (!NativeLibrary.TryLoad("ntdll.dll", out var ntdll) || !NativeLibrary.TryGetExport(ntdll, "LdrLockLoaderLock", out var lockLoader) ||
+            !NativeLibrary.TryGetExport(ntdll, "LdrUnlockLoaderLock", out var unlockLoader))
+            throw new ProfilerUnavailableException("this Windows has no LdrLockLoaderLock, which the OS CPU sampler needs.");
         _ = s_nanosPerCycle.Value;
         _process = OpenProcess(ProcessQueryInformation | ProcessVmRead, 0, (uint)Environment.ProcessId);
         _native = (NativeSampler*)NativeMemory.AllocZeroed((nuint)sizeof(NativeSampler));
@@ -113,10 +117,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->MaxStack = MaxStackBytes;
         _native->Processors = s_processors;
         _native->CyclesPerMillisecond = Math.Max(1, (long)(1e6 / s_nanosPerCycle.Value));
-        var ntdll = NativeLibrary.Load("ntdll");
-        _native->LockLoader = NativeLibrary.GetExport(ntdll, "LdrLockLoaderLock");
-        _native->UnlockLoader = NativeLibrary.GetExport(ntdll, "LdrUnlockLoaderLock");
-        _native->Guard = uint.Parse(Environment.GetEnvironmentVariable("DPP_GUARD") ?? "1");
+        _native->LockLoader = lockLoader;
+        _native->UnlockLoader = unlockLoader;
         _native->Period = _periodNanos / 100;
         _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
         _native->Data = _data.SafeWaitHandle.DangerousGetHandle();
@@ -128,8 +130,6 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         ready.Wait();
     }
 
-    internal static readonly Dictionary<string, double> Used = [];
-
     private Thread Run(string name, CountdownEvent ready, Action body)
     {
         var thread = new Thread(() =>
@@ -138,7 +138,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             lock (_gate) _own.Add((int)GetCurrentThreadId());
             ready.Signal();
             try { body(); }
-            finally { QueryThreadCycleTime(GetCurrentThread(), out var used); lock (Used) Used[name] = Used.GetValueOrDefault(name) + Nanos(used) / 1e6; ProfilerThreads.Remove(id); }
+            finally { ProfilerThreads.Remove(id); }
         }) { IsBackground = true, Name = name, Priority = ThreadPriority.Highest };
         thread.UnsafeStart();
         return thread;

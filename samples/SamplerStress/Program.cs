@@ -253,9 +253,9 @@ static unsafe partial class Stress
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
         var cores = Environment.ProcessorCount;
         Add("allocate", cores, Allocate);
-        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gc0", 1, () => GC.Collect(0));
-        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gc2", 1, () => { GC.Collect(2, GCCollectionMode.Forced, blocking: true); Thread.Sleep(5); });
-        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gcBackground", 1, () => { GC.Collect(2, GCCollectionMode.Optimized, blocking: false); Thread.Sleep(3); });
+        Add("gc0", 1, () => GC.Collect(0));
+        Add("gc2", 1, () => { GC.Collect(2, GCCollectionMode.Forced, blocking: true); Thread.Sleep(5); });
+        Add("gcBackground", 1, () => { GC.Collect(2, GCCollectionMode.Optimized, blocking: false); Thread.Sleep(3); });
         Add("exception", 2, Throw);
         Add("jit", 2, Jit);
         Add("assembly", 1, LoadAssembly);
@@ -335,7 +335,7 @@ static unsafe partial class Stress
                 var set = source.Stop();
                 var s = source.Statistics;
                 totals.Ticks += s.Ticks; totals.Samples += s.Samples; totals.Lost += s.Lost; totals.Failed += s.Failed; totals.Rescued += s.Rescued;
-                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy; totals.Woken += s.Woken;
+                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy;
                 walked += source.Walked; incomplete += source.Incomplete;
                 recordings++;
                 if (recordings % 4 == 0) Print();
@@ -350,7 +350,6 @@ static unsafe partial class Stress
         }
         if (frozen != "") { Console.WriteLine("FROZEN: " + frozen); Environment.Exit(2); }
         foreach (var (where, n) in s_where.OrderByDescending(x => x.Value).Take(12)) Console.WriteLine($"  not to the root {n,7}: {where}");
-        foreach (var (name, ms) in WindowsCpuSource.Used) Console.WriteLine($"  {name}: {ms:0} ms of CPU time");
         Console.WriteLine("steps a second without and with the sampler:");
         foreach (var name in workers.Select(w => w.Name).Distinct())
         {
@@ -365,7 +364,7 @@ static unsafe partial class Stress
         void Print()
         {
             double micros = 1e6 / Stopwatch.Frequency;
-            Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, woken {totals.Woken}, failed {totals.Failed}, rescued {totals.Rescued}, " +
+            Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, failed {totals.Failed}, rescued {totals.Rescued}, " +
                 $"stopped for {totals.HeldTotal * micros / Math.Max(1, totals.Samples):0.0} us on average, {totals.HeldMax * micros:0} us at most, after a wait of {totals.WaitTotal * micros / Math.Max(1, totals.Samples):0.0} us, {totals.WaitMax * micros:0} at most; " +
                 $"loop {totals.Busy * micros / Math.Max(1, totals.Ticks):0} us a tick; {100.0 * incomplete / Math.Max(1, walked):0.00} % of the stacks not to the root; {GC.CollectionCount(0)} GCs");
         }
@@ -409,22 +408,10 @@ static unsafe partial class Stress
         while (true) try { return Process.GetCurrentProcess().Modules; } catch (System.ComponentModel.Win32Exception) { }
     }
 
-    private static int s_details;
-
     private static void Where(ReadOnlySpan<ulong> frames, NativeRecord* record)
     {
         uint flags = record->Flags, bytes = record->StackBytes;
         string Name(ulong a) => s_modules.FirstOrDefault(m => a >= m.Start && a < m.End) is { Name: { } n } m ? $"{n}+{a - m.Start:x}" : "?";
-        if (frames.Length > 2 && s_details < 8 && Name(frames[^1]).StartsWith("ntdll", StringComparison.Ordinal) && Name(frames[^2]).StartsWith("KERNEL32", StringComparison.OrdinalIgnoreCase))
-        {
-            s_details++;
-            var sp = record->Registers[4];
-            MemoryInformation info;
-            var top = sp + bytes;
-            _ = WindowsInterop.VirtualQuery((void*)top, &info, (nuint)sizeof(MemoryInformation));
-            Console.WriteLine($"  detail: sp {sp:x}, {bytes} bytes, up to {top:x}; there: allocation {info.AllocationBase:x}, state {info.State:x}, protect {info.Protect:x}, {info.Size:x} bytes; {string.Join(" < ", frames.ToArray().Select(Name))}");
-            Console.WriteLine("  top: " + Convert.ToHexString(new ReadOnlySpan<byte>((byte*)(record + 1) + Math.Max(0, (int)bytes - 256), (int)Math.Min(bytes, 256))));
-        }
         var key = $"flags {flags} {(bytes == 0 ? "no stack " : "")}{(frames.Length > 1 ? frames.Length > 2 ? "3+" : "2" : "1")} frames, last {Name(frames[^1])}{(frames.Length > 1 ? " below " + Name(frames[^2]) : "")}";
         lock (s_where) s_where[key] = s_where.GetValueOrDefault(key) + 1;
     }
@@ -550,14 +537,17 @@ static partial class Exits
 
     /// <summary>
     /// ExitProcess ends the other threads first and only then the caller. A caller that the sampler had asked to stop at
-    /// that moment would stay stopped, as nobody is left to resume it. Dispose ends the sampler before an ordinary exit;
-    /// here it never does.
+    /// that moment would stay stopped, as nobody is left to resume it, if the sampler did not hold the loader lock then
+    /// (without it 6 of 3000 processes hung). In an app the profiler ends the sampler before an ordinary exit; here
+    /// nothing does.
     /// </summary>
-    public static int Run(int times, bool sampler)
+    public static int Run(int all, bool sampler)
     {
         var hung = 0;
         foreach (var way in s_ways)
         {
+            // Each of them writes an entry to the event log of Windows, which has room for so many.
+            var times = way == "FailFast" ? Math.Min(all, 20) : all;
             int ways = 0, next = 0, wrong = 0;
             var slowest = 0L;
             var runners = Enumerable.Range(0, 4).Select(_ => new Thread(() =>
