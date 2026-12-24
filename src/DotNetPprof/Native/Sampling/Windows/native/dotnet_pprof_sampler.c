@@ -324,15 +324,15 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     for (;;)
     {
         i64 due, asked, before, now, period = s->period;
-        int waited = 0;
-        i64 least = busy * 10000 / s->cycles_per_ms * (exact ? EXACT_SHARE : share);
+        int waited = 0, spin = exact && quiet < QUIET_LOOKS;
+        i64 least = busy * 10000 / s->cycles_per_ms * (spin ? EXACT_SHARE : share);
         u32 i, count, woke;
         u64 own;
         if (period < least) period = least;
         due = random_time(&random, period);
         // Every time on another core: where all are busy, the thread that has to make room is not always the same one.
         SetThreadIdealProcessor(CURRENT_THREAD, (u32)(s->ticks % s->processors));
-        if (exact && quiet < QUIET_LOOKS)
+        if (spin)
         {
             QueryPerformanceCounter(&now);
             if (!spun) target = now;
