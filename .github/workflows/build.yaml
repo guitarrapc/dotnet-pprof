@@ -45,9 +45,9 @@ jobs:
         shell: bash
         run: |
           app=samples/SamplerStress/bin/Release/net10.0/SamplerStress.exe
-          for check in "unwind" "walk 10" "stress 30" "exit 100"; do
+          for check in "unwind" "walk 10" "stress 30" "exit 100" "long 40"; do
             echo "== $check"
-            timeout -k 5 180 $app $check || { echo "::error::SamplerStress $check: exit code $? (124: no answer, 2: frozen, 3: wrong stacks)"; exit 1; }
+            timeout -k 5 180 $app $check || { echo "::error::SamplerStress $check: exit code $? (124: no answer, 2: frozen, 3: wrong stacks, or handles left open)"; exit 1; }
           done
 
   native:
