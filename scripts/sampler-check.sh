@@ -14,7 +14,7 @@ bad=0
 for expected in "$out"/*.expected.txt; do
   name="$(basename "$expected" .expected.txt)"
   profile="$out/$name.cpu.pb.gz"
-  top="$(go tool pprof -top -cum -nodecount=3000 -unit=ms "$profile" 2>/dev/null)"
+  top="$(go tool pprof -top -cum -nodecount=3000 -nodefraction=0 -unit=ms "$profile" 2>/dev/null)"
   total="$(sed -nE 's/.*Total samples = ([0-9.]+)ms.*/\1/p' <<<"$top")"
   echo "== $name ($sampler)"
   printf '%-24s %10s %10s %8s\n' function "OS ms" "profile ms" ratio

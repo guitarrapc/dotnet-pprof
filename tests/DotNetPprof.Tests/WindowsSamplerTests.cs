@@ -167,8 +167,33 @@ public partial class WindowsSamplerTests
         // The OS counts that time in steps of 15.6 ms.
         Assert.InRange(perThread[burns.Id], (after - before) * 0.85 - 32, (after - before) * 1.15 + 32);
         Assert.True(perThread.GetValueOrDefault(waits.Id) < 50, $"{perThread.GetValueOrDefault(waits.Id)} ms for a thread that waits");
-        // The sampler's own threads are not the app's. (A thread of a recording before, which ends just now, can be there.)
-        Assert.DoesNotContain(set.ThreadNames.Values, name => name is "dotnet-pprof sampler" or "dotnet-pprof watch" or "dotnet-pprof reader");
+        // The sampler's own threads are not the app's. (Those of a recording before, which end just now, can be there.)
+        foreach (var (id, name) in set.ThreadNames)
+            if (name.StartsWith("dotnet-pprof", StringComparison.Ordinal))
+                Assert.True(perThread.GetValueOrDefault(id) < 5, $"{perThread.GetValueOrDefault(id)} ms of the sampler's own thread {name}");
+    }
+
+    [Fact]
+    public void CPU_time_from_before_the_window_is_in_no_sample()
+    {
+        SkipElsewhere();
+        var burns = new Spinner(wait: false);
+        Thread.Sleep(1000); // much more than any window below
+        for (var i = 0; i < 20; i++)
+        {
+            using var source = new WindowsCpuSource(1_000_000);
+            source.Start();
+            Thread.Sleep(20);
+            var clock = Stopwatch.StartNew();
+            source.OpenWindow(Stopwatch.GetTimestamp());
+            Thread.Sleep(20);
+            source.CloseWindow(Stopwatch.GetTimestamp());
+            var most = clock.Elapsed.TotalMilliseconds + 5;
+            Thread.Sleep(20); // what runs on until the stop is not in it either
+            var time = source.Stop().Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / 1e6;
+            Assert.InRange(time, 0, most);
+        }
+        burns.End();
     }
 
     [Fact]

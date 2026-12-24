@@ -14,7 +14,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
 //   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them:
 //                                    exit code 3 when more than 0.5 % have a wrong caller or 2 % stop too early
-//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, for comparison]
+//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, or "none", for comparison]
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s (macOS: 40 s)
 //   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
@@ -253,9 +253,9 @@ static unsafe partial class Stress
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
         var cores = Environment.ProcessorCount;
         Add("allocate", cores, Allocate);
-        Add("gc0", 1, () => GC.Collect(0));
-        Add("gc2", 1, () => { GC.Collect(2, GCCollectionMode.Forced, blocking: true); Thread.Sleep(5); });
-        Add("gcBackground", 1, () => { GC.Collect(2, GCCollectionMode.Optimized, blocking: false); Thread.Sleep(3); });
+        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gc0", 1, () => GC.Collect(0));
+        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gc2", 1, () => { GC.Collect(2, GCCollectionMode.Forced, blocking: true); Thread.Sleep(5); });
+        if (Environment.GetEnvironmentVariable("NOGC") != "1") Add("gcBackground", 1, () => { GC.Collect(2, GCCollectionMode.Optimized, blocking: false); Thread.Sleep(3); });
         Add("exception", 2, Throw);
         Add("jit", 2, Jit);
         Add("assembly", 1, LoadAssembly);
@@ -310,6 +310,13 @@ static unsafe partial class Stress
             else if (native)
             {
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
+                if (sampler == "none")
+                {
+                    if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
+                    frozen = Check(workers);
+                    recordings++;
+                    continue;
+                }
                 if (sampler == "runtime")
                 {
                     using (DotNetPprof.Pprof.Start(new() { Cpu = Path.Combine(Path.GetTempPath(), $"stress-{Environment.ProcessId}.pb.gz"), CpuSampler = DotNetPprof.CpuSampler.Runtime }))
@@ -328,7 +335,7 @@ static unsafe partial class Stress
                 var set = source.Stop();
                 var s = source.Statistics;
                 totals.Ticks += s.Ticks; totals.Samples += s.Samples; totals.Lost += s.Lost; totals.Failed += s.Failed; totals.Rescued += s.Rescued;
-                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy;
+                totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy; totals.CrowdedTicks += s.CrowdedTicks;
                 walked += source.Walked; incomplete += source.Incomplete;
                 recordings++;
                 if (recordings % 4 == 0) Print();
@@ -358,7 +365,7 @@ static unsafe partial class Stress
         void Print()
         {
             double micros = 1e6 / Stopwatch.Frequency;
-            Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, failed {totals.Failed}, rescued {totals.Rescued}, " +
+            Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks ({totals.CrowdedTicks} crowded), lost {totals.Lost}, failed {totals.Failed}, rescued {totals.Rescued}, " +
                 $"stopped for {totals.HeldTotal * micros / Math.Max(1, totals.Samples):0.0} us on average, {totals.HeldMax * micros:0} us at most, after a wait of {totals.WaitTotal * micros / Math.Max(1, totals.Samples):0.0} us, {totals.WaitMax * micros:0} at most; " +
                 $"loop {totals.Busy * micros / Math.Max(1, totals.Ticks):0} us a tick; {100.0 * incomplete / Math.Max(1, walked):0.00} % of the stacks not to the root; {GC.CollectionCount(0)} GCs");
         }

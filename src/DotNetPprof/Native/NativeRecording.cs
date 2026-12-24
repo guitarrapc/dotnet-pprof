@@ -71,7 +71,9 @@ internal sealed class NativeRecording
         OperatingSystem.IsLinux() ? null
         : OperatingSystem.IsWindows()
             ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64 ? "the OS CPU sampler on Windows is for x64 only for now"
-            : !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on Windows does not work under NativeAOT for now" : null
+            : !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on Windows does not work under NativeAOT for now"
+            // It looks which threads are on a CPU: with one core there is none beside it.
+            : Environment.ProcessorCount == 1 ? "the OS CPU sampler on Windows needs more than one core" : null
         : OperatingSystem.IsMacOS()
             ? !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on macOS does not work under NativeAOT for now"
             // Apple's translation has been reported to hang in thread_suspend: https://developer.apple.com/forums/thread/701137

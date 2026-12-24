@@ -233,20 +233,25 @@ static unsafe partial class ThreadCpu
 
     public static long Nanos()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            GetThreadTimes(GetCurrentThread(), out _, out _, out var kernel, out var user);
-            return (kernel + user) * 100;
-        }
+        if (OperatingSystem.IsWindows()) return (long)(Units() * NanosPerCycle.Value);
         long* time = stackalloc long[2];
         clock_gettime(OperatingSystem.IsMacOS() ? 16 : 3, time); // CLOCK_THREAD_CPUTIME_ID
         return time[0] * 1_000_000_000 + time[1];
     }
 
+    // GetThreadTimes goes on in steps of 15.6 ms, and whoever runs at that moment gets the whole step: threads that work
+    // for a few milliseconds at a time were at 0.6 to 1.9 of their cycles there. The cycle counter has one rate; the
+    // fastest of several spins against the clock is the one that nothing interrupted.
+    private static readonly Lazy<double> NanosPerCycle = new(() => Enumerable.Range(0, 10).Min(_ =>
+    {
+        var (units, start) = (Units(), Stopwatch.GetTimestamp());
+        while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < 10) { }
+        return Stopwatch.GetElapsedTime(start).TotalNanoseconds / (Units() - units);
+    }));
+
     [LibraryImport("libc")] private static partial int clock_gettime(int clock, long* time);
     [LibraryImport("kernel32")] private static partial nint GetCurrentThread();
     [LibraryImport("kernel32")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool QueryThreadCycleTime(nint thread, out ulong cycles);
-    [LibraryImport("kernel32")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool GetThreadTimes(nint thread, out long creation, out long exit, out long kernel, out long user);
 }
 
 static partial class Work
