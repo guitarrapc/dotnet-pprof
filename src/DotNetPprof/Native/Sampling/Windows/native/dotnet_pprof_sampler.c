@@ -112,7 +112,8 @@ typedef struct
     // stopped: a thread that lost its core at that moment stops when it gets one again, and is not held up by us.
     volatile u64 held_total, held_max, wait_total, wait_max;
     volatile u64 busy;                 // ticks of the clock spent outside the wait
-    volatile u64 woken;                // threads left out, as they had only just been woken
+    volatile u64 woken;                // threads left out, as they had only just been woken; EXPERIMENT 4: late looks
+    volatile u64 grid;                 // EXPERIMENT: the time between two ends of a timer, in 100 ns
 } Sampler;
 
 static HANDLE take(HANDLE volatile *held) { return __atomic_exchange_n(held, (HANDLE)0, __ATOMIC_SEQ_CST); }
@@ -132,7 +133,7 @@ static void longest(volatile u64 *max, volatile u64 *total, u64 ticks)
 }
 
 // The window. Returns 0 when the thread could not be stopped or read (it is ending).
-static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_bytes, u32 *flags)
+static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_bytes, u32 *flags, i64 *stopped)
 {
     i64 t0, t1, t2;
     u64 low = slot->stack_low, high = slot->stack_high, got = 0;
@@ -147,6 +148,7 @@ static int capture(Sampler *s, Slot *slot, u8 *context, u8 *stack, u32 *stack_by
     // It returns when the thread has really stopped: SuspendThread only asks for it.
     ok = GetThreadContext(slot->thread, context);
     QueryPerformanceCounter(&t1);
+    *stopped = t1;
     if (ok)
     {
         u64 sp = ((u64 *)(context + CONTEXT_REGS))[REG_SP];
@@ -212,14 +214,13 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
         u64 cookie = 0;
         int taken;
         if (s->lock_loader(LOCK_TRY_ONLY, &disposition, &cookie) < 0 || disposition != LOCK_TAKEN) { s->failed++; return; }
-        taken = capture(s, slot, context, (u8 *)(record + 1), &record->stack_bytes, &record->flags);
+        taken = capture(s, slot, context, (u8 *)(record + 1), &record->stack_bytes, &record->flags, &record->time);
         s->unlock_loader(0, cookie);
         if (!taken) { s->failed++; return; }
         // The first sample of a thread, or one that runs on another stack now (a fiber).
         if (regs[REG_SP] >= slot->stack_low && regs[REG_SP] < slot->stack_high) break;
         if (!find_stack(slot, regs[REG_SP])) break;
     }
-    QueryPerformanceCounter(&record->time);
     record->tid = slot->tid;
     record->cycles = cycles;
     record->interval = interval;
@@ -273,6 +274,25 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     SetThreadPriority(CURRENT_THREAD, THREAD_PRIORITY_TIME_CRITICAL);
     handles[0] = s->stop;
     handles[1] = timer;
+    i64 guard = 0, target;
+    if (s->options & 4)
+    {
+        // A timer ends at an interrupt of the clock. The least time from one to the next:
+        i64 last = 0, at, one = -1, least = 0;
+        int n;
+        for (n = 0; n < 12; n++)
+        {
+            SetWaitableTimer(timer, &one, 0, 0, 0, 0);
+            WaitForSingleObject(timer, 0xFFFFFFFFu);
+            QueryPerformanceCounter(&at);
+            if (n > 0 && (least == 0 || at - last < least)) least = at - last;
+            last = at;
+        }
+        s->grid = (u64)(least * 10000000 / frequency);
+        if (s->grid <= 20000) guard = least + least / 8; // otherwise as without the option
+        if ((s->options >> 8) != 0) share = (i64)(s->options >> 8);
+    }
+    QueryPerformanceCounter(&target);
     for (;;)
     {
         i64 due, asked, before, now, period = s->period;
@@ -285,7 +305,29 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         waited = due >= SHORTEST_WAIT;
         // Every time on another core: where all are busy, the thread that has to make room is not always the same one.
         SetThreadIdealProcessor(CURRENT_THREAD, (u32)(s->ticks % s->processors));
-        if (waited)
+        if (guard)
+        {
+            // The look is at its own moment, between two interrupts: the timer ends at the last interrupt before it.
+            i64 rest;
+            waited = 0;
+            target += due * frequency / 10000000;
+            QueryPerformanceCounter(&now);
+            if (target < now) target = now;
+            rest = target - now;
+            if (rest > guard)
+            {
+                due = -((rest - guard) * 10000000 / frequency);
+                if (due > -1) due = -1;
+                if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
+                woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
+                if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
+                QueryPerformanceCounter(&now);
+                if (now > target) s->woken++;
+            }
+            else if (WaitForSingleObject(s->stop, 0) == 0) break;
+            do { __builtin_ia32_pause(); QueryPerformanceCounter(&before); } while (before < target);
+        }
+        else if (waited)
         {
             due = -due;
             if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }

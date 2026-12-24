@@ -638,7 +638,7 @@ static unsafe class Phase
         Volatile.Write(ref stop, true);
         var bursts = workers.Sum(w => Volatile.Read(ref w.Count));
         var mean = bins.Average();
-        Console.WriteLine($"{wait}, options {Environment.GetEnvironmentVariable("DPP_OPTIONS") ?? "0"}: {statistics.Ticks} looks, {statistics.Samples} samples, {statistics.Woken} left out as just woken, {bursts} times at work, {outside} samples outside the work");
+        Console.WriteLine($"{wait}, options {Environment.GetEnvironmentVariable("DPP_OPTIONS") ?? "0"}: {statistics.Ticks} looks, {statistics.Samples} samples, {statistics.Woken} left out as just woken (option 4: late), timer every {statistics.Grid / 10.0:0} us, {bursts} times at work, {outside} samples outside the work");
         Console.WriteLine("microseconds since the thread woke: looks that saw it there, and against the mean (1.00 everywhere: no bias)");
         for (var i = 0; i < bins.Length; i++)
             Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
