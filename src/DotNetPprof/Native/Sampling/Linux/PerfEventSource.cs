@@ -164,6 +164,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <summary>The samples count only from <see cref="OpenWindow"/> on: other parts of the recording start after this one.</summary>
     internal bool WaitForWindow { init { if (value) _from = ulong.MaxValue; } }
 
+    public string CpuComment => NativeProfileConverter.OsCpuComment;
+
     /// <summary>The samples from <paramref name="start"/> on count.</summary>
     public void OpenWindow(long start)
     {

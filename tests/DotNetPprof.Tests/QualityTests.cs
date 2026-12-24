@@ -71,20 +71,117 @@ public sealed class QualityTests : IDisposable
         AssertCommentsHaveIssues(output);
     }
 
-    [Fact]
-    public void RuntimeSamplerMeasuresItsLoss()
+    /// <summary>The share of a function, the top entry included, can be wrong: the profile must say so, to a reader and to a program.</summary>
+    private static void AssertSaysTheSharesMayBeWrong(PprofOutput output)
+    {
+        var quality = output.Quality!;
+        Assert.Equal(QualityLevel.Degraded, quality.Level);
+        var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
+        Assert.True(issue.Degrades);
+        Assert.StartsWith("APPROXIMATE cpu: ", issue.Message);
+        Assert.Contains("The share of a function, the top entry included, can be far from", issue.Message);
+        Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);
+    }
+
+    /// <summary>The amounts are the OS's: what is left to say is the sampler's limit with short code, and that does not degrade.</summary>
+    private static void AssertSaysOnlyTheLimit(PprofOutput output, string kind)
+    {
+        var issue = Assert.Single(output.Quality!.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
+        Assert.False(issue.Degrades);
+        Assert.StartsWith($"{kind}: ", issue.Message);
+        Assert.Contains("The share of a function is APPROXIMATE", issue.Message);
+        Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);
+    }
+
+    // Reading the CPU time of the threads is slow on macOS, and this process has many: there the profile is Degraded
+    // for it, which is what it should say.
+    private static bool ReadTooSeldom(RecordingQuality quality) =>
+        quality.Issues.Any(i => i.Degrades && i.Message.StartsWith("APPROXIMATE cpu: the CPU time of the threads could be read only every "));
+
+    private PprofOutput RuntimeCpu()
     {
         var path = Path.Combine(_dir, "cpu.pb.gz");
         var session = Pprof.Start(new PprofOptions { Cpu = path, CpuSampler = CpuSampler.Runtime });
         Spin(TimeSpan.FromMilliseconds(300));
-        var output = Assert.Single(session.Stop().Outputs);
+        return Assert.Single(session.Stop().Outputs);
+    }
+
+    [Fact]
+    public void RuntimeSamplerWithTheCpuTimeOfTheOsIsOk()
+    {
+        var output = RuntimeCpu();
 
         var quality = Assert.IsType<RecordingQuality>(output.Quality);
         Assert.Equal(ProfileSource.Runtime, quality.Source);
         Assert.True(quality.Samples > 0);
         Assert.Equal(0, quality.LossRatio); // measured: nothing was dropped
-        // Asked for: an approximation by choice, not a fallback.
+        Assert.DoesNotContain(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback); // asked for, so no fallback
+        Assert.Contains(Comments(output.Path), c => c.StartsWith("dotnet-pprof: CPU time of each thread from the OS"));
+        if (ReadTooSeldom(quality)) return; // this machine: a fact of the recording, and it says so
         Assert.Equal(QualityLevel.Ok, quality.Level);
+        AssertSaysOnlyTheLimit(output, "cpu");
+    }
+
+    [Fact]
+    public void RuntimeSamplerWithoutTheCpuTimeOfTheOsIsDegraded()
+    {
+        ThreadCpuLog.TestUnavailable = true;
+        PprofOutput output;
+        try { output = RuntimeCpu(); }
+        finally { ThreadCpuLog.TestUnavailable = false; }
+
+        Assert.True(output.Quality!.Samples > 0);
+        AssertSaysTheSharesMayBeWrong(output);
+        Assert.Contains("the CPU time that the OS counted for each thread could not be read", output.Quality.Issues.Single(i => i.Kind == QualityIssueKind.RuntimeSampler).Message);
+    }
+
+    [Fact]
+    public void WallFromTheRuntimeSamplerSaysItsLimit()
+    {
+        var path = Path.Combine(_dir, "wall.pb.gz");
+        PerfEventSource.TestMmapErrno = 1; // no OS sampler (Linux): elsewhere the wall profile is the runtime's anyway
+        PprofResult result;
+        try
+        {
+            var session = Pprof.Start(new PprofOptions { Wall = path });
+            Spin(TimeSpan.FromMilliseconds(200));
+            result = session.Stop();
+        }
+        finally { PerfEventSource.TestMmapErrno = null; }
+
+        var output = Assert.Single(result.Outputs);
+        Assert.True(output.Written, output.Error?.Message);
+        Assert.Equal(ProfileSource.Runtime, output.Quality!.Source);
+        AssertSaysOnlyTheLimit(output, "wall");
+    }
+
+    [Fact]
+    public void BenchmarkListSaysThatItsCpuProfilesAreApproximate()
+    {
+        // A benchmark is made of short functions, which the runtime's sampler places badly whatever the OS counted.
+        var diagnoser = new BenchmarkDotNet.PprofDiagnoser([ProfileKind.Cpu]);
+        foreach (var benchmark in new[] { "Bench.A", "Bench.B" })
+        {
+            var recording = ProfileRecording.Start([ProfileKind.Cpu], Environment.ProcessId, cpuSampler: CpuSampler.Runtime);
+            recording.Benchmark = true; // as the diagnoser starts it
+            Spin(TimeSpan.FromMilliseconds(100));
+            var (profiles, errors) = recording.StopPartial(Stopwatch.GetTimestamp());
+            diagnoser.Save(benchmark, _dir, benchmark, profiles, errors);
+        }
+        var log = new global::BenchmarkDotNet.Loggers.AccumulationLogger();
+        diagnoser.DisplayResults(log);
+        var text = log.GetLog();
+
+        Assert.DoesNotContain("[ok", text);
+        Assert.Contains("Bench.A: cpu [DEGRADED (RuntimeSampler), runtime, ", text);
+        Assert.Contains("Bench.B: cpu [DEGRADED (RuntimeSampler), runtime, ", text);
+        // The reason once for both, not once per benchmark.
+        // Where reading the threads' CPU time is slow (macOS), a profile has that reason and not the benchmark's.
+        if (diagnoser.DegradedLines().Any(l => l.Contains("the CPU time of the threads could be read only every "))) return;
+        var reason = Assert.Single(diagnoser.DegradedLines());
+        Assert.StartsWith("2 profiles are degraded (marked above): APPROXIMATE for a benchmark: ", reason);
+        Assert.Contains("a short call into native code (P/Invoke) many times its share", reason);
+        Assert.Contains(reason, text);
     }
 
     [Fact]
@@ -118,6 +215,7 @@ public sealed class QualityTests : IDisposable
         var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback);
         Assert.True(issue.Degrades);
         Assert.Contains("mmap", issue.Message);
+        AssertSaysOnlyTheLimit(output, "cpu"); // the amounts are the OS's CPU time, also after a fallback
         AssertCommentsHaveIssues(output);
         // One line on stderr says so.
         var line = Assert.Single(captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
@@ -393,7 +491,25 @@ public sealed class QualitySummaryTests
     {
         var q = new RecordingQuality(ProfileSource.Runtime) { Samples = 1937, Duration = TimeSpan.FromMilliseconds(2381) };
         q.Add(new QualityIssue(QualityIssueKind.StacksTruncated, "cut", degrades: false));
-        Assert.Equal("ok, runtime, 1937 samples, 2.4 s", q.Summary());
+        Assert.Equal("ok, note StacksTruncated, runtime, 1937 samples, 2.4 s", q.Summary());
+    }
+
+    [Fact]
+    public void OkProfileWithNothingToSay()
+    {
+        var q = new RecordingQuality(ProfileSource.Os) { Samples = 1937, Duration = TimeSpan.FromMilliseconds(2381) };
+        Assert.Equal("ok, os, 1937 samples, 2.4 s", q.Summary());
+    }
+
+    // What the header of the HTTP endpoints says: an "ok" names what it does not cover.
+    [Fact]
+    public void HeaderNamesTheNotesOfAnOkProfile()
+    {
+        var q = new RecordingQuality(ProfileSource.Runtime);
+        q.Add(new QualityIssue(QualityIssueKind.RuntimeSampler, "limit", degrades: false));
+        Assert.Equal("ok; notes=RuntimeSampler; source=runtime", PprofEndpoints.QualityHeaderValue(q));
+        q.Add(new QualityIssue(QualityIssueKind.RuntimeSampler, "more", degrades: true));
+        Assert.Equal("degraded; issues=RuntimeSampler; source=runtime", PprofEndpoints.QualityHeaderValue(q));
     }
 
     [Fact]

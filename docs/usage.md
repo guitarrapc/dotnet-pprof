@@ -4,7 +4,7 @@ This page walks through the whole loop with real output: add one line to your ap
 
 For real problems found and fixed with these steps (slow code and memory leaks, console and ASP.NET Core), see [examples.md](examples.md). For agents and scripts, see [agents.md](agents.md).
 
-All output on this page was recorded with the samples in this repository (.NET 10, Go 1.24, Linux x64). macOS and Windows give the same kind of output; their CPU profile comes from the runtime's sampler, so its numbers and native frames differ (see below).
+All output on this page was recorded with the samples in this repository (.NET 10, Go 1.24, Linux x64). macOS and Windows give the same kind of output; on macOS the CPU profile comes from the runtime's sampler, so its numbers and native frames differ (see below).
 
 - [What you need](#what-you-need)
 - [1. Console app: one line, files on exit](#1-console-app-one-line-files-on-exit)
@@ -75,7 +75,7 @@ Duration: 3.56s, Total samples = 4.09s (114.94%)
      ...
 ```
 
-On Linux the CPU profile is sampled by the OS: every thread and all code, the native libraries (`[libcrypto.so.3]` under `Work.Hash`) and the time in the kernel (`[kernel]`) included, so a plain `-top` shows native frames first; `-show` keeps the C# frames (`-top -cum` shows them all). The `dotnet-pprof ...` lines in the header are comments written by this library: how the profile was sampled, and whether anything was lost. On Windows and macOS the CPU profile comes from the runtime's sampler and says it is approximate. (The GIF above was recorded with that sampler.)
+On Linux the CPU profile is sampled by the OS: every thread and all code, the native libraries (`[libcrypto.so.3]` under `Work.Hash`) and the time in the kernel (`[kernel]`) included, so a plain `-top` shows native frames first; `-show` keeps the C# frames (`-top -cum` shows them all). The `dotnet-pprof ...` lines in the header are comments written by this library: how the profile was sampled, and whether anything was lost. On Windows x64 it is the same, with the time in the kernel at the function that called it (`[ntdll.dll]`). On macOS the stacks come from the runtime's sampler and the amounts from the CPU time that the OS counted for each thread: no native frames, and a function that runs for less than about a millisecond at a time can be misplaced (the comments say so). (The GIF above was recorded with that sampler.)
 
 ## 2. Web app: `go tool pprof <URL>`
 
@@ -134,7 +134,7 @@ Showing top 6 nodes out of 44
 
 | Endpoint | What | Default `seconds` |
 |---|---|---|
-| `/debug/pprof/profile` | CPU (Linux: every thread, all code, kernel time included; elsewhere threads running managed code) | 30 |
+| `/debug/pprof/profile` | CPU (Linux and Windows x64: every thread, all code, kernel time included; elsewhere threads running managed code) | 30 |
 | `/debug/pprof/wall` | Wall clock (also waiting threads; on Linux from the OS, see [native.md](native.md)) | 30 |
 | `/debug/pprof/allocs` | Allocations, with the type as the leaf frame `[alloc] TypeName` | 10 |
 | `/debug/pprof/mutex` | Lock contention (count and wait time) | 10 |

@@ -49,12 +49,22 @@ echo "ok: function names have no parameter list"
 # Instructions of JIT code: its code is saved (CodeDirectory) where the OS sampler runs (Linux).
 # Where perf_event_open is refused (perf_event_paranoid above 2, as on the arm64 runners before the
 # sysctl below), the profile comes from the SampleProfiler, which has no instruction addresses.
-if [ "$(uname -s)" = Linux ] && go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "APPROXIMATE cpu"; then
+if [ "$(uname -s)" = Linux ] && go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler"; then
   echo "skip: -disasm of JIT code needs the OS sampler (perf_event_paranoid is $(cat /proc/sys/kernel/perf_event_paranoid))"
 elif [ "$(uname -s)" = Linux ]; then
   go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | grep -Eq '^ +[^ ]+ +[^ ]+ +[0-9a-f]{8,}: ' \
     || { go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | head -20; fail "-disasm shows no instructions of the JIT code of Work.Hash"; }
   echo "ok: -disasm shows the JIT code of Work.Hash"
+fi
+
+# The OS sampler where there is one: on Windows it needs no rights, so it always runs.
+os_sampler() { go tool pprof -comments "$1" | grep -q "sampled by the OS (Windows)" || { go tool pprof -comments "$1"; fail "$1 is not from the Windows sampler"; }; }
+windows=""
+case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
+if [ -n "$windows" ]; then
+  os_sampler "$console/out/cpu.pb.gz"
+  expect "$console/out/cpu.pb.gz" '\[bcryptPrimitives\.dll\]'
+  echo "ok: the Windows sampler, with native frames under Work.Hash"
 fi
 
 for exit in --exit --exit-while-stopping; do
@@ -364,9 +374,17 @@ if [ "$(uname -s)" = Linux ]; then
     if command -v cc >/dev/null; then
       cc -o "$work/noperf_exec" "$root/scripts/noperf_exec.c"
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf" --cpu-only --no-block >/dev/null
-      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "APPROXIMATE cpu" \
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler, because" \
         || fail "jit cpu without perf_event: no fallback note: $(go tool pprof -comments "$work/check-noperf/cpu.pb.gz")"
-      echo "ok: without perf_event the jit cpu profile falls back and says it is approximate"
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "The share of a function is APPROXIMATE" \
+        || fail "jit cpu without perf_event: nothing says what the runtime's sampler cannot place"
+      echo "ok: without perf_event the jit cpu profile falls back and says so"
+      # Its amounts are the CPU time that the OS counted for each thread, as with the OS sampler.
+      cp "$work/check-noperf/expected.txt" "$work/check-out/expected.txt"
+      near "jit cpu without perf_event Spin1000" "$(cum_ms "$work/check-noperf/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
+      near "jit cpu without perf_event HoldLock" "$(cum_ms "$work/check-noperf/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
+      asleep="$(cum_ms "$work/check-noperf/cpu.pb.gz" Sleep1000 || true)"
+      awk -v v="${asleep:-0}" 'BEGIN { exit !(v < 20) }' || fail "jit cpu without perf_event: a sleeping thread has $asleep ms of CPU time"
       # The wall profile falls back to the runtime's SampleProfiler, with the same values.
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf-wall" --no-block >/dev/null
       cp "$work/check-noperf-wall/expected.txt" "$work/check-out/expected.txt"
@@ -473,9 +491,22 @@ dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/out" --nologo -v q
 if (cd "$pkg/out" && find . \( -iname 'msdia140.dll' -o -iname 'KernelTraceControl*.dll' \) ! -path './msdia140.dll') | grep -q .; then
   ls -R "$pkg/out"; fail "the output has TraceEvent's Windows native files"
 fi
+[ -f "$pkg/out/runtimes/win-x64/native/dotnet_pprof_sampler.dll" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the Windows sampler"; }
 echo "ok: the app's own msdia140.dll is kept, TraceEvent's files are not copied"
 dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/keep" -p:DotNetPprofKeepTraceEventNative=true --nologo -v q
 [ -f "$pkg/keep/amd64/msdia140.dll" ] || fail "DotNetPprofKeepTraceEventNative=true does not keep TraceEvent's files"
 echo "ok: DotNetPprofKeepTraceEventNative=true keeps them"
+
+# The cpu profile of the runtime's sampler, with the CPU time the OS counted per thread: a profile that says Ok has
+# each function at its own CPU time, on every OS (one that says Degraded is not held to it).
+CHECK=1 "$root/scripts/sampler-check.sh" runtime ordinary,idle || fail "a cpu profile of the runtime's sampler says Ok and is off"
+echo "ok: an Ok cpu profile of the runtime's sampler has each function at its CPU time"
+
+if [ -n "$windows" ]; then
+  # The Windows sampler, also with functions under a millisecond and with more busy threads than cores. (Not
+  # "interleaved": what its small functions cost is measured alone, and in turn they cost more.)
+  CHECK=1 "$root/scripts/sampler-check.sh" os ordinary,parallel,bursts,busy,blocking,leaves,pinvoke,oversubscribed,idle || fail "a cpu profile of the Windows sampler says Ok and is off"
+  echo "ok: a cpu profile of the Windows sampler has each function at its CPU time"
+fi
 
 echo "All smoke checks passed on $(uname -s) $(uname -m)"

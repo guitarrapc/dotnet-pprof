@@ -3,7 +3,7 @@ namespace DotNetPprof;
 public enum ProfileKind
 {
     /// <summary>
-    /// On-CPU time. On Linux sampled by the OS: every thread, all code, the time in the kernel included. Elsewhere
+    /// On-CPU time. On Linux and Windows x64: every thread, all code, the time in the kernel included. Elsewhere
     /// the runtime's approximation (threads running managed code), marked so in the profile's comments.
     /// </summary>
     Cpu,
@@ -40,21 +40,24 @@ public enum ProfileKind
 public enum CpuSampler
 {
     /// <summary>
-    /// The OS wherever it can sample (Linux, the current process), under JIT and NativeAOT. Under JIT, where it
-    /// cannot (another OS, another process, perf_event refused), the runtime's sampler, and the profile says
-    /// it is approximate (a comment, <c>go tool pprof -comments</c>).
+    /// The OS wherever it can sample the current process (Linux under JIT and NativeAOT, Windows x64 under JIT). Under JIT, where it
+    /// cannot (another OS, another process, perf_event refused), as <see cref="Runtime"/>; where the OS sampler was
+    /// refused the profile is degraded (<see cref="QualityIssueKind.SamplerFallback"/>) and says how to allow it.
     /// </summary>
     Auto,
     /// <summary>
-    /// The .NET runtime's SampleProfiler (EventPipe): threads while they run managed code, with source lines.
-    /// Approximate: a thread that waits for a core (preempted) still counts, native code does not. JIT only.
+    /// The .NET runtime's SampleProfiler (EventPipe) for where each thread was, with source lines, and the CPU time
+    /// that the OS counted for the thread for how much it used. Totals and functions that run for milliseconds are
+    /// right; the share of a function is approximate where code runs for a few milliseconds or less at a time, and native code has
+    /// no frames of its own (<see cref="QualityIssueKind.RuntimeSampler"/>). JIT only.
     /// </summary>
     Runtime,
     /// <summary>
-    /// The operating system (Linux perf_event): the real CPU time of every thread, also in native libraries
-    /// and in code generated at run time, with an address per frame (-addresses, -disasm). Linux only for now;
-    /// call stacks follow frame pointers. Under JIT the names of managed code come from the runtime's jitdump,
-    /// turned on for the recording, and their source lines from the JIT's events and the app's PDBs.
+    /// The operating system: the real CPU time of every thread, also in native libraries and in code generated at run
+    /// time. Linux (JIT and NativeAOT): perf_event, with an address per frame (-addresses, -disasm); call stacks follow
+    /// frame pointers, and under JIT the names of managed code come from the runtime's jitdump, turned on for the
+    /// recording. Windows x64 (JIT): the threads that are on a CPU are stopped for some microseconds about every
+    /// millisecond. Refused elsewhere for now.
     /// </summary>
     Os,
 }
