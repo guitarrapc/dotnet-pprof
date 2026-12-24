@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using DotNetPprof.Proto;
 using Microsoft.Diagnostics.Tracing.Etlx;
@@ -139,13 +140,13 @@ internal static class ProfileConverter
             if (list.Count == 0 && thread?.Name is { } runtimeThread && SamplerThreads.Contains(runtimeThread))
             {
                 // The runtime's threads that take and write the samples: the profiler's work, like our own threads.
-                samplerNanos += EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, []).Unsampled;
+                samplerNanos += EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, [], Stopwatch.Frequency).Unsampled;
                 continue;
             }
             var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos);
             var input = new EventPipe.CpuTimeShares.Sample[list.Count];
             for (var i = 0; i < input.Length; i++) input[i] = new(list[i].Ticks, weights[i], list[i].Managed);
-            var shares = EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, input);
+            var shares = EventPipe.CpuTimeShares.Of(cpu.Ticks, thread, input, Stopwatch.Frequency);
             sums.Clear();
             for (var i = 0; i < input.Length; i++)
                 if (shares.Nanos[i] > 0 && list[i].Stack.Length > 0) sums[list[i].Stack] = sums.GetValueOrDefault(list[i].Stack) + shares.Nanos[i];

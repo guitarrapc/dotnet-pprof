@@ -12,11 +12,14 @@ public class CpuTimeSharesTests
     private const int Tid = 7;
 
     // Readings every 20 ms, with the thread's CPU time so far (null: the thread is not there).
-    private static CpuTimeShares.Shares Shares(long?[] cpuAtReadings, params Sample[] samples)
+    private static CpuTimeShares.Shares Shares(long?[] cpuAtReadings, params Sample[] samples) =>
+        Shares(cpuAtReadings.Select((cpu, i) => (i * 20L, cpu)).ToArray(), samples);
+
+    private static CpuTimeShares.Shares Shares((long At, long? Cpu)[] readings, params Sample[] samples)
     {
-        var log = ThreadCpuLog.Of(cpuAtReadings.Select((cpu, i) => (i * 20L, cpu is { } c ? new[] { (Tid, c) } : [])).ToArray());
+        var log = ThreadCpuLog.Of(readings.Select(r => (r.At, r.Cpu is { } c ? new[] { (Tid, c) } : [])).ToArray());
         log.Threads.TryGetValue(Tid, out var thread);
-        return CpuTimeShares.Of(log.Ticks, thread, samples);
+        return CpuTimeShares.Of(log.Ticks, thread, samples, reach: 100);
     }
 
     // One sample per ms from start (exclusive) on, each standing for 1 ms.
@@ -78,10 +81,22 @@ public class CpuTimeSharesTests
         // A thread of the runtime (the JIT's, a GC's): never sampled, and it used 7 ms.
         var shares = Shares([0, 4, 7]);
         Assert.Equal(7, shares.Unsampled);
-        // A sampled thread, in a stretch without samples.
-        var later = Shares([0, 10, 16], Samples(0, 10));
-        Assert.Equal(10, later.Nanos.Sum(), 6);
-        Assert.Equal(6, later.Unsampled);
+        // A sampled thread that goes on for long after its last sample: the samples take the time near them only.
+        // (Reach: 100 ms. Sampled until 10 ms; the time read until 160 ms began near the samples, the rest did not.)
+        var later = Shares([(0, 0), (10, 10), (60, 16), (110, 22), (160, 28), (210, 34), (260, 40)], Samples(0, 10));
+        Assert.Equal(10 + 18, later.Nanos.Sum(), 6);
+        Assert.Equal(12, later.Unsampled, 6);
+    }
+
+    [Fact]
+    public void TimeBetweenReadingsWithoutASampleWaitsForTheNextSamples()
+    {
+        // Twelve busy threads on four cores: the runtime samples each one every 60 ms or so, the CPU time is read
+        // every 20 ms. The time of the readings in between belongs to the sample that follows, not to nobody.
+        var shares = Shares([0, 7, 14, 21, 28, 35, 42], new Sample(50, 1, true), new Sample(110, 1, true));
+        Assert.Equal(0, shares.Unsampled);
+        Assert.Equal(21, shares.Nanos[0], 6);
+        Assert.Equal(21, shares.Nanos[1], 6);
     }
 
     [Fact]
