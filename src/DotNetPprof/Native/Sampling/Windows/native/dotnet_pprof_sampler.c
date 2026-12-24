@@ -34,6 +34,7 @@ IMPORT u32 WINAPI WaitForSingleObject(HANDLE, u32);
 IMPORT int WINAPI CloseHandle(HANDLE);
 IMPORT int WINAPI SetEvent(HANDLE);
 IMPORT int WINAPI SetThreadPriority(HANDLE, int);
+IMPORT u32 WINAPI SetThreadIdealProcessor(HANDLE, u32);
 IMPORT u32 WINAPI GetLastError(void);
 IMPORT int WINAPI QueryPerformanceFrequency(i64 *);
 
@@ -94,6 +95,8 @@ typedef struct
     i64 period;          // 100 ns units
     u32 max_stack;
     volatile u32 slot_count;
+    u32 processors;
+    u32 pad;
     // The ring: bytes written and read, ever growing.
     volatile u64 written, read;
     // Which thread is suspended. Whoever takes the handle out (this loop, or the watcher) resumes the thread: once.
@@ -105,7 +108,6 @@ typedef struct
     // stopped: a thread that lost its core at that moment stops when it gets one again, and is not held up by us.
     volatile u64 held_total, held_max, wait_total, wait_max;
     volatile u64 busy;                 // ticks of the clock spent outside the wait
-    volatile u64 crowded_ticks;
 } Sampler;
 
 static HANDLE take(HANDLE volatile *held) { return __atomic_exchange_n(held, (HANDLE)0, __ATOMIC_SEQ_CST); }
@@ -209,49 +211,11 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
     s->samples++;
 }
 
-// How often to look. Two things make the time between two looks longer. The values are CPU time, so they stay right:
-// there are only fewer of them.
-//
-// The loop itself: it runs before everything else, so with one busy thread per core it takes one of them its core. It may
-// use a thirtieth of a core: with one busy thread that is a look every millisecond, with more it comes to 1000 to 2000
-// samples a second of all threads together.
-//
-// A crowded machine, where more threads want to run than there are cores: a thread that is stopped loses its core, another
-// one takes it, and the stopped thread waits for its next turn, 15 ms or more, with the locks it holds. Every millisecond
-// that halved the speed of an app (measured: 226 threads on 4 cores), and every 10 ms it showed no effect. Such a machine
-// is told by that: threads that were resumed a moment ago are not running.
+// The loop may use a thirtieth of a core. It runs before everything else, so where every core is busy some thread has to
+// make room for it, and a thread that it stops can lose its core to another one and wait for its next turn. So with more
+// busy threads the looks are further apart, and it comes to 1000 to 2000 samples a second of all threads together. The
+// values are CPU time: they stay right.
 #define LOOP_SHARE 30
-#define CROWDED_SLOWER 10
-#define CROWD_CHECK 8     // ticks from one check to the next
-#define CHECKED 64
-typedef struct
-{
-    int crowded;
-    u32 looked, waiting;  // threads checked since the last decision, and those that were not running
-    u32 turn, count;
-    Slot *slots[CHECKED]; // sampled in this tick
-} Crowd;
-
-static void check_crowd(Crowd *c, i64 frequency)
-{
-    i64 start, now;
-    u32 i;
-    if (c->count == 0 || (!c->crowded && ++c->turn % CROWD_CHECK != 0)) return;
-    // Time to get a core again if one is free.
-    QueryPerformanceCounter(&start);
-    do QueryPerformanceCounter(&now); while ((now - start) * 20000 < frequency); // 50 microseconds
-    for (i = 0; i < c->count; i++)
-    {
-        u64 first, second;
-        if (!QueryThreadCycleTime(c->slots[i]->thread, &first) || !QueryThreadCycleTime(c->slots[i]->thread, &second)) continue;
-        c->looked++;
-        if (first == second) c->waiting++;
-    }
-    if (c->looked < 16) return;
-    // (One thread can be waiting because of this loop, which has its core: half of them on a machine with two.)
-    c->crowded = c->waiting * 100 > c->looked * (c->crowded ? 40 : 60);
-    c->looked = c->waiting = 0;
-}
 
 // Half to one and a half times the mean, so that the looks do not run in step with work that repeats.
 static i64 random_time(u64 *random, i64 mean)
@@ -268,10 +232,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     HANDLE handles[2];
     u64 random = 0x9E3779B97F4A7C15ull;
     u32 result = 0;
-    Crowd crowd;
     i64 frequency, busy = 0; // ticks of the clock per look, on average
-    crowd.crowded = 0;
-    crowd.looked = crowd.waiting = crowd.turn = crowd.count = 0;
     QueryPerformanceFrequency(&frequency);
     HANDLE timer = CreateWaitableTimerExW(0, 0, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!timer) return GetLastError();
@@ -281,18 +242,18 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     handles[1] = timer;
     for (;;)
     {
-        i64 due, before, after, spent, period = crowd.crowded ? s->period * CROWDED_SLOWER : s->period;
+        i64 due, before, after, spent, period = s->period;
         i64 least = busy * 10000000 / frequency * LOOP_SHARE;
         u32 i, count, woke;
         u64 waited;
         if (period < least) period = least;
         due = -random_time(&random, period);
+        // Every time on another core: where all are busy, the thread that has to make room is not always the same one.
+        SetThreadIdealProcessor(CURRENT_THREAD, (u32)(s->ticks % s->processors));
         if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
         woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
         if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
         s->ticks++;
-        if (crowd.crowded) s->crowded_ticks++;
-        crowd.count = 0;
         QueryPerformanceCounter(&before);
         waited = s->wait_total;
         count = __atomic_load_n(&s->slot_count, __ATOMIC_ACQUIRE);
@@ -309,7 +270,6 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             if (!QueryThreadCycleTime(slot->thread, &second)) continue;
             if (second == first) { s->off_cpu++; continue; }
             sample(s, slot, second, period, context);
-            if (crowd.count < CHECKED) crowd.slots[crowd.count++] = slot;
         }
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);
         QueryPerformanceCounter(&after);
@@ -317,7 +277,6 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         // Without the waits for a thread to stop: the loop has no core meanwhile.
         spent = after - before - (i64)(s->wait_total - waited);
         busy += (spent - busy) / 16;
-        check_crowd(&crowd, frequency);
     }
     CloseHandle(timer);
     return result;
