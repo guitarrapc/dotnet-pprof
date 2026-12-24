@@ -48,7 +48,8 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private readonly Dictionary<ulong, ThreadState> _threads = [];
     private readonly HashSet<int> _profiler = []; // the profiler's threads, also the ones that have ended: their last records come later
     private readonly ulong[] _buffer = new ulong[BufferWords];
-    private readonly ManualResetEventSlim _done = new(false);
+    // No spinning before the wait: the reader waits here again and again, and nothing is in a hurry.
+    private readonly ManualResetEventSlim _done = new(false, spinCount: 0);
     private nint _native;
     private Thread? _reader;
     private long _from = long.MaxValue, _to = long.MaxValue;
