@@ -281,6 +281,7 @@ static unsafe partial class Stress
 
         var end = Stopwatch.GetTimestamp() + seconds * Stopwatch.Frequency;
         var recordings = 0;
+        ulong heldMost = 0, rescued = 0;
         var totals = new NativeSampler();
         long walked = 0, incomplete = 0;
         // Stretches with the sampler and without, in turn: the work of a crowded machine goes up and down.
@@ -303,11 +304,12 @@ static unsafe partial class Stress
                 source.CloseWindow(Stopwatch.GetTimestamp());
                 var set = source.Stop();
                 recordings++;
-                if (recordings % 4 != 0) continue;
                 var s = source.Statistics;
+                heldMost = Math.Max(heldMost, s.HeldMaxNanos); rescued += s.Rescued;
+                if (recordings % 4 != 0) continue;
                 Console.WriteLine($"{recordings} recordings, the last: {s.Samples} samples in {s.Ticks} ticks, skipped {s.Skipped}, lost {s.Lost}, failed {s.Failed}, up to {s.MostThreads} threads, " +
                     $"stopped for {s.HeldTotalNanos / 1e3 / Math.Max(1, s.Samples + s.Skipped):0.0} us on average, {s.HeldMaxNanos / 1e3:0} us at most, {s.Rescued} resumed by the watcher, after a wait of up to {s.WaitMaxNanos / 1e3:0} us; " +
-                    $"the sampler used {100.0 * s.CpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of a core, {100.0 * s.WatcherCpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of it the watcher; DIAG resume call {s.ResumeMaxNanos / 1000} us at most, watcher gap {s.WatcherGapMaxNanos / 1000} us at most, late resumes: still held {s.LateHeld}, free {s.LateFree}; {set.Truncated} stacks not to the root; {GC.CollectionCount(0)} GCs");
+                    $"the sampler used {100.0 * s.CpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of a core, {100.0 * s.WatcherCpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of it the watcher; {set.Truncated} stacks not to the root; {GC.CollectionCount(0)} GCs");
             }
             else if (native)
             {
@@ -360,7 +362,10 @@ static unsafe partial class Stress
         }
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
-        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers; the longest time that one stood still: {s_longest.Seconds:0.0} s ({s_longest.Name})");
+        // A thread that the sampler holds for long is the harm that this run looks for (0.7 s before the watching thread).
+        if (heldMost > 100_000_000) { Console.WriteLine($"HELD: the sampler stopped a thread for {heldMost / 1e6:0} ms"); return 2; }
+        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers; the longest time that one stood still: {s_longest.Seconds:0.0} s ({s_longest.Name})" +
+            (OperatingSystem.IsMacOS() && sampler != "none" ? $"; the sampler stopped a thread for {heldMost / 1e3:0} us at most, {rescued} resumed by the watcher" : ""));
         return 0;
 
         void Print()

@@ -26,6 +26,7 @@
 #define MAX_PERIOD_NANOS 30000000 // between two ticks on average, whatever they cost: with fewer, long functions get lost
 #define HOLD_NANOS 1000000 // a thread held for longer is resumed by the watching thread
 #define WATCH_NANOS 1000000 // between two looks of the watching thread
+#define WATCH_SLEEP_NANOS 10000000 // its longest sleep while the loop sleeps: so long the stop of a recording may wait for it
 #define QUIET_NANOS 200000000 // a thread that waits for longer is looked at seldom
 #define AWAKE_NANOS 20000000 // a thread that is looked at seldom and has worked for so long is looked at in every tick again
 
@@ -46,7 +47,6 @@ typedef struct {
     uint64_t wait_max_ns; // how long it took a thread to stop: one that is ready to run needs a core for it first
     uint64_t cpu_ns, elapsed_ns, most_threads, unlisted;
     uint64_t watcher_cpu_ns; // of cpu_ns, what the watching thread used
-    uint64_t resume_max_ns, watcher_gap_max_ns, late_held, late_free; // TEMPORARY diagnostics
     uint64_t rescued; // threads that the watching thread resumed, because the loop was stopped while it held them
 } stats_t;
 
@@ -63,7 +63,7 @@ typedef struct {
     _Atomic int32_t hold_count;   // how often the thread was suspended before the loop's own time
     _Atomic uint64_t verdict;     // of the watching thread, about the hold it took: the hold's word with RESUMED or NOT_YET
     _Atomic uint64_t verdict_time;
-    _Atomic uint64_t gap_max, late_held, late_free; // TEMPORARY
+    _Atomic uint64_t idle_until;  // mach time: the loop holds no thread before, so the watching thread may sleep as long
     uint64_t hold_number;
     uint32_t period_ns;
     uint64_t *ring;
@@ -82,7 +82,7 @@ static inline uint64_t now_ns(void) { return to_ns(mach_absolute_time()); }
 // Without the signature that arm64e system code puts into the high bits of a return address.
 static inline uint64_t strip(uint64_t address) { return address & 0x00007FFFFFFFFFFFull; }
 
-enum { PENDING = 1, HELD = 2, RESUMING = 3, RESUMED = 1, NOT_YET = 2 };
+enum { PENDING = 1, HELD = 2, RESUMED = 1, NOT_YET = 2 };
 
 static int suspended_times(dpp_port port, int32_t *count) {
     dpp_thread_basic_info info; uint32_t n = DPP_COUNT(info, int32_t);
@@ -264,14 +264,12 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
         atomic_store(&s->hold_since, stopped); // the watching thread may have read the older time: then it comes a little early
         frames = read_thread(s, k->port, &flags, &cpu);
         expected = word | HELD;
-        mine = atomic_compare_exchange_strong(&s->hold, &expected, word | RESUMING);
+        mine = atomic_compare_exchange_strong(&s->hold, &expected, 0);
         if (mine) {
-            uint64_t t1 = mach_absolute_time();
+            // The time before the call counts: where the loop itself is stopped at the end of the call (seen for up to
+            // 40 ms), the thread runs already (the watching thread found it so every time).
+            resumed_at = mach_absolute_time();
             thread_resume(k->port);
-            uint64_t t2 = mach_absolute_time();
-            atomic_store(&s->hold, 0);
-            if (to_ns(t2 - t1) > s->stats.resume_max_ns) s->stats.resume_max_ns = to_ns(t2 - t1);
-            resumed_at = t1;
         }
     }
     uint64_t end = mine && resumed_at != 0 ? resumed_at : mach_absolute_time();
@@ -319,24 +317,16 @@ static void *watch(void *argument) {
     dpp_port self = pthread_mach_thread_np(pthread_self());
     real_time(self, WATCH_NANOS);
     atomic_store(&s->watcher_port, self);
-    uint64_t last = 0, seen = 0;
     while (!atomic_load_explicit(&s->watcher_stop, memory_order_relaxed)) {
-        mach_wait_until(mach_absolute_time() + from_ns(WATCH_NANOS));
+        // Not while the loop sleeps: waking 1000 times a second cost 3.5 % of a core on an Intel Mac.
+        uint64_t next = mach_absolute_time() + from_ns(WATCH_NANOS), idle = atomic_load(&s->idle_until);
+        if (idle > next) next = idle < next + from_ns(WATCH_SLEEP_NANOS) ? idle : next + from_ns(WATCH_SLEEP_NANOS);
+        mach_wait_until(next);
         uint64_t hold = atomic_load(&s->hold);
-        uint64_t since = atomic_load(&s->hold_since), now = mach_absolute_time();
-        if (last != 0 && to_ns(now - last) > atomic_load(&s->gap_max)) atomic_store(&s->gap_max, to_ns(now - last));
-        last = now;
         if (hold == 0) continue;
+        uint64_t since = atomic_load(&s->hold_since), now = mach_absolute_time();
         int32_t before = atomic_load(&s->hold_count), count;
         if (now < since || to_ns(now - since) < HOLD_NANOS) continue;
-        if ((hold & 3) == RESUMING) {
-            if (hold != seen && hold == atomic_load(&s->hold)) {
-                seen = hold;
-                if (suspended_times((dpp_port)(hold >> 2), &count) && count > before && hold == atomic_load(&s->hold)) atomic_fetch_add(&s->late_held, 1);
-                else atomic_fetch_add(&s->late_free, 1);
-            }
-            continue;
-        }
         if (!atomic_compare_exchange_strong(&s->hold, &hold, 0)) continue; // the loop went on
         dpp_port port = (dpp_port)(hold >> 2);
         uint64_t verdict = RESUMED;
@@ -397,7 +387,7 @@ static void *run(void *argument) {
         double wait = period * -log_uniform(random); if (wait > 4 * period) wait = 4 * period;
         uint64_t next = tick + from_ns((uint64_t)wait);
         due = 0;
-        if (next > mach_absolute_time()) { due = next; mach_wait_until(next); }
+        if (next > mach_absolute_time()) { due = next; atomic_store(&s->idle_until, next); mach_wait_until(next); }
     }
     for (uint32_t i = 0; i < s->count; i++) { // the last CPU times
         known_t *k = &s->known[i];
@@ -410,7 +400,6 @@ static void *run(void *argument) {
     s->stats.cpu_ns = dpp_sampler_cpu(s);
     if (look(atomic_load(&s->watcher_port), &info, &cpu)) s->stats.watcher_cpu_ns = cpu;
     s->stats.elapsed_ns = to_ns(mach_absolute_time() - began);
-    s->stats.watcher_gap_max_ns = atomic_load(&s->gap_max); s->stats.late_held = atomic_load(&s->late_held); s->stats.late_free = atomic_load(&s->late_free);
     return 0;
 }
 
