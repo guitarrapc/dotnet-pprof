@@ -135,8 +135,7 @@ internal sealed class ProfileRecording
         string? fallback = null;
         if (wantCpu && cpuSampler == CpuSampler.Auto)
             fallback = !inProcess ? "the OS sampler records the current process only"
-                : !OperatingSystem.IsLinux() ? "the OS sampler is Linux only for now"
-                : null;
+                : NativeRecording.CpuUnavailable;
         var osCpu = wantCpu && (cpuSampler == CpuSampler.Os || (cpuSampler == CpuSampler.Auto && fallback is null));
         // The wall profile from the OS too (the runtime's SampleProfiler suspends every thread each millisecond),
         // where perf_event allows the context switches; otherwise from the runtime.
@@ -158,7 +157,7 @@ internal sealed class ProfileRecording
             else if (parts.Native is not null)
             {
                 try { parts.EventPipe = EventPipeRecording.Start([], pid); }
-                catch (ProfilerUnavailableException e) { parts.LinesMissing = e.Message; }
+                catch (ProfilerUnavailableException e) when (!parts.Native.NamesFromEvents) { parts.LinesMissing = e.Message; }
             }
         }, cpuFallback: fallback, allowCpuFallback: cpuSampler == CpuSampler.Auto);
     }

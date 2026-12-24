@@ -8,6 +8,8 @@ internal sealed class CodeMapping
     public required ulong FileOffset { get; init; }
     /// <summary>The file path, or a pseudo name such as <c>[anon]</c> or <c>/memfd:name (deleted)</c>.</summary>
     public required string File { get; init; }
+    /// <summary>The loader placed the file's sections (a Windows module): an address is <see cref="Start"/> plus an RVA, not a file offset.</summary>
+    public bool LoadedImage { get; init; }
     public string? BuildId { get; set; }
     public ulong Id { get; set; }
 }
@@ -31,8 +33,7 @@ internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Funct
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses
-/// into mappings and function names. The Linux one reads /proc/self/maps and ELF files; a Windows one
-/// would read the module list and PE/PDB, a macOS one the dyld images and Mach-O.
+/// into mappings and function names. The Linux one reads /proc/self/maps and ELF files, the Windows one the module list.
 /// </summary>
 internal interface ISymbolizer
 {
@@ -54,7 +55,7 @@ internal interface ISymbolizer
     ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch);
 
     /// <summary>Where to save the code of generated functions (<see cref="ResolvedFrame.CodeStart"/>) for <c>-disasm</c>; null: not saved.</summary>
-    string? CodeDirectory { get; }
+    string? CodeDirectory { get; set; }
 
     /// <summary>True when the range of the mapping is still mapped as it was: its code can be read now.</summary>
     bool StillMapped(CodeMapping mapping, ulong start, ulong end, bool refresh = false);
@@ -70,6 +71,12 @@ internal interface ISymbolizer
 
     /// <summary>The mappings that resolved frames point to.</summary>
     IReadOnlyCollection<CodeMapping> Mappings { get; }
+
+    /// <summary>
+    /// The methods of .NET code that the runtime's events named, for an OS where the runtime writes no jitdump. Set
+    /// before the first <see cref="Resolve"/>; an implementation that has the jitdump ignores it.
+    /// </summary>
+    MethodNames? Methods { get => null; set { } }
 
     /// <summary>What the profile header should say about the symbols (missing .dbg files and so on).</summary>
     IEnumerable<string> Notes { get; }

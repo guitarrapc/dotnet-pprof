@@ -23,6 +23,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private static readonly TimeSpan DrainInterval = TimeSpan.FromMilliseconds(10);
     private static readonly TimeSpan ListInterval = TimeSpan.FromMilliseconds(20);
 
+    private static readonly TimeSpan SnapshotInterval = TimeSpan.FromMilliseconds(100);
+
     private sealed class ThreadState
     {
         public required int Tid;
@@ -55,6 +57,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private uint _loopResult;
     private long _from = long.MaxValue, _to = long.MaxValue;
     private int _unlisted;
+    private readonly Action? _onList;
 
     /// <summary>Statistics for tests and measurements.</summary>
     internal NativeSampler Statistics { get; private set; }
@@ -63,8 +66,11 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     internal delegate void IncompleteStack(ReadOnlySpan<ulong> frames, uint flags, uint bytes);
     internal IncompleteStack? IncompleteHook;
 
-    public WindowsCpuSource(long periodNanos)
+    /// <param name="periodNanos">The time between two looks at the threads, on average.</param>
+    /// <param name="onList">Called about every 100 ms while sampling (the modules, for the symbols).</param>
+    public WindowsCpuSource(long periodNanos, Action? onList = null)
     {
+        _onList = onList;
         _periodNanos = periodNanos;
         _set = new SampleSet { PeriodNanos = periodNanos };
     }
@@ -112,6 +118,10 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         return thread;
     }
 
+    public string CpuComment =>
+        "dotnet-pprof: on-CPU, sampled by the OS (Windows): about every millisecond the threads that are on a CPU are stopped for some microseconds; " +
+        "CPU time of each thread from its cycle counter, user and kernel mode; stacks by unwind tables";
+
     public void OpenWindow(long start)
     {
         lock (_gate)
@@ -127,11 +137,16 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private void Read()
     {
         // The other two are the profiler's own as well: they are known once they run.
-        while (true) { lock (_gate) if (_own.Count == 3) break; Thread.Sleep(1); }
-        var listed = 0L;
+        while (true) { lock (_gate) if (_own.Count >= 3) break; Thread.Sleep(1); }
+        long listed = 0, snapshot = 0;
         while (!_done)
         {
             _data.WaitOne(DrainInterval);
+            if (_onList is not null && Stopwatch.GetElapsedTime(snapshot) >= SnapshotInterval)
+            {
+                snapshot = Stopwatch.GetTimestamp();
+                _onList();
+            }
             lock (_gate)
             {
                 Drain();
@@ -158,7 +173,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
 
     private void Take(NativeRecord* record)
     {
-        if (record->Time < _from || record->Time > Volatile.Read(ref _to)) return;
+        if (record->Time < _from || record->Time > Volatile.Read(ref _to) || _own.Contains((int)record->Tid)) return;
         var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
         Walked++;
         if (!complete)
@@ -188,6 +203,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
         _listed.Clear();
         if (!ThreadIds(_listed)) return;
+        // The runtime's session reader and the like: the profiler's own work is not the app's.
+        foreach (var id in ProfilerThreads.Ids) _own.Add(id);
         foreach (var tid in _listed)
         {
             if (_own.Contains(tid) || _threads.ContainsKey(tid)) continue;
@@ -224,7 +241,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         QueryThreadCycleTime(thread.Handle, out var cycles);
         thread.Total = cycles - thread.Baseline;
         thread.Name = NameOf(thread.Handle) ?? thread.Name;
-        if (_from != long.MaxValue) _finished.Add(thread);
+        if (_from != long.MaxValue && !_own.Contains(thread.Tid)) _finished.Add(thread);
     }
 
     private void Release(ThreadState thread)
@@ -280,6 +297,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _done = true;
         _data.Set();
         _reader!.Join();
+        _onList?.Invoke();
         lock (_gate)
         {
             Drain();

@@ -14,6 +14,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The loop of the Windows CPU sampler, built by scripts/build-native-windows.sh (CI checks that it is the source's). -->
+    <None Update="runtimes\win-x64\native\dotnet_pprof_sampler.dll" Pack="true" PackagePath="runtimes\win-x64\native" />
+    <!-- A project reference has no runtimes folder: the file goes next to the app. -->
+    <None Update="runtimes\win-x64\native\dotnet_pprof_sampler.dll" Condition="$([MSBuild]::IsOSPlatform('Windows'))" Link="dotnet_pprof_sampler.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Include="buildTransitive\DotNetPprof.targets" Pack="true" PackagePath="buildTransitive" />
   </ItemGroup>
 

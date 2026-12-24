@@ -191,7 +191,7 @@ internal sealed unsafe class X64Unwinder
         }
         while (i < code.Length)
         {
-            if ((code[i] & 0xF8) == 0x58) { if (!Pop(after, code[i] & 7)) return false; i++; }
+            if ((code[i] & 0xF8) == 0x58 && code[i] != 0x5C) { if (!Pop(after, code[i] & 7)) return false; i++; }
             else if (i + 1 < code.Length && code[i] == 0x41 && (code[i + 1] & 0xF8) == 0x58) { if (!Pop(after, (code[i + 1] & 7) + 8)) return false; i += 2; }
             else break;
         }

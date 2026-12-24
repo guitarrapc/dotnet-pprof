@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get install -y -q lld llvm clang >/dev/null && ./scripts/build-native-windows.sh out && sha256sum out/*
+      - run: sudo apt-get install -y -q lld llvm clang >/dev/null && ./scripts/build-native-windows.sh out && sha256sum out/* && cmp out/dotnet_pprof_sampler.dll src/DotNetPprof/runtimes/win-x64/native/dotnet_pprof_sampler.dll
       - uses: actions/upload-artifact@v4
         with:
           name: native
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["running", "unwind", "stress 60", "server 60", "managed 60"]
+        run: ["unwind", "stress 60", "check ordinary,parallel,bursts,busy", "check blocking,interleaved,leaves,pinvoke,oversubscribed,idle", "tests"]
     name: ${{ matrix.run }}
     runs-on: windows-latest
     timeout-minutes: 12
@@ -33,15 +33,16 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 10.0.x
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-go@v6
         with:
-          name: native
-          path: native
+          go-version: stable
+          cache: false
       - shell: bash
         run: |
-          dotnet build samples/SamplerStress -c Release --nologo -v q -o out
-          cp native/*.dll out/
           run="${{ matrix.run }}"
+          if [[ "$run" == check* ]]; then KEEP=1 ./scripts/sampler-check.sh os "${run#check }"; exit; fi
+          if [[ "$run" == tests ]]; then dotnet test tests/DotNetPprof.Tests -c Release; exit; fi
+          dotnet build samples/SamplerStress -c Release --nologo -v q -o out
           if [[ "$run" == server* ]]; then export DOTNET_gcServer=1; run="stress ${run#server }"; fi
           code=0
           timeout -k 5 360 ./out/SamplerStress.exe $run || code=$?

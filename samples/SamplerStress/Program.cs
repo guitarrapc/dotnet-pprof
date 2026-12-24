@@ -96,7 +96,7 @@ static unsafe partial class Checks
                     unwinder.Use((ulong)stack, (byte*)stack, StackBytes);
                     var ok = unwinder.Step(mine, leaf: true);
                     // Not an instruction's start, or not a real frame: RtlVirtualUnwind would read outside the buffer.
-                    if (!ok) { skipped++; continue; }
+                    if (!ok || *(byte*)pc == 0x5C) { skipped++; continue; }
                     s_last = $"{module.ModuleName}+{begin:x}+{offset:x} of {end - begin:x}, mine rsp +{mine[4] - sp:x}, code {Convert.ToHexString(new ReadOnlySpan<byte>((void*)pc, 16))}, unwind {Convert.ToHexString(new ReadOnlySpan<byte>((void*)(image + (table[n * 3 + 2] & ~1u)), 32))}";
                     if (trace) Console.WriteLine(s_last);
                     RtlVirtualUnwind(0, found, pc, entry, context, out _, out _, null);
