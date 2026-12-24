@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [mem 1, mem 1 b, mem 1 c, mem none, phase, check, check b, check c, walk, overhead 4, overhead 3, overhead 2]
+        run: [long, long none]
         options: [0]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -34,6 +34,11 @@ jobs:
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
             set -- $run; arg=$2
             timeout -k 5 1000 ./out/SamplerStress.exe stress 840 $arg | grep -E "memory after|^ok|FROZEN|DIAGNOSE" || true; exit 0
+          fi
+          if [[ "$run" == long* ]]; then
+            dotnet build samples/SamplerStress -c Release --nologo -v q -o out
+            set -- $run
+            timeout -k 5 700 ./out/SamplerStress.exe long 420 $2 || true; exit 0
           fi
           if [[ "$run" == walk* ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out

@@ -18,6 +18,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
 //   SamplerStress phase <seconds> [sleep|event|idle] [busy]  how long after a thread woke do the looks of the sampler see it?
+//   SamplerStress long <seconds> [none]  one recording while threads start and end: do handles or memory grow in it?
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 var mode = args.Length > 0 ? args[0] : "stress";
 var seconds = args.Length > 1 && int.TryParse(args[1], out var number) ? number : 30;
@@ -30,6 +31,7 @@ return mode switch
     "exit" => Exits.Run(seconds, sampler: args is not [.., "none"]),
     "exit-child" => Exits.Child(args[1], sampler: args is not [.., "none"]),
     "managed" => Stress.Run(seconds, native: false),
+    "long" => Long.Run(seconds, sampler: args is not [.., "none"]),
     "phase" => Phase.Run(seconds, args.Length > 2 ? args[2] : "sleep", args is [.., "busy"]),
     _ => 1,
 };
@@ -710,5 +712,51 @@ static unsafe class Phase
         double Part(int from, int to) => bins.Skip(from / BinMicros).Take((to - from) / BinMicros).Sum() / (double)((to - from) / BinMicros) / mean;
         Console.WriteLine($"by parts: 100 to 500 us {Part(100, 500):0.00}, 500 to 1000 us {Part(500, 1000):0.00}, 1000 to 1500 us {Part(1000, 1500):0.00}");
         return 0;
+    }
+}
+
+/// <summary>
+/// One long recording of an app whose threads come and go, as those of a thread pool do. The sampler keeps a handle and
+/// some state for every thread: what it keeps must not grow with the threads that have ended.
+/// </summary>
+static unsafe class Long
+{
+    public static int Run(int seconds, bool sampler)
+    {
+        var stop = false;
+        long started = 0;
+        var starters = Enumerable.Range(0, 2).Select(_ => new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                var threads = Enumerable.Range(0, 8).Select(_ => new Thread(() => { Thread.SpinWait(200_000); Thread.Sleep(30); })).ToArray();
+                foreach (var t in threads) t.Start();
+                foreach (var t in threads) t.Join();
+                Interlocked.Add(ref started, threads.Length);
+            }
+        }) { IsBackground = true }).ToArray();
+        foreach (var t in starters) t.Start();
+        Thread.Sleep(2000);
+        using var source = sampler ? new WindowsCpuSource(1_000_000) : null;
+        source?.Start();
+        source?.OpenWindow(Stopwatch.GetTimestamp());
+        var lines = new List<(double Seconds, int Handles, double Private)>();
+        var clock = Stopwatch.StartNew();
+        while (clock.Elapsed.TotalSeconds < seconds)
+        {
+            Thread.Sleep(Math.Max(1000, seconds * 1000 / 12));
+            using var process = Process.GetCurrentProcess();
+            lines.Add((clock.Elapsed.TotalSeconds, process.HandleCount, process.PrivateMemorySize64 / 1048576.0));
+            Console.WriteLine($"{(sampler ? "recording" : "no sampler")}, after {lines[^1].Seconds,5:0} s: {Interlocked.Read(ref started),7} threads have ended, handles {lines[^1].Handles}, private {lines[^1].Private:0.0} MB, GC heap {GC.GetTotalMemory(false) / 1048576.0:0.0} MB");
+        }
+        source?.CloseWindow(Stopwatch.GetTimestamp());
+        var samples = source?.Stop().Samples;
+        Volatile.Write(ref stop, true);
+        foreach (var t in starters) t.Join();
+        // From the first quarter on: the pool of the runtime and the like settle first.
+        var from = lines[lines.Count / 4];
+        var grown = lines[^1].Handles - from.Handles;
+        Console.WriteLine($"{samples} samples; handles grew by {grown} from {from.Seconds:0} s to the end, private memory by {lines[^1].Private - from.Private:0.0} MB");
+        return grown > 100 ? 3 : 0;
     }
 }
