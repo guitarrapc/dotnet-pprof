@@ -249,6 +249,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             // On a CPU at this moment? Then its cycles go on. A thread that ran and waits now would show its wait.
             if (!QueryThreadCycleTime(slot->thread, &second)) continue;
             if (second == first) { s->off_cpu++; continue; }
+            if (s->pad & 1) continue;
             sample(s, slot, second, context);
         }
         s->ticks++;

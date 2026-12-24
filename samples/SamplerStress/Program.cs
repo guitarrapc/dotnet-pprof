@@ -14,7 +14,8 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
 //   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them:
 //                                    exit code 3 when more than 0.5 % have a wrong caller or 2 % stop too early
-//   SamplerStress stress <seconds>   every kind of work that takes locks in the runtime or the OS, while the sampler
+//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, for comparison]
+//                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
@@ -26,11 +27,11 @@ return mode switch
     "running" => Checks.Running(),
     "unwind" => Checks.Unwind(),
     "walk" => Checks.Walk(seconds),
-    "stress" => Stress.Run(seconds, native: true),
+    "stress" => Stress.Run(seconds, native: true, args.Length > 2 ? args[2] : "1"),
     "exit" => Exits.Run(seconds),
     "exit-child" => Exits.Child(args[1]),
     "managed" => Stress.Run(seconds, native: false),
-    "none" => Stress.Run(seconds, native: false, sample: false),
+    "none" => Stress.Run(seconds, native: false, "none"),
     _ => 1,
 };
 
@@ -246,7 +247,7 @@ static unsafe partial class Stress
 {
     private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; }
 
-    public static int Run(int seconds, bool native, bool sample = true)
+    public static int Run(int seconds, bool native, string sampler = "1")
     {
         var workers = new List<Worker>();
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
@@ -275,26 +276,27 @@ static unsafe partial class Stress
         // The watch must not need the runtime: it is a managed thread too, so the caller of this program has a time limit.
         foreach (var t in threads) t.Start();
         Thread.Sleep(500);
-        var rates = Measure(workers, 5000);
 
         var end = Stopwatch.GetTimestamp() + seconds * Stopwatch.Frequency;
         var recordings = 0;
         var totals = new NativeSampler();
         long walked = 0, incomplete = 0;
-        Dictionary<string, double>? under = null;
+        // Stretches with the sampler and without, in turn: the work of a crowded machine goes up and down.
+        List<Dictionary<string, double>> under = [], rates = [];
         while (Stopwatch.GetTimestamp() < end && frozen == "")
         {
-            if (!sample)
+            if (sampler == "none")
             {
                 Thread.Sleep(1000);
                 frozen = Check(workers);
             }
-            else if (native && OperatingSystem.IsMacOS())
+            else if (native && OperatingSystem.IsMacOS() && sampler != "runtime")
             {
-                using var source = new MacCpuSource(1_000_000);
+                if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
+                using var source = new MacCpuSource(long.Parse(sampler) * 1_000_000);
                 source.Start();
                 source.OpenWindow(Stopwatch.GetTimestamp());
-                if (recordings % 4 == 3) under = Measure(workers, 10_000); else Thread.Sleep(300);
+                if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                 frozen = Check(workers);
                 source.CloseWindow(Stopwatch.GetTimestamp());
                 var set = source.Stop();
@@ -307,11 +309,20 @@ static unsafe partial class Stress
             }
             else if (native)
             {
-                using var source = new WindowsCpuSource(1_000_000) { IncompleteHook = Where };
+                if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
+                if (sampler == "runtime")
+                {
+                    using (DotNetPprof.Pprof.Start(new() { Cpu = Path.Combine(Path.GetTempPath(), $"stress-{Environment.ProcessId}.pb.gz"), CpuSampler = DotNetPprof.CpuSampler.Runtime }))
+                        if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
+                    frozen = Check(workers);
+                    recordings++;
+                    continue;
+                }
+                using var source = new WindowsCpuSource(long.Parse(sampler) * 1_000_000) { IncompleteHook = Where };
                 source.Start();
                 source.OpenWindow(Stopwatch.GetTimestamp());
                 // Short recordings and long ones: the start and the stop are part of the test.
-                if (recordings % 4 == 3) under = Measure(workers, 10_000); else Thread.Sleep(300);
+                if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                 frozen = Check(workers);
                 source.CloseWindow(Stopwatch.GetTimestamp());
                 var set = source.Stop();
@@ -332,8 +343,13 @@ static unsafe partial class Stress
         }
         if (frozen != "") { Console.WriteLine("FROZEN: " + frozen); Environment.Exit(2); }
         foreach (var (where, n) in s_where.OrderByDescending(x => x.Value).Take(12)) Console.WriteLine($"  not to the root {n,7}: {where}");
+        foreach (var (name, ms) in WindowsCpuSource.Used) Console.WriteLine($"  {name}: {ms:0} ms of CPU time");
         Console.WriteLine("steps a second without and with the sampler:");
-        foreach (var (name, rate) in rates) Console.WriteLine($"  {name,-14} {rate,12:0} {under?.GetValueOrDefault(name) ?? 0,12:0}");
+        foreach (var name in workers.Select(w => w.Name).Distinct())
+        {
+            double without = rates.Select(r => r[name]).DefaultIfEmpty().Average(), with = under.Select(r => r[name]).DefaultIfEmpty().Average();
+            Console.WriteLine($"  {name,-14} {without,12:0} {with,12:0} {with / without,8:0.00}  ({string.Join(' ', rates.Zip(under, (a, b) => $"{b[name] / a[name]:0.00}"))})");
+        }
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers");
@@ -369,7 +385,13 @@ static unsafe partial class Stress
     }
 
     private static readonly Dictionary<string, int> s_where = [];
-    private static readonly (ulong Start, ulong End, string Name)[] s_modules = Process.GetCurrentProcess().Modules.Cast<ProcessModule>().Select(m => ((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName)).ToArray();
+    private static readonly (ulong Start, ulong End, string Name)[] s_modules = Modules().Cast<ProcessModule>().Select(m => ((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName)).ToArray();
+
+    // It fails while another thread loads or unloads a library.
+    private static ProcessModuleCollection Modules()
+    {
+        while (true) try { return Process.GetCurrentProcess().Modules; } catch (System.ComponentModel.Win32Exception) { }
+    }
 
     private static int s_details;
 
