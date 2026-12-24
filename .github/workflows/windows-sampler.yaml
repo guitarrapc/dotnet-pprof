@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [walk, walk2, walk3, walk4, walk5, walk6]
+        run: [walk, walk2, walk3, walk4, walk5, walk6, walk7, walk8, walk9, walk10, walk11, walk12]
         options: [0]
     runs-on: windows-latest
     timeout-minutes: 12
@@ -33,7 +33,7 @@ jobs:
           fi
           if [[ "$run" == walk* ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
-            for i in 1 2 3 4 5 6; do timeout -k 5 120 ./out/SamplerStress.exe walk 20 | grep -E "stacks:|stops|wrong" | cut -c1-12000 || true; done; exit
+            for i in 1 2 3 4 5 6 7 8 9 10; do timeout -k 5 120 ./out/SamplerStress.exe walk 12 | grep -E "stacks:|stops|wrong" | cut -c1-12000 || true; done; exit
           fi
           if [[ "$run" == phase ]]; then
             dotnet build samples/SamplerStress -c Release --nologo -v q -o out
