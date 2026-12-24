@@ -283,9 +283,10 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     handles[1] = timer;
     for (;;)
     {
-        i64 due, before, after, period = crowd.crowded ? s->period * CROWDED_SLOWER : s->period;
+        i64 due, before, after, spent, period = crowd.crowded ? s->period * CROWDED_SLOWER : s->period;
         i64 least = busy * 10000000 / frequency * LOOP_SHARE;
         u32 i, count, woke;
+        u64 waited;
         due = -random_time(&random, period > least ? period : least);
         if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
         woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
@@ -294,6 +295,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         if (crowd.crowded) s->crowded_ticks++;
         crowd.count = 0;
         QueryPerformanceCounter(&before);
+        waited = s->wait_total;
         count = __atomic_load_n(&s->slot_count, __ATOMIC_ACQUIRE);
         for (i = 0; i < count; i++)
         {
@@ -313,7 +315,9 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);
         QueryPerformanceCounter(&after);
         s->busy += (u64)(after - before);
-        busy += (after - before - busy) / 16;
+        // Without the waits for a thread to stop: the loop has no core meanwhile.
+        spent = after - before - (i64)(s->wait_total - waited);
+        busy += (spent - busy) / 16;
         check_crowd(&crowd, frequency);
     }
     CloseHandle(timer);
