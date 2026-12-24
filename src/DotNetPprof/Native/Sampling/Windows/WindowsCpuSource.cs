@@ -45,6 +45,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         public ulong Sampled;       // those that samples in the window have
         public ulong Total => End.GetValueOrDefault() is var end && end > Baseline ? end - Baseline : 0;
         public string? Name;
+        public bool Counted;        // it ended, or the recording did, while the window was open: its CPU time is the window's
 
         // The samples whose values are not given yet.
         public readonly List<ulong> Frames = [];
@@ -57,7 +58,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private readonly X64Unwinder _unwinder = new();
     private readonly ulong[] _frames = new ulong[MaxFrames];
     private readonly Dictionary<int, ThreadState> _threads = [];
-    private readonly List<ThreadState> _finished = [];
+    // Of the threads that are done, in cycles. Nothing is kept per thread that has ended: an app can start and end
+    // threads for as long as it is recorded.
+    private ulong _total, _without, _counted;
     private readonly Stack<int> _freeSlots = new();
     private readonly List<ThreadState> _retiring = [];
     private readonly HashSet<int> _listed = [];
@@ -269,6 +272,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         foreach (var thread in free)
         {
             Share(thread);
+            Count(thread);
             CloseHandle(thread.Handle);
             _freeSlots.Push(thread.Slot);
             _retiring.Remove(thread);
@@ -311,7 +315,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             if (_listed.Contains(tid)) continue;
             _threads.Remove(tid);
             Finish(thread);
-            if (thread.Slot < 0) { CloseHandle(thread.Handle); continue; }
+            if (thread.Slot < 0) { Count(thread); CloseHandle(thread.Handle); continue; }
             Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
             _retiring.Add(thread);
         }
@@ -340,7 +344,21 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     {
         thread.End ??= Cycles(thread);
         thread.Name = NameOf(thread.Handle) ?? thread.Name;
-        if (_from != long.MaxValue) _finished.Add(thread);
+        thread.Counted = _from != long.MaxValue;
+    }
+
+    // Once the samples of the thread have their values.
+    private void Count(ThreadState thread)
+    {
+        if (!thread.Counted) return;
+        thread.Counted = false;
+        _counted += thread.Total;
+        if (thread.Own) return;
+        _total += thread.Total;
+        _without += thread.Total - Math.Min(thread.Total, thread.Sampled);
+        if (thread.Name is { } name) _set.NameThread(thread.Tid, name);
+        if (thread.Total > thread.Sampled && Nanos(thread.Total - thread.Sampled) is var rest and > 0)
+            _set.AddMeasured(thread.Tid, [SampleSet.WithoutSampleFrame], 1, rest);
     }
 
     /// <summary>The threads of this process, from a snapshot of it alone: Process.Threads walks every process of the machine.</summary>
@@ -397,17 +415,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             foreach (var thread in _threads.Values.Concat(_retiring)) Share(thread);
             foreach (var thread in _threads.Values) Finish(thread);
             Statistics = *_native;
-            ulong total = 0, without = 0, listed = 0;
-            foreach (var thread in _finished)
-            {
-                listed += thread.Total;
-                if (thread.Own) continue;
-                total += thread.Total;
-                without += thread.Total - Math.Min(thread.Total, thread.Sampled);
-                if (thread.Name is { } name) _set.NameThread(thread.Tid, name);
-                if (thread.Total > thread.Sampled && Nanos(thread.Total - thread.Sampled) is var rest and > 0)
-                    _set.AddMeasured(thread.Tid, [SampleSet.WithoutSampleFrame], 1, rest);
-            }
+            foreach (var thread in _threads.Values.Concat(_retiring)) Count(thread);
+            ulong total = _total, without = _without, listed = _counted;
             // Threads that started and ended from one list to the next are in the time of the process alone.
             if (_to != long.MaxValue && _processCycles > listed && _processCycles - listed is var unseen && Nanos(unseen) > 1_000_000)
             {

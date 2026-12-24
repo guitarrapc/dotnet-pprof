@@ -745,6 +745,9 @@ static unsafe class Long
         while (clock.Elapsed.TotalSeconds < seconds)
         {
             Thread.Sleep(Math.Max(1000, seconds * 1000 / 12));
+            // A Thread object of .NET holds a handle until it is finalized: those are not the sampler's.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
             using var process = Process.GetCurrentProcess();
             lines.Add((clock.Elapsed.TotalSeconds, process.HandleCount, process.PrivateMemorySize64 / 1048576.0));
             Console.WriteLine($"{(sampler ? "recording" : "no sampler")}, after {lines[^1].Seconds,5:0} s: {Interlocked.Read(ref started),7} threads have ended, handles {lines[^1].Handles}, private {lines[^1].Private:0.0} MB, GC heap {GC.GetTotalMemory(false) / 1048576.0:0.0} MB");
