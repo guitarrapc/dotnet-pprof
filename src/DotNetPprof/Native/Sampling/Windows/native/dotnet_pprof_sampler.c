@@ -228,11 +228,14 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
     s->samples++;
 }
 
-// The loop may use a thirtieth of a core. It runs before everything else, so where every core is busy some thread has to
-// make room for it, and a thread that it stops can lose its core to another one and wait for its next turn. So with more
-// to do the looks are further apart, and it comes to some hundred samples a second of all threads together. The values are
-// CPU time: they stay right.
-#define LOOP_SHARE 30
+// The loop may use 1/120 of the machine: a thirtieth of a core with 4 cores, and at most a tenth of one. It runs before
+// everything else, so where every core is busy some thread has to make room for it, and a thread that it stops can lose
+// its core to another one and wait for its next turn. So with more to do the looks are further apart. The more threads
+// run, the longer a look takes; without the share for more cores, 32 busy threads got 45 looks a second, too few to tell
+// what they do in a short recording. The values are CPU time: they stay right.
+#define MACHINE_SHARE 120
+#define LEAST_SHARE 30
+#define MOST_SHARE 10
 #define WAKE_MICROSECONDS 30 // from the interrupt to the first look
 #define SHORTEST_WAIT 6000   // 0.6 ms in 100 ns: a timer of Windows cannot wait for less than 0.5 ms
 
@@ -257,7 +260,10 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     u64 random = 0x9E3779B97F4A7C15ull;
     u32 result = 0;
     i64 frequency, busy = 0; // CPU cycles per look, on average
+    i64 share = MACHINE_SHARE / s->processors;
     u64 used;
+    if (share > LEAST_SHARE) share = LEAST_SHARE;
+    if (share < MOST_SHARE) share = MOST_SHARE;
     QueryPerformanceFrequency(&frequency);
     QueryThreadCycleTime(CURRENT_THREAD, &used);
     HANDLE timer = CreateWaitableTimerExW(0, 0, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -270,7 +276,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     {
         i64 due, asked, before, now, period = s->period;
         int waited;
-        i64 least = busy * 10000 / s->cycles_per_ms * LOOP_SHARE;
+        i64 least = busy * 10000 / s->cycles_per_ms * share;
         u32 i, count, woke;
         u64 own;
         if (period < least) period = least;
