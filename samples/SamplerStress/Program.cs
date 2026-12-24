@@ -270,22 +270,23 @@ static unsafe partial class Stress
         // The watch must not need the runtime: it is a managed thread too, so the caller of this program has a time limit.
         foreach (var t in threads) t.Start();
         Thread.Sleep(500);
-        var rates = Measure(workers, 5000);
 
         var end = Stopwatch.GetTimestamp() + seconds * Stopwatch.Frequency;
         var recordings = 0;
         var totals = new NativeSampler();
         long walked = 0, incomplete = 0;
-        Dictionary<string, double>? under = null;
+        // Stretches with the sampler and without, in turn: the work of a crowded machine goes up and down.
+        List<Dictionary<string, double>> under = [], rates = [];
         while (Stopwatch.GetTimestamp() < end && frozen == "")
         {
             if (native)
             {
+                if (recordings % 4 == 3) rates.Add(Measure(workers, 5_000));
                 using var source = new WindowsCpuSource(1_000_000) { IncompleteHook = Where };
                 source.Start();
                 source.OpenWindow(Stopwatch.GetTimestamp());
                 // Short recordings and long ones: the start and the stop are part of the test.
-                if (recordings % 4 == 3) under = Measure(workers, 10_000); else Thread.Sleep(300);
+                if (recordings % 4 == 3) under.Add(Measure(workers, 5_000)); else Thread.Sleep(300);
                 frozen = Check(workers);
                 source.CloseWindow(Stopwatch.GetTimestamp());
                 var set = source.Stop();
@@ -307,7 +308,11 @@ static unsafe partial class Stress
         if (frozen != "") { Console.WriteLine("FROZEN: " + frozen); Environment.Exit(2); }
         foreach (var (where, n) in s_where.OrderByDescending(x => x.Value).Take(12)) Console.WriteLine($"  not to the root {n,7}: {where}");
         Console.WriteLine("steps a second without and with the sampler:");
-        foreach (var (name, rate) in rates) Console.WriteLine($"  {name,-14} {rate,12:0} {under?.GetValueOrDefault(name) ?? 0,12:0}");
+        foreach (var name in workers.Select(w => w.Name).Distinct())
+        {
+            double without = rates.Select(r => r[name]).DefaultIfEmpty().Average(), with = under.Select(r => r[name]).DefaultIfEmpty().Average();
+            Console.WriteLine($"  {name,-14} {without,12:0} {with,12:0} {with / without,8:0.00}  ({string.Join(' ', rates.Zip(under, (a, b) => $"{b[name] / a[name]:0.00}"))})");
+        }
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers");
