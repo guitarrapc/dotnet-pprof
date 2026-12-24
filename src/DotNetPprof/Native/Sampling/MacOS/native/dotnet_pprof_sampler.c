@@ -5,8 +5,8 @@
 // For each thread that is on a CPU at this moment: suspend it, read its registers, follow its frame pointers, resume it.
 // The one rule: between thread_suspend and thread_resume there is nothing that can take a lock in user space (no malloc,
 // no pthread, no Objective-C, no logging, no loader: the library is linked so that every symbol is bound at load). The
-// suspended thread may hold any of these locks. What runs there: five Mach calls, and reads of the suspended thread's
-// stack inside the bounds that the kernel gives for it in the same window.
+// suspended thread may hold any of these locks. What runs there: Mach calls on the thread, on its CPU time and its
+// stack, and the walk through the copy of the stack.
 //
 // No Apple SDK: the few declarations are in macos_abi.h, and scripts/build-native-macos.sh compiles it on any OS.
 #include <stdatomic.h>
@@ -14,6 +14,7 @@
 
 #define EXPORT __attribute__((visibility("default")))
 #define MAX_FRAMES 1000
+#define STACK_BYTES 16384 // of a stack, copied at once
 #define RING_BYTES (16u << 20)
 #define LIST_NANOS 10000000 // between two lists of the threads
 #define QUIET_LOOKS 16
@@ -47,6 +48,7 @@ typedef struct {
     known_t *known; uint32_t count, capacity;
     stats_t stats;
     uint64_t scratch[MAX_FRAMES + 2];
+    uint64_t stack[STACK_BYTES / 8];
 } sampler_t;
 
 static dpp_timebase s_timebase;
@@ -86,11 +88,19 @@ __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, dpp_port por
     dpp_vm_region_basic_info_64 region; uint32_t rn = DPP_COUNT(region, int32_t); dpp_port object = 0;
     if (mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &rn, &object) == 0 &&
         start <= sp && (region.protection & DPP_VM_PROT_READ)) {
-        uint64_t end = start + size, low = sp;
+        uint64_t end = start + size, low = sp, from = 0, to = 0; // s->stack has what is at [from, to)
         while (count < MAX_FRAMES) {
             if (fp == 0) break;
-            if (fp < low || (fp & 7) || fp + 16 > end) { *flags |= FLAG_TRUNCATED; break; }
-            const volatile uint64_t *at = (const volatile uint64_t *)fp;
+            if (fp < low || (fp & 7) || end - fp < 16 || fp >= end) { *flags |= FLAG_TRUNCATED; break; }
+            if (fp < from || fp + 16 > to) {
+                // The kernel copies it, although the thread is stopped: one that is just ending can still give its stack
+                // back, inside the kernel, and a plain read would then end the app.
+                from = fp - (sp & ~7ull) < STACK_BYTES - 16 ? sp & ~7ull : fp;
+                uint64_t want = end - from < STACK_BYTES ? end - from : STACK_BYTES, got = 0;
+                to = from + want;
+                if (mach_vm_read_overwrite(mach_task_self_, from, want, (uint64_t)(uintptr_t)s->stack, &got) != 0 || got != want) { *flags |= FLAG_TRUNCATED; break; }
+            }
+            const uint64_t *at = s->stack + (fp - from) / 8;
             uint64_t next = at[0], ret = strip(at[1]);
             if (ret == 0) break; // the first frame of the thread
             s->scratch[count++] = ret;

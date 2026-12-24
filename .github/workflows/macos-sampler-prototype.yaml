@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, macos-15-intel]
-        what: [checks, stress, "deep none", "deep stress"]
+        what: [checks, exit, "stress none", "stress stress", "stress none server", "stress stress server"]
     name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -52,8 +52,8 @@ jobs:
             wait $pid; echo "exit $?"
           }
           case "${{ matrix.what }}" in
-            stress)
-              for gc in 0 1; do export DOTNET_gcServer=$gc; echo "== server GC $gc"; limit 130 $app stress 90; limit 130 $app stress 90; limit 200 $app exit 20; done ;;
-            "deep none") for i in 1 2 3 4 5 6 7 8 9 10; do DEEP=1 limit 75 $app none 45; done ;;
-            "deep stress") for i in 1 2 3 4 5 6 7 8 9 10; do DEEP=1 limit 75 $app stress 45; done ;;
+            exit) limit 300 $app exit 40; DOTNET_gcServer=1 limit 300 $app exit 40 ;;
+            stress*) set -- ${{ matrix.what }}
+              [ "${3:-}" = server ] && export DOTNET_gcServer=1
+              for i in 1 2 3 4 5; do limit 170 $app $2 90; done ;;
           esac

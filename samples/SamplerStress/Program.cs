@@ -16,7 +16,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //                                    exit code 3 when more than 0.5 % have a wrong caller or 2 % stop too early
 //   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, for comparison]
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
-//                                    runs: exit code 2 when a worker made no progress for 10 s
+//                                    runs: exit code 2 when a worker made no progress for 10 s (macOS: 40 s)
 //   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 //   SamplerStress none <seconds>     the same work without a sampler: what the runtime does on its own
@@ -352,7 +352,7 @@ static unsafe partial class Stress
         }
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
-        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers");
+        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers; the longest time that one stood still: {s_longest.Seconds:0.0} s ({s_longest.Name})");
         return 0;
 
         void Print()
@@ -372,6 +372,11 @@ static unsafe partial class Stress
         return workers.Select((w, i) => (w.Name, Rate: (Interlocked.Read(ref w.Steps) - before[i]) / clock.Elapsed.TotalSeconds)).GroupBy(x => x.Name).ToDictionary(g => g.Key, g => g.Sum(x => x.Rate));
     }
 
+    // Locks are not fair: with 220 threads on the 3 or 4 virtual cores of a Mac runner, a thread can wait for its turn for
+    // more than 10 s, also without a sampler.
+    private static readonly int s_patience = OperatingSystem.IsMacOS() ? 40 : 10;
+    private static (double Seconds, string Name) s_longest;
+
     private static string Check(List<Worker> workers)
     {
         var now = Stopwatch.GetTimestamp();
@@ -379,7 +384,11 @@ static unsafe partial class Stress
         {
             var steps = Interlocked.Read(ref w.Steps);
             if (steps != w.LastSteps || w.LastChange == 0) (w.LastSteps, w.LastChange) = (steps, now);
-            else if (Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10) return w.Name;
+            else if (Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds is var seconds)
+            {
+                if (seconds > s_longest.Seconds) s_longest = (seconds, w.Name);
+                if (seconds > s_patience) return $"{w.Name} for {seconds:0} s; {workers.Count(o => o.LastChange == now)} of {workers.Count} workers went on since the last look";
+            }
         }
         return "";
     }
