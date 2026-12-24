@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["stress 90", "stress 91"]
+        run: ["stress 90 1", "stress 91 1", "stress 90 10", "stress 91 10", "stress 90 runtime", "stress 91 runtime"]
     runs-on: windows-latest
     timeout-minutes: 8
     steps:

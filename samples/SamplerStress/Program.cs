@@ -13,7 +13,8 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
 //   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them:
 //                                    exit code 3 when more than 0.5 % have a wrong caller or 2 % stop too early
-//   SamplerStress stress <seconds>   every kind of work that takes locks in the runtime or the OS, while the sampler
+//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, for comparison]
+//                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times>       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
@@ -24,7 +25,7 @@ return mode switch
     "running" => Checks.Running(),
     "unwind" => Checks.Unwind(),
     "walk" => Checks.Walk(seconds),
-    "stress" => Stress.Run(seconds, native: true),
+    "stress" => Stress.Run(seconds, native: true, args.Length > 2 ? args[2] : "1"),
     "exit" => Exits.Run(seconds),
     "exit-child" => Exits.Child(args[1]),
     "managed" => Stress.Run(seconds, native: false),
@@ -243,7 +244,7 @@ static unsafe partial class Stress
 {
     private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; }
 
-    public static int Run(int seconds, bool native)
+    public static int Run(int seconds, bool native, string sampler = "1")
     {
         var workers = new List<Worker>();
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
@@ -282,7 +283,15 @@ static unsafe partial class Stress
             if (native)
             {
                 if (recordings % 4 == 3) rates.Add(Measure(workers, 5_000));
-                using var source = new WindowsCpuSource(1_000_000) { IncompleteHook = Where };
+                if (sampler == "runtime")
+                {
+                    using (DotNetPprof.Pprof.Start(new() { Cpu = Path.Combine(Path.GetTempPath(), $"stress-{Environment.ProcessId}.pb.gz"), CpuSampler = DotNetPprof.CpuSampler.Runtime }))
+                        if (recordings % 4 == 3) under.Add(Measure(workers, 5_000)); else Thread.Sleep(300);
+                    frozen = Check(workers);
+                    recordings++;
+                    continue;
+                }
+                using var source = new WindowsCpuSource(long.Parse(sampler) * 1_000_000) { IncompleteHook = Where };
                 source.Start();
                 source.OpenWindow(Stopwatch.GetTimestamp());
                 // Short recordings and long ones: the start and the stop are part of the test.
