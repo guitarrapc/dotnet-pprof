@@ -109,26 +109,28 @@ static void find_stack(known_t *k) {
     k->foreign = !own && !k->main;
 }
 
-uint64_t g_longest, g_blocked; int g_longest_pri, g_longest_policy; EXPORT uint64_t dpp_longest(void) { uint64_t v = (uint64_t)g_longest_pri | (uint64_t)g_longest_policy << 16 | (g_longest / 1000) << 32; g_longest = 0; return v; }
+uint64_t g_longest, g_blocked, g_t_cpu, g_t_sys; int g_longest_pri, g_longest_policy; EXPORT uint64_t dpp_longest(void) { uint64_t v = (uint64_t)g_longest_pri | (uint64_t)g_longest_policy << 16 | (g_longest / 1000) << 32; g_longest = 0; return v; }
 uint64_t g_stage[8]; EXPORT uint64_t *dpp_stages(void) { return g_stage; }
 int g_old; EXPORT int *dpp_old(void) { return &g_old; }
 static uint64_t mark(int stage, uint64_t since) { uint64_t now = mach_absolute_time(), d = to_ns(now - since); if (d > g_stage[stage]) g_stage[stage] = d; return now; }
 
 // Runs while the thread is suspended: see the rule above. The frames go to s->scratch; returns how many, 0 for none.
 __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, known_t *k, uint32_t *flags, uint64_t *cpu) {
+    dpp_thread_extended_info info; uint64_t cpu0 = 0, sys0 = 0; // TEMPORARY: does the thread run while its registers are asked for
+    if (look(k->port, &info, &cpu0)) sys0 = info.system_time;
     uint64_t t = mach_absolute_time();
     registers_t r;
     if (!get_registers(k->port, &r)) return 0;
     t = mark(0, t);
-    dpp_thread_extended_info info;
     if (!look(k->port, &info, cpu)) return 0; // exact now: the thread is off the core
+    g_t_cpu = *cpu - cpu0; g_t_sys = info.system_time - sys0;
     t = mark(1, t);
     if (r.call == SYS_BSDTHREAD_TERMINATE) return 0; // it is ending: the kernel may have taken its stack already
 
     uint32_t count = 0;
     s->scratch[count++] = strip(r.pc);
     uint64_t low = r.sp, high = k->high, fp = r.fp, from = 0, to = 0; // s->stack has what is at [from, to)
-    if (g_old) {
+    if (g_old == 1) {
         uint64_t start = r.sp, size = 0;
         dpp_vm_region_basic_info_64 region; uint32_t n = DPP_COUNT(region, int32_t); dpp_port object = 0;
         mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &n, &object);
@@ -139,7 +141,7 @@ __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, known_t *k, 
             if (fp == 0) break;
             if (fp < low || (fp & 7) || fp >= high || high - fp < 16) { *flags |= FLAG_TRUNCATED; break; }
             const uint64_t *at = (const uint64_t *)(uintptr_t)fp;
-            if (k->foreign || g_old) {
+            if (k->foreign || g_old == 1) {
                 if (fp < from || fp + 16 > to) {
                     from = fp - (r.sp & ~7ull) < STACK_BYTES - 16 ? r.sp & ~7ull : fp;
                     uint64_t want = high - from < STACK_BYTES ? high - from : STACK_BYTES, got = 0;
@@ -283,7 +285,7 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     s->stats.held_total_ns += held;
     look(atomic_load(&s->port), &mine, &mine_after);
     if (200 - (uint64_t)mine.curpri > g_stage[6]) g_stage[6] = 200 - (uint64_t)mine.curpri;
-    if (held > g_longest) { g_longest = held; g_stage[7] = mine_after - mine_before; g_longest_pri = mine.curpri; g_longest_policy = mine.policy; }
+    if (held > g_longest) { g_longest = held; g_stage[2] = g_t_cpu; g_stage[3] = g_t_sys; g_stage[7] = mine_after - mine_before; g_longest_pri = mine.curpri; g_longest_policy = mine.policy; }
     // A short real wait now and then: a real-time thread that computes for long without one loses its priority.
     if (g_old == 2 && to_ns(end - g_blocked) > 1000000) { mach_wait_until(end + from_ns(20000)); g_blocked = mach_absolute_time(); }
     if (held > s->stats.held_max_ns) s->stats.held_max_ns = held;
