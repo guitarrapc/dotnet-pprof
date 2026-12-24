@@ -7,6 +7,7 @@ typedef uint32_t dpp_port;   // mach_port_t, thread_t, task_t
 typedef int32_t dpp_return;  // kern_return_t, 0 = KERN_SUCCESS
 
 enum {
+    DPP_THREAD_BASIC_INFO = 3,
     DPP_THREAD_IDENTIFIER_INFO = 4,
     DPP_THREAD_EXTENDED_INFO = 5,
     DPP_TH_STATE_RUNNING = 1,
@@ -18,6 +19,7 @@ enum {
     DPP_X86_THREAD_STATE64 = 4,
 };
 
+typedef struct { int32_t user_time[2], system_time[2], cpu_usage, policy, run_state, flags, suspend_count, sleep_time; } dpp_thread_basic_info;
 typedef struct { uint64_t thread_id, thread_handle, dispatch_qaddr; } dpp_thread_identifier_info;
 typedef struct {
     uint64_t user_time, system_time; // nanoseconds

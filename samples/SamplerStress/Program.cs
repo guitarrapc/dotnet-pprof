@@ -279,7 +279,6 @@ static unsafe partial class Stress
 
         var end = Stopwatch.GetTimestamp() + seconds * Stopwatch.Frequency;
         var recordings = 0;
-        Diagnostics.Text();
         var totals = new NativeSampler();
         long walked = 0, incomplete = 0;
         // Stretches with the sampler and without, in turn: the work of a crowded machine goes up and down.
@@ -303,10 +302,9 @@ static unsafe partial class Stress
                 var set = source.Stop();
                 recordings++;
                 if (recordings % 4 != 0) continue;
-                Console.WriteLine(Diagnostics.Text());
                 var s = source.Statistics;
                 Console.WriteLine($"{recordings} recordings, the last: {s.Samples} samples in {s.Ticks} ticks, skipped {s.Skipped}, lost {s.Lost}, failed {s.Failed}, up to {s.MostThreads} threads, " +
-                    $"stopped for {s.HeldTotalNanos / 1e3 / Math.Max(1, s.Samples + s.Skipped):0.0} us on average, {s.HeldMaxNanos / 1e3:0} us at most, after a wait of up to {s.WaitMaxNanos / 1e3:0} us; " +
+                    $"stopped for {s.HeldTotalNanos / 1e3 / Math.Max(1, s.Samples + s.Skipped):0.0} us on average, {s.HeldMaxNanos / 1e3:0} us at most, {s.Rescued} resumed by the watcher, after a wait of up to {s.WaitMaxNanos / 1e3:0} us; " +
                     $"the sampler used {100.0 * s.CpuNanos / Math.Max(1, s.ElapsedNanos):0.0} % of a core; {set.Truncated} stacks not to the root; {GC.CollectionCount(0)} GCs");
             }
             else if (native)
@@ -530,23 +528,6 @@ static unsafe partial class Stress
     [LibraryImport("kernel32")] private static partial uint SuspendThread(nint thread);
     [LibraryImport("kernel32")] private static partial uint ResumeThread(nint thread);
     [LibraryImport("kernel32")] private static partial int GetThreadContext(nint thread, void* context);
-}
-
-static unsafe partial class Diagnostics // TEMPORARY
-{
-    [LibraryImport("dotnet_pprof_sampler")] private static partial ulong* dpp_stages();
-    [LibraryImport("dotnet_pprof_sampler")] private static partial int* dpp_old();
-    [LibraryImport("dotnet_pprof_sampler")] private static partial ulong dpp_longest();
-    public static string Text()
-    {
-        if (!OperatingSystem.IsMacOS()) return "";
-        *dpp_old() = int.Parse(Environment.GetEnvironmentVariable("DPP_MODE") ?? "0");
-        var longest = dpp_longest();
-        var p = dpp_stages();
-        var text = $"longest us: registers {p[0] / 1000}, cpu time {p[1] / 1000}, region {p[2] / 1000}, kernel copy {p[3] / 1000}, stack in all {p[4] / 1000}, resume {p[5] / 1000}; lowest priority {200 - (long)p[6]}; the longest hold: {longest >> 32} us with {p[7] / 1000} us of the sampler's CPU, priority {longest & 0xFFFF}, policy {(longest >> 16) & 0xFFFF}";
-        for (var i = 0; i < 8; i++) p[i] = 0;
-        return text;
-    }
 }
 
 static partial class Exits

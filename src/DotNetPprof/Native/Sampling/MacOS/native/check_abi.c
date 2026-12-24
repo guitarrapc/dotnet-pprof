@@ -20,6 +20,8 @@ SAME(DPP_TH_STATE_RUNNING, TH_STATE_RUNNING); SAME(DPP_VM_REGION_BASIC_INFO_64, 
 SAME(DPP_VM_PROT_READ, VM_PROT_READ); SAME(DPP_THREAD_TIME_CONSTRAINT_POLICY, THREAD_TIME_CONSTRAINT_POLICY);
 SAME(DPP_SIG_BLOCK, SIG_BLOCK); SAME(sizeof(sigset_t), 4); SAME(sizeof(pthread_t), 8);
 
+SAME(DPP_THREAD_BASIC_INFO, THREAD_BASIC_INFO); SAME(DPP_COUNT(dpp_thread_basic_info, int32_t), THREAD_BASIC_INFO_COUNT);
+FIELD(dpp_thread_basic_info, suspend_count, thread_basic_info_data_t, suspend_count);
 SAME(DPP_COUNT(dpp_thread_identifier_info, int32_t), THREAD_IDENTIFIER_INFO_COUNT);
 FIELD(dpp_thread_identifier_info, thread_id, thread_identifier_info_data_t, thread_id);
 SAME(DPP_COUNT(dpp_thread_extended_info, int32_t), THREAD_EXTENDED_INFO_COUNT);

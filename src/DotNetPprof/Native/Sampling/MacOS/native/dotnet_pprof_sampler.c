@@ -8,17 +8,24 @@
 // suspended thread may hold any of these locks. What runs there: Mach calls on the thread, on its CPU time and its
 // stack, and the walk through the copy of the stack.
 //
+// The loop itself can be stopped while it holds a thread: the .NET runtime asks the kernel for the registers of every
+// thread of the process at each GC (FlushProcessWriteBuffers), which stops each one until the asking thread has had a
+// core again, and on a crowded machine that took up to 0.7 s. So a second thread watches: a thread that has been held
+// for longer than HOLD_NANOS is resumed by it, and the loop drops that sample. The runtime stops one thread at a time,
+// so the two are not stopped together.
+//
 // No Apple SDK: the few declarations are in macos_abi.h, and scripts/build-native-macos.sh compiles it on any OS.
 #include <stdatomic.h>
 #include "macos_abi.h"
 
 #define EXPORT __attribute__((visibility("default")))
-#define SYS_BSDTHREAD_TERMINATE 361
 #define MAX_FRAMES 1000
 #define STACK_BYTES 16384 // of a stack, copied at once
 #define RING_BYTES (16u << 20)
 #define LIST_NANOS 10000000 // between two lists of the threads, up to 5 times this when a list takes long
 #define MAX_PERIOD_NANOS 30000000 // between two ticks on average, whatever they cost: with fewer, long functions get lost
+#define HOLD_NANOS 1000000 // a thread held for longer is resumed by the watching thread
+#define WATCH_NANOS 1000000 // between two looks of the watching thread
 #define QUIET_NANOS 200000000 // a thread that waits for longer is looked at seldom
 #define AWAKE_NANOS 20000000 // a thread that is looked at seldom and has worked for so long is looked at in every tick again
 
@@ -38,20 +45,23 @@ typedef struct {
     uint64_t held_total_ns, held_max_ns; // how long a thread was suspended
     uint64_t wait_max_ns; // how long it took a thread to stop: one that is ready to run needs a core for it first
     uint64_t cpu_ns, elapsed_ns, most_threads, unlisted;
+    uint64_t rescued; // threads that the watching thread resumed, because the loop was stopped while it held them
 } stats_t;
 
-typedef struct {
-    dpp_port port; int seen, seldom, main;
-    uint64_t worked, awake, tid, cpu, name[8];
-    uint64_t handle;    // what pthread keeps in a register of this thread: a place just above its stack
-    uint64_t low, high; // its stack; 0: not known yet
-    int foreign;        // a stack that pthread did not make: only the kernel may read it
-} known_t;
+typedef struct { dpp_port port; int seen, seldom; uint64_t worked, awake, tid, cpu, name[8]; } known_t;
 
 typedef struct {
-    dpp_pthread thread;
+    dpp_pthread thread, watcher;
     _Atomic int stop;
-    _Atomic dpp_port port;
+    _Atomic dpp_port port, watcher_port;
+    // The thread that the loop is about to suspend or holds: a number for this very time (30 bits), its port (32 bits)
+    // and PENDING or HELD. 0: none. Whoever takes it out resumes the thread.
+    _Atomic uint64_t hold;
+    _Atomic uint64_t hold_since;  // mach time
+    _Atomic int32_t hold_count;   // how often the thread was suspended before the loop's own time
+    _Atomic uint64_t verdict;     // of the watching thread, about the hold it took: the hold's word with RESUMED or NOT_YET
+    _Atomic uint64_t verdict_time;
+    uint64_t hold_number;
     uint32_t period_ns;
     uint64_t *ring;
     _Atomic uint64_t head, tail; // bytes written and read, ever
@@ -69,6 +79,15 @@ static inline uint64_t now_ns(void) { return to_ns(mach_absolute_time()); }
 // Without the signature that arm64e system code puts into the high bits of a return address.
 static inline uint64_t strip(uint64_t address) { return address & 0x00007FFFFFFFFFFFull; }
 
+enum { PENDING = 1, HELD = 2, RESUMED = 1, NOT_YET = 2 };
+
+static int suspended_times(dpp_port port, int32_t *count) {
+    dpp_thread_basic_info info; uint32_t n = DPP_COUNT(info, int32_t);
+    if (thread_info(port, DPP_THREAD_BASIC_INFO, (int32_t *)&info, &n) != 0) return 0;
+    *count = info.suspend_count;
+    return 1;
+}
+
 static int look(dpp_port port, dpp_thread_extended_info *info, uint64_t *cpu) {
     uint32_t n = DPP_COUNT(*info, int32_t);
     if (thread_info(port, DPP_THREAD_EXTENDED_INFO, (int32_t *)info, &n) != 0) return 0;
@@ -76,82 +95,41 @@ static int look(dpp_port port, dpp_thread_extended_info *info, uint64_t *cpu) {
     return 1;
 }
 
-typedef struct { uint64_t pc, lr, fp, sp, call; } registers_t; // call: the number of the last system call, if it is still there
-
-static int get_registers(dpp_port port, registers_t *r) {
+// Runs while the thread is suspended: see the rule above. The frames go to s->scratch; returns how many, 0 for none.
+__attribute__((noinline)) static uint32_t read_thread(sampler_t *s, dpp_port port, uint32_t *flags, uint64_t *cpu) {
 #if defined(__aarch64__)
     dpp_arm_thread_state64 state;
     uint32_t n = DPP_COUNT(state, uint32_t);
     if (thread_get_state(port, DPP_ARM_THREAD_STATE64, (uint32_t *)&state, &n) != 0) return 0;
-    *r = (registers_t){ state.pc, state.lr, state.fp, state.sp, state.x[16] };
+    uint64_t pc = state.pc, fp = state.fp, sp = state.sp;
 #else
     dpp_x86_thread_state64 state;
     uint32_t n = DPP_COUNT(state, uint32_t);
     if (thread_get_state(port, DPP_X86_THREAD_STATE64, (uint32_t *)&state, &n) != 0) return 0;
-    *r = (registers_t){ state.rip, 0, state.rbp, state.rsp, state.rax & 0xFFFFFF };
+    uint64_t pc = state.rip, fp = state.rbp, sp = state.rsp;
 #endif
-    return 1;
-}
-
-// Where the stack of a thread is. Nothing is suspended here: the kernel's map of the memory has a lock, and a thread
-// that has it can wait long for a core when the machine is crowded.
-static void find_stack(known_t *k) {
-    registers_t r;
-    if (!get_registers(k->port, &r)) return;
-    uint64_t start = r.sp, size = 0;
-    dpp_vm_region_basic_info_64 region; uint32_t n = DPP_COUNT(region, int32_t); dpp_port object = 0;
-    if (mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &n, &object) != 0 ||
-        start > r.sp || !(region.protection & DPP_VM_PROT_READ)) return;
-    k->low = start;
-    k->high = start + size;
-    int own = k->handle > r.sp && k->handle < k->high;
-    if (own) k->high = k->handle & ~7ull;
-    k->foreign = !own && !k->main;
-}
-
-uint64_t g_longest, g_blocked, g_t_cpu, g_t_sys; int g_longest_pri, g_longest_policy; EXPORT uint64_t dpp_longest(void) { uint64_t v = (uint64_t)g_longest_pri | (uint64_t)g_longest_policy << 16 | (g_longest / 1000) << 32; g_longest = 0; return v; }
-uint64_t g_stage[8]; EXPORT uint64_t *dpp_stages(void) { return g_stage; }
-int g_old; EXPORT int *dpp_old(void) { return &g_old; }
-static uint64_t mark(int stage, uint64_t since) { uint64_t now = mach_absolute_time(), d = to_ns(now - since); if (d > g_stage[stage]) g_stage[stage] = d; return now; }
-
-// Runs while the thread is suspended: see the rule above. The frames go to s->scratch; returns how many, 0 for none.
-__attribute__((noinline)) static uint32_t read_thread(sampler_t *s, known_t *k, uint32_t *flags, uint64_t *cpu) {
-    dpp_thread_extended_info info; uint64_t cpu0 = 0, sys0 = 0; // TEMPORARY: does the thread run while its registers are asked for
-    if (look(k->port, &info, &cpu0)) sys0 = info.system_time;
-    uint64_t t = mach_absolute_time();
-    registers_t r;
-    if (!get_registers(k->port, &r)) return 0;
-    t = mark(0, t);
-    if (!look(k->port, &info, cpu)) return 0; // exact now: the thread is off the core
-    g_t_cpu = *cpu - cpu0; g_t_sys = info.system_time - sys0;
-    t = mark(1, t);
-    if (r.call == SYS_BSDTHREAD_TERMINATE) return 0; // it is ending: the kernel may have taken its stack already
+    dpp_thread_extended_info info;
+    if (!look(port, &info, cpu)) return 0; // exact now: the thread is off the core
 
     uint32_t count = 0;
-    s->scratch[count++] = strip(r.pc);
-    uint64_t low = r.sp, high = k->high, fp = r.fp, from = 0, to = 0; // s->stack has what is at [from, to)
-    if (g_old == 1) {
-        uint64_t start = r.sp, size = 0;
-        dpp_vm_region_basic_info_64 region; uint32_t n = DPP_COUNT(region, int32_t); dpp_port object = 0;
-        mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &n, &object);
-        t = mark(2, t);
-    }
-    if (r.sp >= k->low && r.sp < high) {
+    s->scratch[count++] = strip(pc);
+    uint64_t start = sp, size = 0;
+    dpp_vm_region_basic_info_64 region; uint32_t rn = DPP_COUNT(region, int32_t); dpp_port object = 0;
+    if (mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &rn, &object) == 0 &&
+        start <= sp && (region.protection & DPP_VM_PROT_READ)) {
+        uint64_t end = start + size, low = sp, from = 0, to = 0; // s->stack has what is at [from, to)
         while (count < MAX_FRAMES) {
             if (fp == 0) break;
-            if (fp < low || (fp & 7) || fp >= high || high - fp < 16) { *flags |= FLAG_TRUNCATED; break; }
-            const uint64_t *at = (const uint64_t *)(uintptr_t)fp;
-            if (k->foreign || g_old == 1) {
-                if (fp < from || fp + 16 > to) {
-                    from = fp - (r.sp & ~7ull) < STACK_BYTES - 16 ? r.sp & ~7ull : fp;
-                    uint64_t want = high - from < STACK_BYTES ? high - from : STACK_BYTES, got = 0;
-                    to = from + want;
-                    uint64_t t2 = mach_absolute_time();
-                    if (mach_vm_read_overwrite(mach_task_self_, from, want, (uint64_t)(uintptr_t)s->stack, &got) != 0 || got != want) { *flags |= FLAG_TRUNCATED; break; }
-                    mark(3, t2);
-                }
-                at = s->stack + (fp - from) / 8;
+            if (fp < low || (fp & 7) || end - fp < 16 || fp >= end) { *flags |= FLAG_TRUNCATED; break; }
+            if (fp < from || fp + 16 > to) {
+                // The kernel copies it, although the thread is stopped: one that is just ending can still give its stack
+                // back, inside the kernel, and a plain read would then end the app.
+                from = fp - (sp & ~7ull) < STACK_BYTES - 16 ? sp & ~7ull : fp;
+                uint64_t want = end - from < STACK_BYTES ? end - from : STACK_BYTES, got = 0;
+                to = from + want;
+                if (mach_vm_read_overwrite(mach_task_self_, from, want, (uint64_t)(uintptr_t)s->stack, &got) != 0 || got != want) { *flags |= FLAG_TRUNCATED; break; }
             }
+            const uint64_t *at = s->stack + (fp - from) / 8;
             uint64_t next = at[0], ret = strip(at[1]);
             if (ret == 0) break; // the first frame of the thread
             s->scratch[count++] = ret;
@@ -159,13 +137,9 @@ __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, known_t *k, 
             fp = next;
         }
         if (count == MAX_FRAMES) *flags |= FLAG_TRUNCATED;
-    } else { // on another stack, as a signal handler is
-        *flags |= FLAG_TRUNCATED;
-        k->high = 0;
-    }
-    mark(4, t);
+    } else *flags |= FLAG_TRUNCATED;
 #if defined(__aarch64__)
-    s->scratch[count++] = strip(r.lr);
+    s->scratch[count++] = strip(state.lr);
     *flags |= FLAG_LINK;
 #endif
     return count;
@@ -215,7 +189,7 @@ static void list_threads(sampler_t *s, dpp_port self, int first) {
         for (; k < was; k++) if (s->known[(hint + k) % was].port == ports[i]) break;
         if (k < was) { hint = (hint + k) % was; s->known[hint].seen = 1; hint++; }
         dpp_thread_identifier_info id; uint32_t n = DPP_COUNT(id, int32_t);
-        if (k < was || ports[i] == self || thread_info(ports[i], DPP_THREAD_IDENTIFIER_INFO, (int32_t *)&id, &n) != 0) {
+        if (k < was || ports[i] == self || ports[i] == atomic_load(&s->watcher_port) || thread_info(ports[i], DPP_THREAD_IDENTIFIER_INFO, (int32_t *)&id, &n) != 0) {
             mach_port_deallocate(mach_task_self_, ports[i]);
             continue;
         }
@@ -225,7 +199,7 @@ static void list_threads(sampler_t *s, dpp_port self, int first) {
             s->known = more; s->capacity *= 2;
         }
         known_t *fresh = &s->known[s->count++]; // it keeps the right to the port, so that the name is not used again
-        *fresh = (known_t){ .port = ports[i], .seen = 1, .tid = id.thread_id, .worked = mach_absolute_time(), .handle = id.thread_handle, .main = first && i == 0 };
+        *fresh = (known_t){ .port = ports[i], .seen = 1, .tid = id.thread_id, .worked = mach_absolute_time() };
         dpp_thread_extended_info info; uint64_t cpu;
         if (first && look(ports[i], &info, &cpu)) { // one that begins later counts from 0
             fresh->cpu = cpu;
@@ -270,26 +244,42 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
         if (emit(s, 0, k->tid, now_ns(), before, 0, 0)) k->cpu = before;
         return;
     }
-    if (k->high == 0) find_stack(k);
     uint32_t flags = FLAG_RUNNING; uint64_t cpu = before;
-    dpp_thread_extended_info mine; uint64_t mine_before = 0, mine_after = 0; // TEMPORARY
-    look(atomic_load(&s->port), &mine, &mine_before);
+    int32_t count;
+    if (!suspended_times(k->port, &count)) return;
     uint64_t start = mach_absolute_time();
-    if (thread_suspend(k->port) != 0) { s->stats.failed++; return; }
+    uint64_t word = (++s->hold_number & 0x3FFFFFFF) << 34 | (uint64_t)k->port << 2, expected = word | PENDING;
+    atomic_store(&s->hold_count, count);
+    atomic_store(&s->hold_since, start);
+    atomic_store(&s->hold, word | PENDING);
+    int suspended = thread_suspend(k->port) == 0, mine = 0;
     uint64_t stopped = mach_absolute_time();
-    uint32_t frames = read_thread(s, k, &flags, &cpu);
-    uint64_t t = mach_absolute_time();
-    thread_resume(k->port);
-    mark(5, t);
-    uint64_t end = mach_absolute_time(), held = to_ns(end - stopped), wait = to_ns(stopped - start);
+    uint32_t frames = 0;
+    if (!suspended) mine = atomic_compare_exchange_strong(&s->hold, &expected, 0);
+    else if (atomic_compare_exchange_strong(&s->hold, &expected, word | HELD)) {
+        atomic_store(&s->hold_since, stopped); // the watching thread may have read the older time: then it comes a little early
+        frames = read_thread(s, k->port, &flags, &cpu);
+        expected = word | HELD;
+        mine = atomic_compare_exchange_strong(&s->hold, &expected, 0);
+        if (mine) thread_resume(k->port);
+    }
+    uint64_t end = mach_absolute_time();
+    if (!mine) {
+        // The watching thread took it, because this one stood still. It says what it did: resumed the thread, or found
+        // that it was not suspended yet. Then it is now, and this thread resumes it.
+        uint64_t verdict;
+        while (((verdict = atomic_load(&s->verdict)) & ~3ull) != word) mach_wait_until(mach_absolute_time() + from_ns(20000));
+        if ((verdict & 3) == NOT_YET) { if (suspended) thread_resume(k->port); end = mach_absolute_time(); }
+        else end = atomic_load(&s->verdict_time);
+        s->stats.rescued++;
+        frames = 0;
+    }
+    if (!suspended) { s->stats.failed++; return; }
+    uint64_t held = end > stopped ? to_ns(end - stopped) : 0, wait = to_ns(stopped - start);
     s->stats.held_total_ns += held;
-    look(atomic_load(&s->port), &mine, &mine_after);
-    if (200 - (uint64_t)mine.curpri > g_stage[6]) g_stage[6] = 200 - (uint64_t)mine.curpri;
-    if (held > g_longest) { g_longest = held; g_stage[2] = g_t_cpu; g_stage[3] = g_t_sys; g_stage[7] = mine_after - mine_before; g_longest_pri = mine.curpri; g_longest_policy = mine.policy; }
-    // A short real wait now and then: a real-time thread that computes for long without one loses its priority.
-    if (g_old == 2 && to_ns(end - g_blocked) > 1000000) { mach_wait_until(end + from_ns(20000)); g_blocked = mach_absolute_time(); }
     if (held > s->stats.held_max_ns) s->stats.held_max_ns = held;
     if (wait > s->stats.wait_max_ns) s->stats.wait_max_ns = wait;
+    if (!mine) return; // the stack may be of a thread that ran: no sample, its CPU time is in the next one
     if (frames == 0) { s->stats.failed++; return; }
     // This very tick woke it: not a sample. The kernel lets timers of the app fire together with ours, so these are many,
     // always at the start of their work. Nor one that was woken and has not run yet: its stack is that of the wait. (Its
@@ -301,6 +291,43 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     k->cpu = cpu;
 }
 
+EXPORT uint64_t dpp_sampler_cpu(sampler_t *s);
+
+static void real_time(dpp_port self, uint64_t period_ns) {
+    // Real time, as audio threads have it: the thread runs when its time comes, also when every core is busy.
+    dpp_time_constraint_policy policy = { (uint32_t)from_ns(period_ns), (uint32_t)from_ns(200000), (uint32_t)from_ns(500000), 1 };
+    thread_policy_set(self, DPP_THREAD_TIME_CONSTRAINT_POLICY, (int32_t *)&policy, DPP_COUNT(policy, int32_t));
+}
+
+// Resumes a thread that the loop has held for too long. It makes Mach calls and nothing else, as the loop does.
+static void *watch(void *argument) {
+    sampler_t *s = argument;
+    pthread_setname_np("dotnet-pprof watcher");
+    const uint32_t all = ~0u;
+    pthread_sigmask(DPP_SIG_BLOCK, &all, 0);
+    dpp_port self = pthread_mach_thread_np(pthread_self());
+    real_time(self, WATCH_NANOS);
+    atomic_store(&s->watcher_port, self);
+    while (!atomic_load_explicit(&s->stop, memory_order_relaxed)) {
+        mach_wait_until(mach_absolute_time() + from_ns(WATCH_NANOS));
+        uint64_t hold = atomic_load(&s->hold);
+        if (hold == 0) continue;
+        uint64_t since = atomic_load(&s->hold_since), now = mach_absolute_time();
+        int32_t before = atomic_load(&s->hold_count), count;
+        if (now < since || to_ns(now - since) < HOLD_NANOS) continue;
+        if (!atomic_compare_exchange_strong(&s->hold, &hold, 0)) continue; // the loop went on
+        dpp_port port = (dpp_port)(hold >> 2);
+        uint64_t verdict = RESUMED;
+        // Not suspended yet: the loop stood still before its call. A resume now would do nothing, or end a suspension
+        // that is somebody else's.
+        if ((hold & 3) == PENDING && (!suspended_times(port, &count) || count <= before)) verdict = NOT_YET;
+        else thread_resume(port);
+        atomic_store(&s->verdict_time, mach_absolute_time());
+        atomic_store(&s->verdict, (hold & ~3ull) | verdict);
+    }
+    return 0;
+}
+
 static void *run(void *argument) {
     sampler_t *s = argument;
     pthread_setname_np("dotnet-pprof sampler");
@@ -308,9 +335,7 @@ static void *run(void *argument) {
     pthread_sigmask(DPP_SIG_BLOCK, &all, 0); // no handler of the app runs on this thread, least of all in the window
     dpp_port self = pthread_mach_thread_np(pthread_self()); // the pthread's own right, not one to give back
     atomic_store(&s->port, self);
-    // Real time, as audio threads have it: the thread runs when its time comes, also when every core is busy.
-    dpp_time_constraint_policy policy = { (uint32_t)from_ns(s->period_ns), (uint32_t)from_ns(200000), (uint32_t)from_ns(500000), 1 };
-    thread_policy_set(self, DPP_THREAD_TIME_CONSTRAINT_POLICY, (int32_t *)&policy, DPP_COUNT(policy, int32_t));
+    real_time(self, s->period_ns);
 
     uint64_t began = mach_absolute_time(), listed = 0, list_every = LIST_NANOS;
     uint32_t random = (uint32_t)began | 1;
@@ -360,7 +385,7 @@ static void *run(void *argument) {
         }
         mach_port_deallocate(mach_task_self_, k->port);
     }
-    if (look(self, &info, &cpu)) s->stats.cpu_ns = cpu;
+    s->stats.cpu_ns = dpp_sampler_cpu(s);
     s->stats.elapsed_ns = to_ns(mach_absolute_time() - began);
     return 0;
 }
@@ -376,15 +401,24 @@ EXPORT sampler_t *dpp_sampler_start(uint32_t period_ns) {
     s->capacity = 256;
     s->ring = malloc(RING_BYTES);
     s->known = malloc(s->capacity * sizeof(known_t));
-    if (s->ring != 0 && s->known != 0 && pthread_create(&s->thread, 0, run, s) == 0) return s;
+    // The watching thread first: the loop must know it, so as not to take it for a thread of the app.
+    if (s->ring != 0 && s->known != 0 && pthread_create(&s->watcher, 0, watch, s) == 0) {
+        while (atomic_load(&s->watcher_port) == 0) mach_wait_until(mach_absolute_time() + from_ns(50000));
+        if (pthread_create(&s->thread, 0, run, s) == 0) return s;
+        atomic_store(&s->stop, 1);
+        pthread_join(s->watcher, 0);
+    }
     free(s->ring); free(s->known); free(s);
     return 0;
 }
 
-// The CPU time that the sampler itself has used so far.
+// The CPU time that the sampler's two threads have used so far.
 EXPORT uint64_t dpp_sampler_cpu(sampler_t *s) {
-    dpp_thread_extended_info info; uint64_t cpu; dpp_port port = atomic_load(&s->port);
-    return port != 0 && look(port, &info, &cpu) ? cpu : 0;
+    dpp_thread_extended_info info; uint64_t cpu, sum = 0;
+    dpp_port port = atomic_load(&s->port), watcher = atomic_load(&s->watcher_port);
+    if (port != 0 && look(port, &info, &cpu)) sum += cpu;
+    if (watcher != 0 && look(watcher, &info, &cpu)) sum += cpu;
+    return sum;
 }
 
 // Copies whole records. One reader at a time.
@@ -404,6 +438,7 @@ EXPORT uint32_t dpp_sampler_read(sampler_t *s, uint64_t *buffer, uint32_t bytes)
 EXPORT void dpp_sampler_stop(sampler_t *s, stats_t *stats) {
     atomic_store(&s->stop, 1);
     pthread_join(s->thread, 0);
+    pthread_join(s->watcher, 0);
     *stats = s->stats;
 }
 
