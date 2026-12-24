@@ -76,6 +76,7 @@ internal struct SamplerStatistics
     public ulong CpuNanos, ElapsedNanos, MostThreads, Unlisted;
     /// <summary>Of <see cref="CpuNanos"/>, what the watching thread used.</summary>
     public ulong WatcherCpuNanos;
+    public ulong ResumeMaxNanos, WatcherGapMaxNanos, LateHeld, LateFree; // TEMPORARY
     /// <summary>Threads that the watching thread resumed, because the loop itself was stopped while it held them.</summary>
     public ulong Rescued;
 }
