@@ -11,11 +11,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel]
-        what: ["native ", "native gc,allocate,compute", "native threads,processes,compute", "native jit,assemblies,dlopen,exceptions", "optimistic ", "none "]
         include:
-          - { os: macos-latest, what: "native " }
-          - { os: macos-latest, what: "optimistic " }
+          - { os: macos-15-intel, what: "none deep,gc,allocate", runs: 3 }
+          - { os: macos-15-intel, what: "native", runs: 5 }
+          - { os: macos-15-intel, what: "native ", runs: 5 }
+          - { os: macos-15-intel, what: "optimistic", runs: 5 }
+          - { os: macos-latest, what: "native", runs: 5 }
+          - { os: macos-latest, what: "native ", runs: 5 }
+          - { os: macos-latest, what: "none deep,gc,allocate", runs: 3 }
+          - { os: macos-latest, what: "accuracy", runs: 1 }
+          - { os: macos-15-intel, what: "accuracy", runs: 1 }
     name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
@@ -32,4 +37,5 @@ jobs:
       - run: |
           set -- ${{ matrix.what }}
           [ -n "${2:-}" ] && export KINDS=$2
-          for i in 1 2; do SUDO=sudo ./watch.sh stress 100 $1 500; done
+          if [ $1 = accuracy ]; then DOTNET_PerfMapEnabled=1 ./run.sh 200 accuracy; exit; fi
+          for i in $(seq ${{ matrix.runs }}); do SUDO=sudo ./watch.sh stress 100 $1 300; done

@@ -1,7 +1,7 @@
 #!/bin/bash
 # watch.sh <harness arguments>: when the output stops for 25 s, shows where every thread is, and ends the process.
 log=$(mktemp)
-dotnet "$(dirname "$0")/bin/Release/net10.0/MacSampler.dll" "$@" >"$log" 2>&1 &
+DOTNET_PerfMapEnabled=${MAP:-0} dotnet "$(dirname "$0")/bin/Release/net10.0/MacSampler.dll" "$@" >"$log" 2>&1 &
 pid=$!
 size=-1; quiet=0
 while kill -0 $pid 2>/dev/null; do
@@ -12,7 +12,7 @@ while kill -0 $pid 2>/dev/null; do
     echo "FROZEN: no output for 25 s"
     ps -M $pid | awk '{print $NF, $0}' | cut -c1-150 | head -60
     ${SUDO:-} sample $pid 1 -mayDie -file /tmp/sample.txt >/dev/null 2>&1
-    awk '/^Call graph/,/^Total number/' /tmp/sample.txt | cut -c1-190 | head -700
+    awk '/^Call graph/,/^Total number/' /tmp/sample.txt | sed -E 's/^[ +!:|]*([0-9]+ )/\1/; s/ +\(in / (/' > /tmp/s2.txt; awk '/^[0-9]+ Thread_/ {if (n) for (i = (n > 12 ? n - 11 : 1); i <= n; i++) print "    " l[i]; print; n = 0; next} {l[++n] = $0} END {for (i = (n > 12 ? n - 11 : 1); i <= n; i++) print "    " l[i]}' /tmp/s2.txt | cut -c1-150
     kill -9 $pid; break
   fi
 done

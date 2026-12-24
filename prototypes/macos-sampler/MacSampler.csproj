@@ -7,6 +7,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/DotNetPprof/Native/Symbols/JitDump.cs" />
     <None Include="libdpp_sampler.dylib" CopyToOutputDirectory="Always" Condition="Exists('libdpp_sampler.dylib')" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Diagnostics.Tracing;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -26,45 +25,35 @@ switch (mode)
     default: return 2;
 }
 
-/// <summary>Start, size and name of every method the JIT compiles from here on.</summary>
-sealed class Names : EventListener
+/// <summary>The runtime's jitdump (DOTNET_PerfMapEnabled=1): JIT and ReadyToRun methods.</summary>
+sealed class Names : IDisposable
 {
-    private readonly List<(ulong Start, ulong End, string Name)> _methods = [];
-    private (ulong Start, ulong End, string Name)[]? _sorted;
+    private ulong[] _starts = [], _ends = [];
+    private string[] _names = [];
 
-    protected override void OnEventSourceCreated(EventSource source)
+    public void Load()
     {
-        if (source.Name == "Microsoft-Windows-DotNETRuntime") EnableEvents(source, EventLevel.Verbose, (EventKeywords)0x10);
-    }
-
-    protected override void OnEventWritten(EventWrittenEventArgs e)
-    {
-        if (e.EventName?.StartsWith("MethodLoadVerbose", StringComparison.Ordinal) != true || _methods is null) return;
-        object? P(string name) => e.Payload![e.PayloadNames!.IndexOf(name)];
-        var start = Convert.ToUInt64(P("MethodStartAddress"));
-        lock (_methods)
-        {
-            _methods.Add((start, start + Convert.ToUInt64(P("MethodSize")), $"{P("MethodNamespace")}.{P("MethodName")}"));
-            _sorted = null;
-        }
+        var dump = DotNetPprof.Native.Symbols.JitDump.Read($"/tmp/jit-{Environment.ProcessId}.dump");
+        var order = Enumerable.Range(0, dump.Count).OrderBy(i => dump.Starts[i]).ToArray(); // stable: the newest of a place is last
+        _starts = order.Select(i => dump.Starts[i]).ToArray();
+        _ends = order.Select(i => dump.Starts[i] + dump.Sizes[i]).ToArray();
+        _names = order.Select(i => { var n = dump.Name(i); var m = System.Text.RegularExpressions.Regex.Match(n, @"([\w.<>`]+)::([\w.<>`]+)"); return m.Success ? $"{m.Groups[1].Value}.{m.Groups[2].Value}" : n; }).ToArray();
+        if (_starts.Length == 0) Console.WriteLine("no jitdump: set DOTNET_PerfMapEnabled=1");
     }
 
     public string? Find(ulong address)
     {
-        lock (_methods)
-        {
-            _sorted ??= _methods.OrderBy(m => m.Start).ToArray();
-            int low = 0, high = _sorted.Length - 1;
-            while (low <= high)
-            {
-                var mid = (low + high) / 2;
-                if (address < _sorted[mid].Start) high = mid - 1;
-                else if (address >= _sorted[mid].End) low = mid + 1;
-                else return _sorted[mid].Name;
-            }
-            return null;
-        }
+        int low = 0, high = _starts.Length;
+        while (low < high) { var mid = (low + high) / 2; if (_starts[mid] <= address) low = mid + 1; else high = mid; }
+        return low > 0 && address < _ends[low - 1] ? _names[low - 1] : null;
     }
+
+    [StructLayout(LayoutKind.Sequential)] private struct DlInfo { public nint File, Base, Name, Address; }
+    [DllImport("libSystem")] private static extern int dladdr(ulong address, out DlInfo info);
+    public string FindAny(ulong address) => Find(address) ??
+        (dladdr(address, out var i) != 0 ? $"{Path.GetFileName(Marshal.PtrToStringUTF8(i.File))}!{Marshal.PtrToStringUTF8(i.Name)}" : $"0x{address:x}");
+
+    public void Dispose() { try { File.Delete($"/tmp/jit-{Environment.ProcessId}.dump"); File.Delete($"/tmp/perf-{Environment.ProcessId}.map"); } catch (IOException) { } }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -107,6 +96,7 @@ sealed unsafe class Sampling
     private readonly Dictionary<ulong, PerThread> _threads = [];
     public readonly List<(ulong Tid, ulong[] Stack, uint Flags, double Nanos)> Samples = [];
     public double Unplaced;
+    public readonly List<double> Heads = [];
     public Stats Stats;
 
     public Sampling(uint periodUs, uint mode, uint realtime, bool keep = true)
@@ -160,7 +150,7 @@ sealed unsafe class Sampling
             Samples.Add((tid, before, 0, delta / 2.0));
             Samples.Add((tid, stack, flags, delta / 2.0));
         }
-        else Samples.Add((tid, stack, flags, delta + t.Carry));
+        else { Samples.Add((tid, stack, flags, delta + t.Carry)); Heads.Add(delta); }
         t.Carry = 0;
         t.Previous = stack;
     }
@@ -259,6 +249,9 @@ static class Accuracy
             process.Refresh();
             cpu = process.TotalProcessorTime - cpu;
             sampling.Stop();
+            names.Load();
+            var squares = new Dictionary<string, double>();
+            var lost = new Dictionary<string, double>();
             var cumulative = new Dictionary<string, double>();
             double total = sampling.Unplaced, unnamed = 0, truncated = 0;
             var top = new Dictionary<string, double>();
@@ -269,16 +262,24 @@ static class Accuracy
                 var seen = new HashSet<string>();
                 var end = (flags & 4) != 0 || OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? stack.Length - 1 : stack.Length;
                 for (var i = 0; i < end; i++) if (names.Find(i == 0 ? stack[i] : stack[i] - 1) is { } f) seen.Add(f);
-                foreach (var f in seen) cumulative[f] = cumulative.GetValueOrDefault(f) + nanos;
-                if (seen.Count == 0) unnamed += nanos;
+                foreach (var f in seen) { cumulative[f] = cumulative.GetValueOrDefault(f) + nanos; squares[f] = squares.GetValueOrDefault(f) + nanos * nanos; }
+                if (!seen.Any(f => f.StartsWith("Work.")))
+                {
+                    unnamed += nanos;
+                    var key = string.Join(" < ", stack.Take(Math.Min(end, 5)).Select((x, i) => names.FindAny(i == 0 ? x : x - 1)));
+                    lost[key] = lost.GetValueOrDefault(key) + nanos;
+                }
             }
             Console.WriteLine($"== {name}");
             foreach (var (f, reference) in Totals.OrderBy(t => t.Key))
             {
                 var got = cumulative.GetValueOrDefault("Work." + f);
-                Console.WriteLine($"  {f,-10} clock {reference / 1e6,8:0} ms  profile {got / 1e6,8:0} ms  {got / reference,5:0.00}");
+                Console.WriteLine($"  {f,-10} clock {reference / 1e6,8:0} ms  profile {got / 1e6,8:0} ms  {got / reference,5:0.00} +- {Math.Sqrt(squares.GetValueOrDefault("Work." + f)) / reference:0.00}");
             }
-            Console.WriteLine($"  process    clock {cpu.TotalMilliseconds,8:0} ms  profile {total / 1e6,8:0} ms  {total / cpu.TotalNanoseconds,5:0.00}  (no managed frame {unnamed / 1e6:0} ms, unplaced {sampling.Unplaced / 1e6:0} ms, truncated {truncated / 1e6:0} ms)");
+            foreach (var (stack, nanos) in lost.OrderByDescending(l => l.Value).Take(6)) Console.WriteLine($"    outside: {nanos / 1e6:0} ms {stack}");
+            // Where in a burst the first sample after a wait falls: even, unless the ticks and the wake-ups go together.
+            if (sampling.Heads.Count > 50) Console.WriteLine($"    CPU time from the wake-up to its first sample, deciles (us): {string.Join(' ', Enumerable.Range(1, 9).Select(d => $"{sampling.Heads.Order().ElementAt(sampling.Heads.Count * d / 10) / 1000:0}"))}");
+            Console.WriteLine($"  process    clock {cpu.TotalMilliseconds,8:0} ms  profile {total / 1e6,8:0} ms  {total / cpu.TotalNanoseconds,5:0.00}  (outside {unnamed / 1e6:0} ms, unplaced {sampling.Unplaced / 1e6:0} ms, truncated {truncated / 1e6:0} ms)");
             Console.WriteLine($"  {sampling.Stats}");
         }
     }
@@ -296,6 +297,7 @@ static class Edges
         thread.Start();
         thread.Join();
         sampling.Stop();
+        names.Load();
         int right = 0, wrong = 0, missing = 0, broken = 0;
         foreach (var (_, stack, flags, _) in sampling.Samples)
         {
@@ -393,7 +395,7 @@ static partial class Work
 
 static partial class Stress
 {
-    private static readonly string[] Kinds = ["gc", "allocate", "exceptions", "jit", "assemblies", "dlopen", "threads", "locks", "malloc", "recursion", "tasks", "files", "processes", "compute"];
+    private static readonly string[] Kinds = ["gc", "allocate", "exceptions", "jit", "assemblies", "dlopen", "threads", "locks", "malloc", "recursion", "tasks", "files", "processes", "compute", "deep"];
     private static readonly long[] Progress = new long[Kinds.Length];
 
     public static int Run(int seconds, string sampler, uint periodUs)
@@ -403,7 +405,7 @@ static partial class Stress
         for (var kind = 0; kind < Kinds.Length; kind++)
         {
             var k = kind;
-            if (only is not null && !only.Contains(Kinds[k])) continue;
+            if (only is null ? Kinds[k] == "deep" : !only.Contains(Kinds[k])) continue;
             for (var copy = 0; copy < (Kinds[k] is "gc" or "processes" or "assemblies" ? 1 : 2); copy++)
                 new Thread(() => { while (!Volatile.Read(ref stop)) { One(Kinds[k]); Interlocked.Increment(ref Progress[k]); } }, 16 << 20) { IsBackground = true, Name = Kinds[k] }.Start();
         }
@@ -426,7 +428,7 @@ static partial class Stress
             for (var k = 0; k < Kinds.Length; k++)
             {
                 var now = Volatile.Read(ref Progress[k]);
-                still[k] = now == last[k] && (only is null || only.Contains(Kinds[k])) ? still[k] + 1 : 0;
+                still[k] = now == last[k] && (only is null ? Kinds[k] != "deep" : only.Contains(Kinds[k])) ? still[k] + 1 : 0;
                 last[k] = now;
                 if (still[k] == 400) { Console.WriteLine($"FROZEN after {clock.Elapsed.TotalSeconds:0.0}s: {Kinds[k]} made no progress for 40 s"); Console.Out.Flush(); Native_exit(3); }
             }
@@ -494,7 +496,8 @@ static partial class Stress
             case "malloc":
                 for (var i = 0; i < 1000; i++) Native.free(Native.malloc((nuint)Random.Shared.Next(16, 40000)));
                 break;
-            case "recursion": Recurse(20_000); break;
+            case "recursion": Recurse(500); break;
+            case "deep": Recurse(20_000); break; // freezes .NET 10.0.16 without any sampler: only on request
             case "tasks":
                 Task.WhenAll(Enumerable.Range(0, 20).Select(async i => { await Task.Yield(); await Task.Delay(1); return i; })).Wait();
                 break;
