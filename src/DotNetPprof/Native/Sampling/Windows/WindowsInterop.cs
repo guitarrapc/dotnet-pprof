@@ -108,5 +108,5 @@ internal unsafe struct NativeSampler
     public nint Held;
     public ulong Holds;
     public ulong Ticks, Samples, Lost, Failed, Rescued, OffCpu;
-    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy;
+    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy, Woken;
 }

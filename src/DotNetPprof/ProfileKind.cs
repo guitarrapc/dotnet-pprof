@@ -56,8 +56,8 @@ public enum CpuSampler
     /// The operating system: the real CPU time of every thread, also in native libraries and in code generated at run
     /// time. Linux (JIT and NativeAOT): perf_event, with an address per frame (-addresses, -disasm); call stacks follow
     /// frame pointers, and under JIT the names of managed code come from the runtime's jitdump, turned on for the
-    /// recording. macOS and Windows x64 (JIT): the threads that are on a CPU are stopped for some microseconds about every
-    /// millisecond. Refused elsewhere for now.
+    /// recording. macOS and Windows x64 (JIT): the threads that are on a CPU are stopped for some microseconds, about
+    /// every millisecond (macOS) or some hundred times a second for the whole process (Windows). Refused elsewhere for now.
     /// </summary>
     Os,
 }
