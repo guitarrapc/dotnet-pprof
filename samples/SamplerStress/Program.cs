@@ -612,6 +612,8 @@ static unsafe class Phase
         Thread.Sleep(500);
 
         var bins = new long[WorkMicros / BinMicros];
+        var timers = new long[40];
+        long spun = 0;
         long outside = 0;
         void Look(NativeRecord* record)
         {
@@ -622,7 +624,14 @@ static unsafe class Phase
                 for (var i = 0; i < History; i++)
                     if (Volatile.Read(ref w.Starts[i]) is var start && start <= record->Time && start > best) best = start;
                 var micros = (record->Time - best) * 1_000_000 / Stopwatch.Frequency;
-                if (best != 0 && micros < WorkMicros) bins[micros / BinMicros]++; else outside++;
+                if (best != 0 && micros < WorkMicros)
+                {
+                    bins[micros / BinMicros]++;
+                    // When did the timer of this look end, against the moment the thread woke?
+                    if (record->Wake == 0) spun++;
+                    else if ((record->Wake - best) * 1_000_000 / Stopwatch.Frequency is var timer && timer >= -1000 && timer < 1000) timers[(timer + 1000) / BinMicros]++;
+                }
+                else outside++;
             }
         }
         NativeSampler statistics;
@@ -642,6 +651,9 @@ static unsafe class Phase
         Console.WriteLine("microseconds since the thread woke: looks that saw it there, and against the mean (1.00 everywhere: no bias)");
         for (var i = 0; i < bins.Length; i++)
             Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
+        Console.WriteLine($"the timer of the look ended so long after the thread woke (looks without a timer: {spun})");
+        for (var i = 0; i < timers.Length; i++) Console.Write($"{i * BinMicros - 1000}:{timers[i]} ");
+        Console.WriteLine();
         return 0;
     }
 }

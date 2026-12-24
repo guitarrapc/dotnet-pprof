@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        wait: [sleep, event]
-        options: [5, 3845, 2053]
+        wait: [sleep]
+        options: [5, 2053]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:

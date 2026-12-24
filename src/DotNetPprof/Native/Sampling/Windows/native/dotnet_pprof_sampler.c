@@ -77,6 +77,7 @@ typedef struct
     i64 time;
     u64 cycles; // of the thread, since its start
     i64 interval; // the mean time between two looks at this moment, in 100 ns
+    i64 wake;     // EXPERIMENT: when the timer of this look ended, or 0
     u32 stack_bytes;
     u32 flags;
     u64 regs[REG_COUNT];
@@ -201,7 +202,7 @@ static u8 *reserve(Sampler *s, u64 bytes)
 #define LOCK_TRY_ONLY 2
 #define LOCK_TAKEN 1
 
-static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context)
+static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context, i64 wake)
 {
     // The room is there before the thread is stopped, and the stack is copied straight into it.
     Record *record = (Record *)reserve(s, sizeof(Record) + s->max_stack);
@@ -224,6 +225,7 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
     record->tid = slot->tid;
     record->cycles = cycles;
     record->interval = interval;
+    record->wake = wake;
     for (i = 0; i < REG_COUNT; i++) record->regs[i] = ((u64 *)(context + CONTEXT_REGS))[i];
     record->size = (u32)((sizeof(Record) + record->stack_bytes + 7) & ~7ull);
     __atomic_store_n(&s->written, s->written + record->size, __ATOMIC_RELEASE);
@@ -278,16 +280,21 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     if (s->options & 4)
     {
         // A timer ends at an interrupt of the clock. The least time from one to the next:
-        i64 last = 0, at, one = -1, least = 0;
-        int n;
-        for (n = 0; n < 12; n++)
+        i64 last = 0, at, one = -1, least, gaps[15];
+        int n, m;
+        for (n = 0; n < 16; n++)
         {
             SetWaitableTimer(timer, &one, 0, 0, 0, 0);
             WaitForSingleObject(timer, 0xFFFFFFFFu);
             QueryPerformanceCounter(&at);
-            if (n > 0 && (least == 0 || at - last < least)) least = at - last;
+            if (n > 0)
+            {
+                for (m = n - 1; m > 0 && gaps[m - 1] > at - last; m--) gaps[m] = gaps[m - 1];
+                gaps[m] = at - last;
+            }
             last = at;
         }
+        least = gaps[7]; // the median: one that ended late is followed by a short one
         s->grid = (u64)(least * 10000000 / frequency);
         if (s->grid <= 20000) guard = least + least / 8; // otherwise as without the option
         if ((s->options >> 8) != 0) share = (i64)(s->options >> 8);
@@ -295,7 +302,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     QueryPerformanceCounter(&target);
     for (;;)
     {
-        i64 due, asked, before, now, period = s->period;
+        i64 due, asked, before, now, period = s->period, wake = 0;
         int waited;
         i64 least = busy * 10000 / s->cycles_per_ms * share;
         u32 i, count, woke;
@@ -322,6 +329,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
                 woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
                 if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
                 QueryPerformanceCounter(&now);
+                wake = now;
                 if (now > target) s->woken++;
             }
             else if (WaitForSingleObject(s->stop, 0) == 0) break;
@@ -369,7 +377,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             // first after a wait had up to three times its CPU time. The next look can be as near as any: it is not lost.
             QueryPerformanceCounter(&now);
             if (waited && !(s->options & 1) && (i64)(second - seen) < ((now - before) * 1000000 / frequency + WAKE_MICROSECONDS) * s->cycles_per_ms / 1000) { s->woken++; continue; }
-            sample(s, slot, second, period, context);
+            sample(s, slot, second, period, context, wake);
         }
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);
         QueryPerformanceCounter(&now);
