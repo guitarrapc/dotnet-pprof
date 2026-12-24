@@ -197,6 +197,29 @@ public partial class WindowsSamplerTests
     }
 
     [Fact]
+    public void Threads_too_short_for_a_sample_are_in_the_total()
+    {
+        SkipElsewhere();
+        using var process = Process.GetCurrentProcess();
+        using var source = new WindowsCpuSource(1_000_000);
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        process.Refresh();
+        var before = process.TotalProcessorTime;
+        for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 1000;)
+        {
+            var thread = new Thread(() => Thread.SpinWait(20_000));
+            thread.Start();
+            thread.Join();
+        }
+        process.Refresh();
+        var used = (process.TotalProcessorTime - before).TotalMilliseconds;
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        var total = source.Stop().Stacks.Sum(s => s.Value) / 1e6;
+        Assert.InRange(total, used * 0.75 - 50, used * 1.1 + 50); // less the sampler's own threads; the OS counts steps of 15.6 ms
+    }
+
+    [Fact]
     public void Recordings_one_after_the_other_start_and_stop_while_the_GC_runs()
     {
         SkipElsewhere();

@@ -16,5 +16,4 @@ SetEvent
 SetThreadPriority
 GetLastError
 QueryPerformanceFrequency
-
 SetThreadIdealProcessor
