@@ -75,6 +75,7 @@ typedef struct
     u32 tid;
     i64 time;
     u64 cycles; // of the thread, since its start
+    i64 interval; // the mean time between two looks at this moment, in 100 ns
     u32 stack_bytes;
     u32 flags;
     u64 regs[REG_COUNT];
@@ -184,7 +185,7 @@ static u8 *reserve(Sampler *s, u64 bytes)
     return written + bytes - read > s->ring_size ? 0 : s->ring + at;
 }
 
-static void sample(Sampler *s, Slot *slot, u64 cycles, u8 *context)
+static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context)
 {
     // The room is there before the thread is stopped, and the stack is copied straight into it.
     Record *record = (Record *)reserve(s, sizeof(Record) + s->max_stack);
@@ -201,6 +202,7 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, u8 *context)
     QueryPerformanceCounter(&record->time);
     record->tid = slot->tid;
     record->cycles = cycles;
+    record->interval = interval;
     for (i = 0; i < REG_COUNT; i++) record->regs[i] = ((u64 *)(context + CONTEXT_REGS))[i];
     record->size = (u32)((sizeof(Record) + record->stack_bytes + 7) & ~7ull);
     __atomic_store_n(&s->written, s->written + record->size, __ATOMIC_RELEASE);
@@ -211,13 +213,14 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, u8 *context)
 // there are only fewer of them.
 //
 // The loop itself: it runs before everything else, so with one busy thread per core it takes one of them its core. It may
-// use a fifteenth of a core (with 32 busy threads that is a sample of each about every 10 ms).
+// use a thirtieth of a core: with one busy thread that is a look every millisecond, with more it comes to 1000 to 2000
+// samples a second of all threads together.
 //
 // A crowded machine, where more threads want to run than there are cores: a thread that is stopped loses its core, another
 // one takes it, and the stopped thread waits for its next turn, 15 ms or more, with the locks it holds. Every millisecond
 // that halved the speed of an app (measured: 226 threads on 4 cores), and every 10 ms it showed no effect. Such a machine
 // is told by that: threads that were resumed a moment ago are not running.
-#define LOOP_SHARE 15
+#define LOOP_SHARE 30
 #define CROWDED_SLOWER 10
 #define CROWD_CHECK 8     // ticks from one check to the next
 #define CHECKED 64
@@ -250,16 +253,11 @@ static void check_crowd(Crowd *c, i64 frequency)
     c->looked = c->waiting = 0;
 }
 
-// A random time with this mean, exponentially distributed: then no work that repeats can keep in step with the looks.
+// Half to one and a half times the mean, so that the looks do not run in step with work that repeats.
 static i64 random_time(u64 *random, i64 mean)
 {
-    u32 zeros;
-    i64 fraction, time;
     *random ^= *random << 13; *random ^= *random >> 7; *random ^= *random << 17;
-    zeros = (u32)__builtin_clzll(*random | 1);
-    fraction = (i64)((*random << zeros << 1) >> 54); // of 1024
-    time = mean * ((i64)(zeros + 1) * 1024 - fraction) / 1024 * 693 / 1000;
-    return time < mean / 10 ? mean / 10 : time > mean * 5 ? mean * 5 : time;
+    return mean / 2 + (i64)(*random % (u64)mean);
 }
 
 // Runs until the stop event is set. 0, or the error of the call that failed.
@@ -287,7 +285,8 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         i64 least = busy * 10000000 / frequency * LOOP_SHARE;
         u32 i, count, woke;
         u64 waited;
-        due = -random_time(&random, period > least ? period : least);
+        if (period < least) period = least;
+        due = -random_time(&random, period);
         if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
         woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
         if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
@@ -309,7 +308,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             // On a CPU at this moment? Then its cycles go on. A thread that ran and waits now would show its wait.
             if (!QueryThreadCycleTime(slot->thread, &second)) continue;
             if (second == first) { s->off_cpu++; continue; }
-            sample(s, slot, second, context);
+            sample(s, slot, second, period, context);
             if (crowd.count < CHECKED) crowd.slots[crowd.count++] = slot;
         }
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);

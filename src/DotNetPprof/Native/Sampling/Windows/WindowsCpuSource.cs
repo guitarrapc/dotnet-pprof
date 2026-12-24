@@ -19,6 +19,11 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private const int RingBytes = 16 << 20;
     private const int MaxStackBytes = 64 << 10;
     private const int MaxFrames = 1024;
+    // So many samples of a thread share the CPU time that it used from the first to the last of them, each by the time
+    // between two looks when it was taken: every moment of the thread on a CPU had the same chance to be seen. The time since
+    // the sample before, given to one sample alone, has the same mean, but varies much more for work in short pieces.
+    private const int SharingSamples = 16;
+    private const int SharingFrames = 4096;
     private const uint WatchMilliseconds = 20;
     private static readonly TimeSpan DrainInterval = TimeSpan.FromMilliseconds(10);
     private static readonly TimeSpan ListInterval = TimeSpan.FromMilliseconds(20);
@@ -37,6 +42,11 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         public ulong Sampled;       // those that samples in the window have
         public ulong Total => End.GetValueOrDefault() is var end && end > Baseline ? end - Baseline : 0;
         public string? Name;
+
+        // The samples whose values are not given yet.
+        public readonly List<ulong> Frames = [];
+        public readonly List<(int Frames, long Interval)> Samples = [];
+        public ulong Cycles;
     }
 
     private readonly long _periodNanos;
@@ -210,7 +220,25 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             _frames[count++] = SampleSet.TruncatedFrame;
         }
         _set.Records++;
-        _set.Add((int)record->Tid, _frames.AsSpan(0, count), Nanos(cycles));
+        thread.Frames.AddRange(_frames.AsSpan(0, count));
+        thread.Samples.Add((count, record->Interval));
+        thread.Cycles += cycles;
+        if (thread.Samples.Count == SharingSamples || thread.Frames.Count > SharingFrames) Share(thread);
+    }
+
+    private void Share(ThreadState thread)
+    {
+        double intervals = 0;
+        foreach (var (_, interval) in thread.Samples) intervals += interval;
+        var frames = CollectionsMarshal.AsSpan(thread.Frames);
+        foreach (var (count, interval) in thread.Samples)
+        {
+            _set.Add(thread.Tid, frames[..count], (long)(Nanos(thread.Cycles) * (interval / intervals)));
+            frames = frames[count..];
+        }
+        thread.Frames.Clear();
+        thread.Samples.Clear();
+        thread.Cycles = 0;
     }
 
     private static long Nanos(ulong cycles) => (long)(cycles * s_nanosPerCycle.Value);
@@ -223,6 +251,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         Drain();
         foreach (var thread in free)
         {
+            Share(thread);
             CloseHandle(thread.Handle);
             _freeSlots.Push(thread.Slot);
             _retiring.Remove(thread);
@@ -344,6 +373,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         lock (_gate)
         {
             Drain();
+            foreach (var thread in _threads.Values.Concat(_retiring)) Share(thread);
             foreach (var thread in _threads.Values) Finish(thread);
             Statistics = *_native;
             foreach (var thread in _finished)
