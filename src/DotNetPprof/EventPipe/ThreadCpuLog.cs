@@ -75,7 +75,9 @@ internal sealed class ThreadCpuLog : IDisposable
         if (source is null) return null;
         var log = new ThreadCpuLog(source);
         log.Read(Stopwatch.GetTimestamp());
-        log._reader = new Thread(log.Loop) { IsBackground = true, Name = "dotnet-pprof cpu time" };
+        // Above the app's threads: with more busy threads than cores, which is when the readings matter most, a
+        // reader of normal priority waits for a core like the others, and the readings come many intervals apart.
+        log._reader = new Thread(log.Loop) { IsBackground = true, Name = "dotnet-pprof cpu time", Priority = ThreadPriority.Highest };
         try { log._reader.UnsafeStart(); }
         catch (OutOfMemoryException) { log._reader = null; } // no thread to be had: the readings at the start and the end remain
         return log;
@@ -223,15 +225,16 @@ internal sealed class LinuxThreadCpu(int pid) : IThreadCpuSource
 internal sealed partial class WindowsThreadCpu(int pid) : IThreadCpuSource
 {
     private const uint ThreadQueryLimitedInformation = 0x0800;
-    private const int ListEvery = 5;
+    private static readonly TimeSpan ListEvery = TimeSpan.FromMilliseconds(100);
 
     private readonly Dictionary<int, nint> _handles = [];
-    private int _readings;
+    private long _listed;
 
     public void Read(Dictionary<int, long> nanos)
     {
-        if (_readings++ % ListEvery == 0)
+        if (_listed == 0 || Stopwatch.GetElapsedTime(_listed) >= ListEvery)
         {
+            _listed = Stopwatch.GetTimestamp();
             using var process = Process.GetProcessById(pid);
             foreach (ProcessThread thread in process.Threads)
             {
@@ -279,7 +282,7 @@ internal sealed partial class WindowsThreadCpu(int pid) : IThreadCpuSource
 
 /// <summary>
 /// libproc: the ids of the threads (the 64-bit ones that the runtime writes into its events), and each one's user and
-/// system time. The times are in the units of mach_absolute_time, which are not nanoseconds on Apple silicon.
+/// system time, in nanoseconds (also on Apple silicon, where mach_absolute_time has another unit: measured).
 /// </summary>
 internal sealed unsafe partial class MacThreadCpu : IThreadCpuSource
 {
@@ -287,15 +290,10 @@ internal sealed unsafe partial class MacThreadCpu : IThreadCpuSource
     private const int ThreadId64Info = 15; // PROC_PIDTHREADID64INFO
 
     private readonly int _pid;
-    private readonly double _toNanos;
     private readonly Dictionary<int, string> _names = [];
     private ulong[] _ids = new ulong[256];
 
-    public MacThreadCpu(int pid)
-    {
-        _pid = pid;
-        _toNanos = mach_timebase_info(out var timebase) == 0 && timebase.Denominator != 0 ? (double)timebase.Numerator / timebase.Denominator : 1;
-    }
+    public MacThreadCpu(int pid) => _pid = pid;
 
     public void Read(Dictionary<int, long> nanos)
     {
@@ -315,7 +313,7 @@ internal sealed unsafe partial class MacThreadCpu : IThreadCpuSource
             if (proc_pidinfo(_pid, ThreadId64Info, _ids[i], &info, sizeof(ThreadInfo)) < sizeof(ThreadInfo)) continue; // ended meanwhile
             // The runtime writes the 64-bit id, and TraceEvent keeps its low half.
             var tid = unchecked((int)_ids[i]);
-            nanos[tid] = (long)((info.UserTime + info.SystemTime) * _toNanos);
+            nanos[tid] = (long)(info.UserTime + info.SystemTime);
             if (!_names.ContainsKey(tid))
             {
                 var name = new ReadOnlySpan<byte>(info.Name, 64);
@@ -346,16 +344,7 @@ internal sealed unsafe partial class MacThreadCpu : IThreadCpuSource
         public fixed byte Name[64];
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Timebase
-    {
-        public uint Numerator;
-        public uint Denominator;
-    }
-
     [LibraryImport("libproc")]
     private static partial int proc_pidinfo(int pid, int flavor, ulong arg, void* buffer, int size);
 
-    [LibraryImport("libSystem")]
-    private static partial int mach_timebase_info(out Timebase info);
 }

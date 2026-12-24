@@ -49,7 +49,7 @@ echo "ok: function names have no parameter list"
 # Instructions of JIT code: its code is saved (CodeDirectory) where the OS sampler runs (Linux).
 # Where perf_event_open is refused (perf_event_paranoid above 2, as on the arm64 runners before the
 # sysctl below), the profile comes from the SampleProfiler, which has no instruction addresses.
-if [ "$(uname -s)" = Linux ] && go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "APPROXIMATE cpu"; then
+if [ "$(uname -s)" = Linux ] && go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler"; then
   echo "skip: -disasm of JIT code needs the OS sampler (perf_event_paranoid is $(cat /proc/sys/kernel/perf_event_paranoid))"
 elif [ "$(uname -s)" = Linux ]; then
   go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | grep -Eq '^ +[^ ]+ +[^ ]+ +[0-9a-f]{8,}: ' \
@@ -364,11 +364,17 @@ if [ "$(uname -s)" = Linux ]; then
     if command -v cc >/dev/null; then
       cc -o "$work/noperf_exec" "$root/scripts/noperf_exec.c"
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf" --cpu-only --no-block >/dev/null
-      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "APPROXIMATE cpu" \
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler, because" \
         || fail "jit cpu without perf_event: no fallback note: $(go tool pprof -comments "$work/check-noperf/cpu.pb.gz")"
-      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "The share of a function, the top entry included, can be far from" \
-        || fail "jit cpu without perf_event: nothing says that the share of a function can be wrong"
-      echo "ok: without perf_event the jit cpu profile falls back and says it is approximate, the share of a function too"
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "a function that runs for less than about a millisecond" \
+        || fail "jit cpu without perf_event: nothing says what the runtime's sampler cannot place"
+      echo "ok: without perf_event the jit cpu profile falls back and says so"
+      # Its amounts are the CPU time that the OS counted for each thread, as with the OS sampler.
+      cp "$work/check-noperf/expected.txt" "$work/check-out/expected.txt"
+      near "jit cpu without perf_event Spin1000" "$(cum_ms "$work/check-noperf/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
+      near "jit cpu without perf_event HoldLock" "$(cum_ms "$work/check-noperf/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
+      asleep="$(cum_ms "$work/check-noperf/cpu.pb.gz" Sleep1000)"
+      awk -v v="${asleep:-0}" 'BEGIN { exit !(v < 20) }' || fail "jit cpu without perf_event: a sleeping thread has $asleep ms of CPU time"
       # The wall profile falls back to the runtime's SampleProfiler, with the same values.
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf-wall" --no-block >/dev/null
       cp "$work/check-noperf-wall/expected.txt" "$work/check-out/expected.txt"
