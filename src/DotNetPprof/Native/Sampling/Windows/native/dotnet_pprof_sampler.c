@@ -35,7 +35,7 @@ IMPORT int WINAPI CloseHandle(HANDLE);
 IMPORT int WINAPI SetEvent(HANDLE);
 IMPORT int WINAPI SetThreadPriority(HANDLE, int);
 IMPORT u32 WINAPI GetLastError(void);
-IMPORT int WINAPI GetSystemTimes(u64 *idle, u64 *kernel, u64 *user);
+IMPORT int WINAPI QueryPerformanceFrequency(i64 *);
 
 #define CURRENT_PROCESS ((HANDLE)(i64)-1)
 #define CURRENT_THREAD ((HANDLE)(i64)-2)
@@ -66,8 +66,6 @@ typedef struct
     u32 tid;
     u64 stack_low, stack_high; // found at the first sample
     u64 seen_cycles;           // at the last tick
-    u64 sampled_cycles;        // up to the last sample
-    u64 resumed_cycles;        // at the sample of the tick before, or 0
 } Slot;
 
 // Followed by the copied stack, from the stack pointer up.
@@ -76,7 +74,7 @@ typedef struct
     u32 size; // of the whole record, a multiple of 8; WRAP: the rest of the buffer is unused
     u32 tid;
     i64 time;
-    u64 cycles; // of the thread since its sample before
+    u64 cycles; // of the thread, since its start
     u32 stack_bytes;
     u32 flags;
     u64 regs[REG_COUNT];
@@ -95,8 +93,6 @@ typedef struct
     i64 period;          // 100 ns units
     u32 max_stack;
     volatile u32 slot_count;
-    volatile u32 reset;  // set to 1: the CPU time counts from now (the window of the recording opens)
-    u32 pad;
     // The ring: bytes written and read, ever growing.
     volatile u64 written, read;
     // Which thread is suspended. Whoever takes the handle out (this loop, or the watcher) resumes the thread: once.
@@ -204,41 +200,66 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, u8 *context)
     }
     QueryPerformanceCounter(&record->time);
     record->tid = slot->tid;
-    record->cycles = cycles - slot->sampled_cycles;
-    slot->sampled_cycles = cycles;
+    record->cycles = cycles;
     for (i = 0; i < REG_COUNT; i++) record->regs[i] = ((u64 *)(context + CONTEXT_REGS))[i];
     record->size = (u32)((sizeof(Record) + record->stack_bytes + 7) & ~7ull);
     __atomic_store_n(&s->written, s->written + record->size, __ATOMIC_RELEASE);
     s->samples++;
 }
 
-// A crowded machine: more threads want to run than there are cores. A thread that is stopped loses its core, and there
-// another one takes it: the stopped thread waits for its next turn, 15 ms or more, with the locks it holds. Every
-// millisecond that halved the speed of such an app (measured: 40 busy threads of 226 on 4 cores), and every 10 ms it
-// showed no effect. So there only every tenth tick takes samples. Their values are CPU time, so they stay right: there
-// are fewer of them.
-#define CROWDED_TURNS 10
-#define RAN_ON_CYCLES 200000 // less than 0.1 ms: what being stopped takes itself
+// How often to look. Two things make the time between two looks longer. The values are CPU time, so they stay right:
+// there are only fewer of them.
+//
+// The loop itself: it runs before everything else, so with one busy thread per core it takes one of them its core. It may
+// use a fifteenth of a core (with 32 busy threads that is a sample of each about every 10 ms).
+//
+// A crowded machine, where more threads want to run than there are cores: a thread that is stopped loses its core, another
+// one takes it, and the stopped thread waits for its next turn, 15 ms or more, with the locks it holds. Every millisecond
+// that halved the speed of an app (measured: 226 threads on 4 cores), and every 10 ms it showed no effect. Such a machine
+// is told by that: threads that were resumed a moment ago are not running.
+#define LOOP_SHARE 15
+#define CROWDED_SLOWER 10
+#define CROWD_CHECK 8     // ticks from one check to the next
+#define CHECKED 64
 typedef struct
 {
-    u64 idle, all;       // of the machine, at the last decision
-    u32 stopped, waited; // since then: threads stopped by a sample, and those that had not run on at the next tick
     int crowded;
-    u32 turn;
+    u32 looked, waiting;  // threads checked since the last decision, and those that were not running
+    u32 turn, count;
+    Slot *slots[CHECKED]; // sampled in this tick
 } Crowd;
 
-static void judge(Crowd *c)
+static void check_crowd(Crowd *c, i64 frequency)
 {
-    u64 idle, kernel, user, idles, alls;
-    if (c->stopped < 20 || !GetSystemTimes(&idle, &kernel, &user)) return;
-    idles = idle - c->idle;
-    alls = kernel + user - c->all; // the kernel's time has the idle time in it
-    if (alls < 500000 * 2) return; // the counters go on every 15.6 ms: at least 100 ms of all cores together
-    // Waiting for a core, and not for something else: hardly a core is idle.
-    c->crowded = idles * 20 < alls && c->waited * (c->crowded ? 10 : 5) > c->stopped;
-    c->idle = idle;
-    c->all = kernel + user;
-    c->stopped = c->waited = 0;
+    i64 start, now;
+    u32 i;
+    if (c->count == 0 || (!c->crowded && ++c->turn % CROWD_CHECK != 0)) return;
+    // Time to get a core again if one is free.
+    QueryPerformanceCounter(&start);
+    do QueryPerformanceCounter(&now); while ((now - start) * 20000 < frequency); // 50 microseconds
+    for (i = 0; i < c->count; i++)
+    {
+        u64 first, second;
+        if (!QueryThreadCycleTime(c->slots[i]->thread, &first) || !QueryThreadCycleTime(c->slots[i]->thread, &second)) continue;
+        c->looked++;
+        if (first == second) c->waiting++;
+    }
+    if (c->looked < 16) return;
+    // (One thread can be waiting because of this loop, which has its core: half of them on a machine with two.)
+    c->crowded = c->waiting * 100 > c->looked * (c->crowded ? 40 : 60);
+    c->looked = c->waiting = 0;
+}
+
+// A random time with this mean, exponentially distributed: then no work that repeats can keep in step with the looks.
+static i64 random_time(u64 *random, i64 mean)
+{
+    u32 zeros;
+    i64 fraction, time;
+    *random ^= *random << 13; *random ^= *random >> 7; *random ^= *random << 17;
+    zeros = (u32)__builtin_clzll(*random | 1);
+    fraction = (i64)((*random << zeros << 1) >> 54); // of 1024
+    time = mean * ((i64)(zeros + 1) * 1024 - fraction) / 1024 * 693 / 1000;
+    return time < mean / 10 ? mean / 10 : time > mean * 5 ? mean * 5 : time;
 }
 
 // Runs until the stop event is set. 0, or the error of the call that failed.
@@ -249,7 +270,11 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     HANDLE handles[2];
     u64 random = 0x9E3779B97F4A7C15ull;
     u32 result = 0;
-    Crowd crowd = {0};
+    Crowd crowd;
+    i64 frequency, busy = 0; // ticks of the clock per look, on average
+    crowd.crowded = 0;
+    crowd.looked = crowd.waiting = crowd.turn = crowd.count = 0;
+    QueryPerformanceFrequency(&frequency);
     HANDLE timer = CreateWaitableTimerExW(0, 0, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!timer) return GetLastError();
     // The suspended thread must not wait for this one to get a core back.
@@ -258,26 +283,17 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     handles[1] = timer;
     for (;;)
     {
-        i64 due, before, after;
-        u32 i, count, woke, fresh;
-        int look_only = 0;
-        // Half to one and a half periods, so that the ticks do not run in step with work that repeats.
-        random ^= random << 13; random ^= random >> 7; random ^= random << 17;
-        due = -(s->period / 2 + (i64)(random % (u64)s->period));
+        i64 due, before, after, period = crowd.crowded ? s->period * CROWDED_SLOWER : s->period;
+        i64 least = busy * 10000000 / frequency * LOOP_SHARE;
+        u32 i, count, woke;
+        due = -random_time(&random, period > least ? period : least);
         if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
         woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
         if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
         s->ticks++;
-        if (crowd.crowded)
-        {
-            // One tick of ten takes samples, and the next one looks whether their threads run on.
-            s->crowded_ticks++;
-            crowd.turn = (crowd.turn + 1) % CROWDED_TURNS;
-            look_only = crowd.turn == 1;
-            if (crowd.turn > 1 && !__atomic_load_n(&s->reset, __ATOMIC_SEQ_CST)) continue;
-        }
+        if (crowd.crowded) s->crowded_ticks++;
+        crowd.count = 0;
         QueryPerformanceCounter(&before);
-        fresh = __atomic_exchange_n(&s->reset, 0, __ATOMIC_SEQ_CST);
         count = __atomic_load_n(&s->slot_count, __ATOMIC_ACQUIRE);
         for (i = 0; i < count; i++)
         {
@@ -286,26 +302,19 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
             u32 state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
             if (state == SLOT_RETIRE) { __atomic_store_n(&slot->state, SLOT_FREE, __ATOMIC_RELEASE); continue; }
             if (state != SLOT_LIVE || !QueryThreadCycleTime(slot->thread, &first)) continue;
-            if (fresh) slot->seen_cycles = slot->sampled_cycles = first;
-            if (slot->resumed_cycles)
-            {
-                crowd.stopped++;
-                if (first - slot->resumed_cycles < RAN_ON_CYCLES) crowd.waited++;
-                slot->resumed_cycles = 0;
-            }
-            if (look_only) continue;
             if (first == slot->seen_cycles) continue; // it has not run since the last tick
             slot->seen_cycles = first;
             // On a CPU at this moment? Then its cycles go on. A thread that ran and waits now would show its wait.
             if (!QueryThreadCycleTime(slot->thread, &second)) continue;
             if (second == first) { s->off_cpu++; continue; }
             sample(s, slot, second, context);
-            slot->resumed_cycles = second;
+            if (crowd.count < CHECKED) crowd.slots[crowd.count++] = slot;
         }
-        judge(&crowd);
         if (s->written - s->read > s->ring_size / 2) SetEvent(s->data);
         QueryPerformanceCounter(&after);
         s->busy += (u64)(after - before);
+        busy += (after - before - busy) / 16;
+        check_crowd(&crowd, frequency);
     }
     CloseHandle(timer);
     return result;

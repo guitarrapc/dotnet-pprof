@@ -67,7 +67,9 @@ internal sealed class NativeRecording
         OperatingSystem.IsLinux() ? null
         : OperatingSystem.IsWindows()
             ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64 ? "the OS CPU sampler on Windows is for x64 only for now"
-            : !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on Windows does not work under NativeAOT for now" : null
+            : !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on Windows does not work under NativeAOT for now"
+            // It looks which threads are on a CPU: with one core there is none beside it.
+            : Environment.ProcessorCount == 1 ? "the OS CPU sampler on Windows needs more than one core" : null
         : "the OS CPU sampler is available on Linux and Windows only for now";
 
     /// <summary>

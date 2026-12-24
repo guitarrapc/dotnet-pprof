@@ -15,4 +15,4 @@ CloseHandle
 SetEvent
 SetThreadPriority
 GetLastError
-    GetSystemTimes
+QueryPerformanceFrequency

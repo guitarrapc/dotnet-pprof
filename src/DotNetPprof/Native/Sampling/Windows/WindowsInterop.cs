@@ -70,8 +70,6 @@ internal struct NativeSlot
     public uint Tid;
     public ulong StackLow, StackHigh;
     public ulong SeenCycles;
-    public ulong SampledCycles;
-    public ulong ResumedCycles;
 }
 
 /// <summary>Record in native/dotnet_pprof_sampler.c; the copied stack follows it.</summary>
@@ -101,8 +99,6 @@ internal unsafe struct NativeSampler
     public long Period;
     public uint MaxStack;
     public uint SlotCount;
-    public uint Reset;
-    public uint Pad;
     public ulong Written, Read;
     public nint Held;
     public ulong Holds;

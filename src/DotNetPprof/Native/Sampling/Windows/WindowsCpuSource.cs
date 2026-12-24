@@ -30,10 +30,12 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         public required int Tid;
         public required nint Handle;
         public int Slot = -1;
-        public ulong Baseline;      // cycles when the window opened, or 0 for a thread that started in it
-        public ulong Sampled;       // cycles that samples in the window have
-        public ulong Total;         // cycles in the window, once it is known
-        public bool Ended;
+        // Cycles since the start of the thread:
+        public ulong Baseline;      // when the window opened, or 0 for a thread that started in it
+        public ulong Last;          // at its last sample in the window
+        public ulong? End;          // when the window closed, or the thread ended
+        public ulong Sampled;       // those that samples in the window have
+        public ulong Total => End.GetValueOrDefault() is var end && end > Baseline ? end - Baseline : 0;
         public string? Name;
     }
 
@@ -55,7 +57,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private Thread? _loop, _watch, _reader;
     private volatile bool _done;
     private uint _loopResult;
-    private long _from = long.MaxValue, _to = long.MaxValue;
+    private long _from = long.MaxValue, _to = long.MaxValue; // under _gate
     private int _unlisted;
     private readonly Action? _onList;
 
@@ -131,12 +133,20 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         lock (_gate)
         {
             List(baseline: true);
-            Volatile.Write(ref _native->Reset, 1);
             _from = start;
         }
     }
 
-    public void CloseWindow(long end) => Volatile.Write(ref _to, end);
+    public void CloseWindow(long end)
+    {
+        lock (_gate)
+        {
+            _to = end;
+            foreach (var thread in _threads.Values) thread.End = Cycles(thread);
+        }
+    }
+
+    private static ulong Cycles(ThreadState thread) => QueryThreadCycleTime(thread.Handle, out var cycles) != 0 ? cycles : thread.Last;
 
     private void Read()
     {
@@ -154,7 +164,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             lock (_gate)
             {
                 Drain();
-                if (Stopwatch.GetElapsedTime(listed) < ListInterval) continue;
+                if (_to != long.MaxValue || Stopwatch.GetElapsedTime(listed) < ListInterval) continue;
                 listed = Stopwatch.GetTimestamp();
                 List(baseline: false);
             }
@@ -177,7 +187,14 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
 
     private void Take(NativeRecord* record)
     {
-        if (record->Time < _from || record->Time > Volatile.Read(ref _to) || _own.Contains((int)record->Tid)) return;
+        if (record->Time < _from || record->Time > _to || _own.Contains((int)record->Tid)) return;
+        // The CPU time since the sample before, or since the window opened. A thread that ended may be listed as such already.
+        if (!_threads.TryGetValue((int)record->Tid, out var thread) && (thread = _retiring.Find(t => t.Tid == (int)record->Tid)) is null) return;
+        var since = Math.Max(thread.Last, thread.Baseline);
+        if (record->Cycles <= since) return; // from before the window
+        var cycles = record->Cycles - since;
+        thread.Last = record->Cycles;
+        thread.Sampled += cycles;
         RecordHook?.Invoke(record);
         var sp = record->Registers[4];
         var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
@@ -193,8 +210,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             _frames[count++] = SampleSet.TruncatedFrame;
         }
         _set.Records++;
-        _set.Add((int)record->Tid, _frames.AsSpan(0, count), Nanos(record->Cycles));
-        if (_threads.TryGetValue((int)record->Tid, out var thread)) thread.Sampled += record->Cycles;
+        _set.Add((int)record->Tid, _frames.AsSpan(0, count), Nanos(cycles));
     }
 
     private static long Nanos(ulong cycles) => (long)(cycles * s_nanosPerCycle.Value);
@@ -202,11 +218,14 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     // Under _gate: takes the threads that are new, and gives back the slots of those that ended.
     private void List(bool baseline)
     {
-        for (var i = _retiring.Count - 1; i >= 0; i--)
+        // Free: the loop writes no more samples of it, and those that it wrote are taken now, while the thread is known.
+        var free = _retiring.FindAll(t => Volatile.Read(ref _native->Slots[t.Slot].State) == NativeSlot.Free);
+        Drain();
+        foreach (var thread in free)
         {
-            if (Volatile.Read(ref _native->Slots[_retiring[i].Slot].State) != NativeSlot.Free) continue;
-            Release(_retiring[i]);
-            _retiring.RemoveAt(i);
+            CloseHandle(thread.Handle);
+            _freeSlots.Push(thread.Slot);
+            _retiring.Remove(thread);
         }
         _listed.Clear();
         if (!ThreadIds(_listed)) return;
@@ -235,10 +254,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
         foreach (var (tid, thread) in _threads)
         {
-            if (baseline) QueryThreadCycleTime(thread.Handle, out thread.Baseline);
+            if (baseline) thread.Baseline = Cycles(thread);
             // One that says only after it was listed that it is the profiler's is let go as well.
             if (_listed.Contains(tid) && !_own.Contains(tid)) continue;
-            thread.Ended = true;
             _threads.Remove(tid);
             Finish(thread);
             if (thread.Slot < 0) { CloseHandle(thread.Handle); continue; }
@@ -270,16 +288,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
 
     private void Finish(ThreadState thread)
     {
-        QueryThreadCycleTime(thread.Handle, out var cycles);
-        thread.Total = cycles - thread.Baseline;
+        thread.End ??= Cycles(thread);
         thread.Name = NameOf(thread.Handle) ?? thread.Name;
         if (_from != long.MaxValue && !_own.Contains(thread.Tid)) _finished.Add(thread);
-    }
-
-    private void Release(ThreadState thread)
-    {
-        CloseHandle(thread.Handle);
-        _freeSlots.Push(thread.Slot);
     }
 
     /// <summary>The threads of this process, from a snapshot of it alone: Process.Threads walks every process of the machine.</summary>
