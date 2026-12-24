@@ -373,7 +373,7 @@ if [ "$(uname -s)" = Linux ]; then
       cp "$work/check-noperf/expected.txt" "$work/check-out/expected.txt"
       near "jit cpu without perf_event Spin1000" "$(cum_ms "$work/check-noperf/cpu.pb.gz" Spin1000)" "$(ref_ms spin1000 user_ms)"
       near "jit cpu without perf_event HoldLock" "$(cum_ms "$work/check-noperf/cpu.pb.gz" HoldLock)" "$(ref_ms holder user_ms)"
-      asleep="$(cum_ms "$work/check-noperf/cpu.pb.gz" Sleep1000)"
+      asleep="$(cum_ms "$work/check-noperf/cpu.pb.gz" Sleep1000 || true)"
       awk -v v="${asleep:-0}" 'BEGIN { exit !(v < 20) }' || fail "jit cpu without perf_event: a sleeping thread has $asleep ms of CPU time"
       # The wall profile falls back to the runtime's SampleProfiler, with the same values.
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf-wall" --no-block >/dev/null
