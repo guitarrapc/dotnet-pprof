@@ -20,16 +20,27 @@ public class MacCpuSourceTests
     private long Value(params ulong[] stack) => _set.Stacks.Where(s => s.Stack.AsSpan().SequenceEqual(stack)).Sum(s => s.Value);
 
     [Fact]
-    public void The_time_between_two_samples_is_shared_and_the_time_around_a_wait_goes_to_the_sample_next_to_it()
+    public void The_samples_between_two_waits_share_the_CPU_time_equally()
     {
-        _source.Take(Waits, 7, 1, 5000, []);           // before the window
-        _source.Take(Sample, 7, 20, 5100, [1, 2]);     // 100 since then
-        _source.Take(Sample, 7, 30, 5300, [3, 2]);     // 200: half to each
-        _source.Take(Waits, 7, 40, 5340, []);          // 40 before the wait: the sample before
-        _source.Take(Waits, 7, 50, 5350, []);          // ran for 10 and waits again: kept ...
-        _source.Take(Sample, 7, 60, 5370, [4, 2]);     // ... for the next sample, with its own 20
-        Assert.Equal((200, 140, 30), (Value(1, 2), Value(3, 2), Value(4, 2)));
+        _source.Take(Waits, 7, 1, 50_000, []);             // before the window
+        _source.Take(Sample, 7, 20, 150_000, [1, 2]);
+        _source.Take(Sample, 7, 30, 350_000, [3, 2]);
+        _source.Take(Sample, 7, 35, 350_010, [9, 2]);      // it waited for a core and ran no further: not one more
+        _source.Take(Waits, 7, 40, 450_000, []);
+        _source.Take(Waits, 7, 50, 460_000, []);           // ran for 10 us and waits again: kept ...
+        _source.Take(Sample, 7, 60, 480_000, [4, 2]);      // ... for the next sample, with its own 20
+        _source.Take(MacCpuSource.Ended, 7, 70, 480_000, []);
+        Assert.Equal((200_000, 200_000, 30_000, 0), (Value(1, 2), Value(3, 2), Value(4, 2), Value(9, 2)));
         Assert.Equal(3, _set.Samples);
+    }
+
+    [Fact]
+    public void Work_that_goes_on_is_shared_in_groups()
+    {
+        for (var i = 1; i <= MacCpuSource.GroupSamples; i++) _source.Take(Sample, 7, 10 + i, (ulong)i * 100_000, [1]);
+        _source.Take(Sample, 7, 100, MacCpuSource.GroupSamples * 100_000 + 1_000_000, [2]); // the time between: half to each group
+        _source.Take(Waits, 7, 110, MacCpuSource.GroupSamples * 100_000 + 1_000_000, []);
+        Assert.Equal((MacCpuSource.GroupSamples * 100_000 + 500_000, 500_000), (Value(1), Value(2)));
     }
 
     [Fact]
@@ -58,6 +69,7 @@ public class MacCpuSourceTests
     public void A_cut_stack_has_its_mark_before_the_link_register()
     {
         _source.Take(Sample | MacCpuSource.CallersMissing | MacCpuSource.Link, 7, 20, 50, [1, 2, 9]);
+        _source.Take(MacCpuSource.Ended, 7, 30, 50, []);
         Assert.Equal(50, Value(1, 2, SampleSet.TruncatedFrame, 9 | SampleSet.LinkRegisterTag));
         Assert.Equal(1, _set.Truncated);
     }

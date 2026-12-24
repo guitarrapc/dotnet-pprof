@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, macos-15-intel]
-        what: [old, new]
+        what: [accuracy, checks, exit, "stress stress", "stress stress server"]
     name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -20,8 +20,6 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 10.0.x
@@ -29,6 +27,50 @@ jobs:
         with:
           go-version: stable
           cache: false
-      - if: matrix.what == 'old'
-        run: git checkout 31d1a587bea360dbfcb9560ec98465f8aa8447e2 -- src/DotNetPprof/runtimes
-      - run: for i in 1 2 3 4 5 6; do ./scripts/sampler-check.sh os bursts,light,wakes; done
+      - if: matrix.what == 'checks'
+        run: |
+          ./scripts/build-native-macos.sh --check-abi
+          dotnet test tests/DotNetPprof.Tests -c Release >/tmp/t.txt 2>&1 || bad=1
+          sed -E 's/\x1b\[[0-9;]*m//g' /tmp/t.txt | grep -A25 '^failed ' | cut -c1-300 || true
+          tail -8 /tmp/t.txt; exit ${bad:-0}
+      - if: matrix.what == 'checks' && !cancelled()
+        run: ./scripts/smoke.sh
+      - if: matrix.what == 'accuracy'
+        run: for i in 1 2 3 4 5 6; do ./scripts/sampler-check.sh os bursts,light,wakes,blocking; done
+      - if: matrix.what == 'contend'
+        run: |
+          set +e +o pipefail; cd samples/ConsoleSample; dotnet build -c Release --nologo -v q | grep -v warning
+          one() {
+            rm -rf out; dotnet run -c Release --no-build 2>&1 | grep "lock count" | tr '\n' ' '
+            go tool pprof -comments out/mutex.pb.gz | grep -c dropped | tr '\n' ' '
+            go tool pprof -top -cum out/mutex.pb.gz 2>/dev/null | awk 'NR < 12 && /Total|Work.Contend|Showing/' | tr '\n' ' '; echo
+          }
+          echo "== own sampler"; for i in 1 2 3 4 5 6 7 8 9 10; do one; done
+          go tool pprof -comments out/cpu.pb.gz | head -5; go tool pprof -top -cum out/mutex.pb.gz | head -20; go tool pprof -comments out/mutex.pb.gz
+          find bin -name "libdotnet_pprof_sampler.dylib" -delete
+          echo "== runtime sampler"; for i in 1 2 3 4 5 6 7 8 9 10; do one; done
+          go tool pprof -comments out/cpu.pb.gz | head -5
+      - if: matrix.what != 'accuracy' && matrix.what != 'checks' && matrix.what != 'contend'
+        run: |
+          dotnet build samples/SamplerStress -c Release --nologo -v q | grep -v warning
+          app=samples/SamplerStress/bin/Release/net10.0/SamplerStress
+          # <seconds> <command>: at the limit, shows where the threads are and ends the process.
+          limit() {
+            local max=$1; shift
+            "$@" & local pid=$! n=0
+            while kill -0 $pid 2>/dev/null; do
+              sleep 1; n=$((n + 1))
+              if [ $n = $max ]; then
+                echo "HUNG after $max s"; sudo sample $pid 1 -mayDie -file /tmp/s.txt >/dev/null 2>&1
+                awk '/^Call graph/,/^Total number/' /tmp/s.txt | grep -v "psynch_cvwait\|semwait" | cut -c1-170 | head -150
+                kill -9 $pid
+              fi
+            done
+            wait $pid && echo "exit 0" || echo "exit $?"
+          }
+          case "${{ matrix.what }}" in
+            exit) limit 300 $app exit 40; DOTNET_gcServer=1 limit 300 $app exit 40 ;;
+            stress*) set -- ${{ matrix.what }}
+              [ "${3:-}" = server ] && export DOTNET_gcServer=1
+              for i in 1 2 3 4 5; do limit 170 $app $2 90; done ;;
+          esac

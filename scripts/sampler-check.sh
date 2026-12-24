@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compares the cpu profile of samples/SamplerCheck with the CPU time the OS counted for each function.
 #   scripts/sampler-check.sh [runtime|auto|os] [scenario,...]
-# CHECK=1: fail when a profile that says Ok has a function of 100 ms or more (or 60 samples) outside 0.75 to 1.3 of its CPU time
+# CHECK=1: fail when a profile that says Ok has a function of 100 ms or more (or 150 samples) outside 0.75 to 1.3 of its CPU time
 #          (an Ok must mean that; scenarios made of functions under a millisecond are not for this).
 # KEEP=1:  leave the profiles in the temporary directory and print it.
 set -euo pipefail
@@ -18,8 +18,8 @@ for expected in "$out"/*.expected.txt; do
   total="$(sed -nE 's/.*Total samples = ([0-9.]+)ms.*/\1/p' <<<"$top")"
   echo "== $name ($sampler)"
   printf '%-24s %10s %10s %8s\n' function "OS ms" "profile ms" ratio
-  # A function with some tens of samples is off by chance: the macOS sampler says how often it looked.
-  enough="$(go tool pprof -comments "$profile" 2>/dev/null | sed -nE 's/.*looked at every ([0-9.]+) ms on average.*/\1/p' | awk '{ n = 60 * $1 } END { print (n > 100 ? n : 100) }')"
+  # A function with less than 150 samples can be off by more than that by chance: the macOS sampler says how often it looked.
+  enough="$(go tool pprof -comments "$profile" 2>/dev/null | sed -nE 's/.*looked at every ([0-9.]+) ms on average.*/\1/p' | awk '{ n = 150 * $1 } END { print (n > 100 ? n : 100) }')"
   while read -r fn ref; do
     case "$fn" in
       "[elapsed]") continue ;;

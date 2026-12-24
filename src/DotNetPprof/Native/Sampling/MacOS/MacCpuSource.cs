@@ -23,12 +23,18 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     internal const uint Running = 1, CallersMissing = 2, Link = 4, Name = 8, Ended = 16;
     private const int HeaderWords = 4;
 
+    /// <summary>So many samples share their CPU time: enough for any work between two waits that has few, and still local in work that goes on.</summary>
+    internal const int GroupSamples = 16;
+    // Two samples with less CPU time between them are one: the thread was ready to run, and waited for a core there.
+    internal const long SameNanos = 20_000;
+
     private sealed class ThreadState
     {
         public ulong Cpu;
-        public ulong[] Stack = [];  // of the sample before, while the thread has not waited since
-        public int Length;          // 0: no such sample
-        public long Carry;          // CPU time in the window that no sample has yet
+        public ulong[] Stacks = [];   // of the samples that share Time, one after another
+        public readonly int[] Ends = new int[GroupSamples];
+        public int Count;             // of them
+        public long Time;             // CPU time in the window that no sample has yet
         public bool Any;            // the profile has something of this thread
         public string? Name;
     }
@@ -152,10 +158,12 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     }
 
     /// <summary>
-    /// The CPU time between two samples of a thread belongs to both by half: what ran between them is not known, and where
-    /// samples come at random times this is right on average, also for functions that are shorter than the time between
-    /// two samples. What the thread used before it waited is the last sample's, and what it used after it woke up the
-    /// next one's. A stretch between two waits that has no sample counts for the thread's next sample.
+    /// The samples between two waits of a thread share the CPU time it used there equally. They come at random times, so
+    /// each part of that work has the same chance of a sample, and each sample stands for the same time. (The time between
+    /// two samples by half to each, and the time next to a wait to the sample beside it, gave the middle of work of some
+    /// milliseconds up to 1.15 times its CPU time, and its ends 0.9.) Work that goes on is shared in groups of
+    /// <see cref="GroupSamples"/>, where the time between two groups belongs to both by half. Work between two waits that
+    /// has no sample counts for the thread's next samples.
     /// </summary>
     internal void Take(uint flags, ulong tid, long time, ulong cpu, ReadOnlySpan<ulong> data)
     {
@@ -170,16 +178,15 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         var delta = cpu > thread.Cpu ? (long)(cpu - thread.Cpu) : 0;
         thread.Cpu = cpu;
         var id = unchecked((int)tid); // the low half, as in the runtime's events
-        if (time < Volatile.Read(ref _from) || time > Volatile.Read(ref _to)) thread.Length = 0;
+        if (time < Volatile.Read(ref _from) || time > Volatile.Read(ref _to)) Share(thread, id);
         else if (_profiler.Contains(id)) _own += delta;
         else
         {
             _seen += delta;
             if ((flags & Running) == 0)
             {
-                if (thread.Length > 0) _set.AddMeasured(id, thread.Stack.AsSpan(0, thread.Length), 0, delta);
-                else thread.Carry += delta;
-                thread.Length = 0;
+                thread.Time += delta;
+                Share(thread, id);
             }
             else Add(thread, id, flags, delta, data);
         }
@@ -189,26 +196,46 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private void Add(ThreadState thread, int id, uint flags, long delta, ReadOnlySpan<ulong> data)
     {
         _set.Records++;
-        if (thread.Length > 0)
+        if (thread.Count > 0 && delta < SameNanos)
         {
-            _set.AddMeasured(id, thread.Stack.AsSpan(0, thread.Length), 0, delta / 2);
-            delta -= delta / 2;
+            thread.Time += delta;
+            return;
         }
+        if (thread.Count == GroupSamples)
+        {
+            thread.Time += delta / 2;
+            delta -= delta / 2;
+            Share(thread, id);
+        }
+        thread.Time += delta;
+        var from = thread.Count == 0 ? 0 : thread.Ends[thread.Count - 1];
         var length = data.Length;
-        if (thread.Stack.Length < length + 1) thread.Stack = new ulong[length + 1 + length / 2];
-        if ((flags & CallersMissing) == 0) data.CopyTo(thread.Stack);
+        if (thread.Stacks.Length < from + length + 1) Array.Resize(ref thread.Stacks, 2 * (from + length + 1));
+        var stack = thread.Stacks.AsSpan(from);
+        if ((flags & CallersMissing) == 0) data.CopyTo(stack);
         else
         {
             var frames = (flags & Link) != 0 ? length - 1 : length;
-            data[..frames].CopyTo(thread.Stack);
-            thread.Stack[frames] = SampleSet.TruncatedFrame;
-            if (frames < length) thread.Stack[length] = data[^1];
+            data[..frames].CopyTo(stack);
+            stack[frames] = SampleSet.TruncatedFrame;
+            if (frames < length) stack[length] = data[^1];
             length++;
         }
-        if ((flags & Link) != 0) thread.Stack[length - 1] |= SampleSet.LinkRegisterTag;
-        thread.Length = length;
-        _set.Add(id, thread.Stack.AsSpan(0, length), delta + thread.Carry);
-        thread.Carry = 0;
+        if ((flags & Link) != 0) stack[length - 1] |= SampleSet.LinkRegisterTag;
+        thread.Ends[thread.Count++] = from + length;
+    }
+
+    // Without a sample the time stays for the next ones.
+    private void Share(ThreadState thread, int id)
+    {
+        if (thread.Count == 0) return;
+        for (int i = 0, from = 0; i < thread.Count; from = thread.Ends[i++])
+        {
+            var share = thread.Time / (thread.Count - i);
+            _set.Add(id, thread.Stacks.AsSpan(from, thread.Ends[i] - from), share);
+            thread.Time -= share;
+        }
+        thread.Count = 0;
         thread.Any = true;
     }
 
@@ -216,10 +243,11 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     {
         _threads.Remove(tid);
         var id = unchecked((int)tid);
-        if (thread.Carry > 0)
+        Share(thread, id);
+        if (thread.Time > 0)
         {
-            _set.AddMeasured(id, [SampleSet.WithoutSampleFrame], 1, thread.Carry);
-            _without += thread.Carry;
+            _set.AddMeasured(id, [SampleSet.WithoutSampleFrame], 1, thread.Time);
+            _without += thread.Time;
             thread.Any = true;
         }
         if (thread.Any && thread.Name is { } name) _set.NameThread(id, name);
