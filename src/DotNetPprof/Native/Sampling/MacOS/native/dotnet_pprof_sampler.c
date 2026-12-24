@@ -17,7 +17,7 @@
 #define STACK_BYTES 16384 // of a stack, copied at once
 #define RING_BYTES (16u << 20)
 #define LIST_NANOS 10000000 // between two lists of the threads, up to 5 times this when a list takes long
-#define MAX_PERIOD_NANOS 10000000 // between two ticks on average, whatever they cost: with fewer, long functions get lost
+#define MAX_PERIOD_NANOS 30000000 // between two ticks on average, whatever they cost: with fewer, long functions get lost
 #define QUIET_NANOS 200000000 // a thread that waits for longer is looked at seldom
 #define AWAKE_NANOS 20000000 // a thread that is looked at seldom and has worked for so long is looked at in every tick again
 

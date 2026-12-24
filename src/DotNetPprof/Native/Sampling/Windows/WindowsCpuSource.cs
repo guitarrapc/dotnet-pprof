@@ -147,7 +147,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     public string CpuComment =>
         "dotnet-pprof: on-CPU, sampled by the OS (Windows): at random moments the threads that are on a CPU are stopped for some microseconds; " +
         "CPU time of each thread from its cycle counter, user and kernel mode; stacks by unwind tables; " +
-        "a function that runs for less than about 0.3 ms at a time right after a wait is approximate; " +
+        "a function that runs for less than about 1 ms at a time right after a wait is approximate; " +
         $"the threads were looked at {Statistics.Ticks} times: a function that ran at only a few of those moments can be far off by chance";
 
     public void OpenWindow(long start)
