@@ -259,7 +259,8 @@ internal sealed unsafe class X64Unwinder
         if (VirtualQuery((void*)address, &info, (nuint)sizeof(MemoryInformation)) == 0 || info.State != MemCommit) return null;
         // A module: Windows maps all of it at once, and the runtime lays out one from a single-file app the same way.
         var region = Module(info.AllocationBase, address)
-            ?? new Region(info.Base, info.Base + info.Size, (info.Protect & 0xF0) != 0, null);
+            // (VirtualQuery gives the pages from the address on: the code before it is in the same allocation.)
+            ?? new Region((info.Protect & 0xF0) != 0 ? info.AllocationBase : info.Base, info.Base + info.Size, (info.Protect & 0xF0) != 0, null);
         _regions.Add(region);
         return region;
     }
