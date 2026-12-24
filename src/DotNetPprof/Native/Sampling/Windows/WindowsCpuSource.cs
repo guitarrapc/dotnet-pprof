@@ -65,6 +65,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     internal long Walked { get; private set; }
     internal delegate void IncompleteStack(ReadOnlySpan<ulong> frames, uint flags, uint bytes);
     internal IncompleteStack? IncompleteHook;
+    internal delegate void RecordTaken(NativeRecord* record);
+    internal RecordTaken? RecordHook;
 
     /// <param name="periodNanos">The time between two looks at the threads, on average.</param>
     /// <param name="onList">Called about every 100 ms while sampling (the modules, for the symbols).</param>
@@ -174,6 +176,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private void Take(NativeRecord* record)
     {
         if (record->Time < _from || record->Time > Volatile.Read(ref _to) || _own.Contains((int)record->Tid)) return;
+        RecordHook?.Invoke(record);
         var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
         Walked++;
         if (!complete)

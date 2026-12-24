@@ -31,7 +31,7 @@ internal static unsafe partial class WindowsInterop
     [LibraryImport("kernel32", SetLastError = true)] public static partial void* VirtualAlloc(void* address, nuint size, uint type, uint protect);
     [LibraryImport("kernel32")] public static partial int VirtualFree(void* address, nuint size, uint type);
     [LibraryImport("kernel32")] public static partial int ReadProcessMemory(nint process, ulong address, void* buffer, nuint size, nuint* read);
-    [LibraryImport("kernel32")] public static partial uint* RtlLookupFunctionEntry(ulong pc, out ulong imageBase, void* history);
+    [LibraryImport("kernel32")] public static partial nuint VirtualQuery(void* address, MemoryInformation* info, nuint size);
 
     [LibraryImport("kernel32")] public static partial int PssCaptureSnapshot(nint process, uint flags, uint contextFlags, out nint snapshot);
     [LibraryImport("kernel32")] public static partial int PssFreeSnapshot(nint process, nint snapshot);
@@ -48,6 +48,16 @@ internal static unsafe partial class WindowsInterop
         nuint read;
         fixed (byte* p = buffer) return ReadProcessMemory(-1, address, p, (nuint)buffer.Length, &read) != 0 && read == (nuint)buffer.Length;
     }
+}
+
+/// <summary>MEMORY_BASIC_INFORMATION, 64-bit.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct MemoryInformation
+{
+    public ulong Base, AllocationBase;
+    public uint AllocationProtect, Partition;
+    public ulong Size;
+    public uint State, Protect, Type, Padding;
 }
 
 /// <summary>Slot in native/dotnet_pprof_sampler.c.</summary>

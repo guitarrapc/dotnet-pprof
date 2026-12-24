@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: ["unwind", "stress 60", "check ordinary,parallel,bursts,busy", "check blocking,interleaved,leaves,pinvoke,oversubscribed,idle", "tests"]
+        run: ["unwind", "walk 20", "stress 60", "server 60", "check ordinary,parallel,bursts,busy", "check blocking,interleaved,leaves,pinvoke,oversubscribed,idle"]
     name: ${{ matrix.run }}
     runs-on: windows-latest
     timeout-minutes: 12

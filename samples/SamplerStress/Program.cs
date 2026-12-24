@@ -11,6 +11,7 @@ using DotNetPprof.Native.Sampling.Windows;
 // Checks of the Windows CPU sampler that a unit test is too short for.
 //   SamplerStress running            does QueryThreadCycleTime tell a running thread from a waiting one?
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
+//   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them
 //   SamplerStress stress <seconds>   every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
@@ -20,6 +21,7 @@ return mode switch
 {
     "running" => Checks.Running(),
     "unwind" => Checks.Unwind(),
+    "walk" => Checks.Walk(seconds),
     "stress" => Stress.Run(seconds, native: true),
     "managed" => Stress.Run(seconds, native: false),
     _ => 1,
@@ -96,7 +98,7 @@ static unsafe partial class Checks
                     unwinder.Use((ulong)stack, (byte*)stack, StackBytes);
                     var ok = unwinder.Step(mine, leaf: true);
                     // Not an instruction's start, or not a real frame: RtlVirtualUnwind would read outside the buffer.
-                    if (!ok || *(byte*)pc == 0x5C) { skipped++; continue; }
+                    if (!ok || *(byte*)pc == 0x5C || ((*(byte*)pc & 0xF1) == 0x40 && *(byte*)(pc + 1) == 0x5C)) { skipped++; continue; }
                     s_last = $"{module.ModuleName}+{begin:x}+{offset:x} of {end - begin:x}, mine rsp +{mine[4] - sp:x}, code {Convert.ToHexString(new ReadOnlySpan<byte>((void*)pc, 16))}, unwind {Convert.ToHexString(new ReadOnlySpan<byte>((void*)(image + (table[n * 3 + 2] & ~1u)), 32))}";
                     if (trace) Console.WriteLine(s_last);
                     RtlVirtualUnwind(0, found, pc, entry, context, out _, out _, null);
@@ -141,9 +143,89 @@ static unsafe partial class Checks
         }
     }
 
+    private sealed record Item(int Id, string Name, decimal Price, string[] Tags);
+    private abstract class Shape { public abstract double Area(double x); }
+    private sealed class Square : Shape { [MethodImpl(MethodImplOptions.NoInlining)] public override double Area(double x) => x * x; }
+    private sealed class Round : Shape { [MethodImpl(MethodImplOptions.NoInlining)] public override double Area(double x) => Math.Sin(x) * x; }
+
+    /// <summary>
+    /// The reference asks the runtime for the tables of JIT code (RtlLookupFunctionEntry). That is safe only because
+    /// nothing here is a dynamic method or a collectible assembly: this code is never freed.
+    /// </summary>
+    public static int Walk(int seconds)
+    {
+        var stop = false;
+        var items = Enumerable.Range(0, 300).Select(i => new Item(i, "item " + i, i * 1.5m, ["a" + i % 7, "b"])).ToArray();
+        Shape[] shapes = [new Square(), new Round()];
+        Action[] work =
+        [
+            () => GC.KeepAlive(System.Text.Json.JsonSerializer.Deserialize<Item[]>(System.Text.Json.JsonSerializer.Serialize(items))),
+            () => GC.KeepAlive(items.Where(i => i.Price > 10).GroupBy(i => i.Tags[0]).Select(g => (g.Key, Sum: g.Sum(i => i.Price))).OrderBy(x => x.Sum).ToList()),
+            () => { double s = 0; for (var i = 0; i < 20_000; i++) s += shapes[i & 1].Area(i); GC.KeepAlive(s); },
+            () => GC.KeepAlive(string.Join(',', items.Select(i => i.Name.ToUpperInvariant())).Split(',').Length),
+            () => { try { int.Parse("x"); } catch (FormatException) { } },
+            () => GC.KeepAlive(SHA256.HashData(new byte[2000])),
+            () => AsyncWork.Tasks().GetAwaiter().GetResult(),
+            () => { var d = new Dictionary<string, int>(); for (var i = 0; i < 500; i++) d["k" + i % 50] = i; },
+        ];
+        var threads = Enumerable.Range(0, Math.Max(2, Environment.ProcessorCount - 1)).Select(_ => new Thread(() => { while (!Volatile.Read(ref stop)) foreach (var w in work) w(); })).ToArray();
+        foreach (var t in threads) t.Start();
+
+        var unwinder = new X64Unwinder();
+        var reference = new X64Unwinder();
+        long same = 0, longer = 0, different = 0, leafOnly = 0;
+        var examples = new Dictionary<string, int>();
+        var mine = new ulong[1024];
+        void Compare(NativeRecord* record)
+        {
+            var registers = stackalloc ulong[17];
+            for (var i = 0; i < 17; i++) registers[i] = record->Registers[i];
+            var count = unwinder.Walk(registers, (byte*)(record + 1), (int)record->StackBytes, mine, out var complete);
+            for (var i = 0; i < 17; i++) registers[i] = record->Registers[i];
+            reference.Use(registers[4], (byte*)(record + 1), (int)record->StackBytes);
+            var n = 0;
+            for (; n < 1000 && registers[16] != 0; n++)
+            {
+                var pc = registers[16];
+                if (n >= count || mine[n] != pc) break;
+                var entry = RtlLookupFunctionEntry(n == 0 ? pc : pc - 1, out var image, null);
+                if (entry != null) { if (!reference.StepByEntry(registers, image, entry, n == 0)) break; }
+                else { registers[16] = *(ulong*)((byte*)(record + 1) + (registers[4] - record->Registers[4])); registers[4] += 8; }
+            }
+            if (registers[16] == 0 && n == count && complete) { same++; return; }
+            if (n == count) longer++; else different++;
+            if (n <= 1) leafOnly++;
+            var at = n > 0 ? mine[n - 1] : 0;
+            var bytes = new byte[24];
+            WindowsInterop.TryRead(at - 8, bytes);
+            var key = $"{(n == count ? "stops" : "wrong")} above frame {(n == 1 ? "0" : "1+")}: code {Convert.ToHexString(bytes, 0, 8)} | {Convert.ToHexString(bytes, 8, 16)}";
+            examples[key] = examples.GetValueOrDefault(key) + 1;
+        }
+        Thread.Sleep(2000);
+        using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Compare })
+        {
+            source.Start();
+            source.OpenWindow(Stopwatch.GetTimestamp());
+            Thread.Sleep(seconds * 1000);
+            source.CloseWindow(Stopwatch.GetTimestamp());
+            source.Stop();
+        }
+        Volatile.Write(ref stop, true);
+        foreach (var t in threads) t.Join();
+        var all = Math.Max(1, same + longer + different);
+        Console.WriteLine($"{all} stacks: {100.0 * same / all:0.00} % the same, {100.0 * longer / all:0.00} % stop too early, {100.0 * different / all:0.00} % have a wrong caller ({leafOnly} right above the leaf)");
+        foreach (var (what, n) in examples.OrderByDescending(e => e.Value).Take(25)) Console.WriteLine($"  {n,6} {what}");
+        return 0;
+    }
+
     [LibraryImport("kernel32")] private static partial uint GetCurrentThreadId();
     [LibraryImport("kernel32")] private static partial uint* RtlLookupFunctionEntry(ulong pc, out ulong imageBase, void* history);
     [LibraryImport("kernel32")] private static partial void* RtlVirtualUnwind(uint type, ulong image, ulong pc, uint* entry, byte* context, out void* data, out ulong frame, void* pointers);
+}
+
+static class AsyncWork
+{
+    public static async Task Tasks() { await Task.Yield(); await Task.Run(() => Thread.SpinWait(200)); }
 }
 
 static unsafe partial class Stress
