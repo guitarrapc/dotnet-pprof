@@ -371,6 +371,7 @@ static unsafe partial class Stress
         }
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
+        Console.WriteLine($"at the end: {Memory()}");
         Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers");
         return 0;
 
