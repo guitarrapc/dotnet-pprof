@@ -372,11 +372,21 @@ static unsafe partial class Stress
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"at the end: {Memory()}");
-        Console.WriteLine($"at the end: {Blocks()}");
-        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); GC.WaitForPendingFinalizers();
-        Console.WriteLine($"after two full GCs with their finalizers: {Memory()}");
-        Console.WriteLine($"after two full GCs with their finalizers: {Blocks()}");
         Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers");
+        // A look at what is in the native heaps, after the verdict: it locks the heaps, and should it not return, the
+        // process is ended as it is (no message then: writing one needs the heap).
+        Console.WriteLine("blocks: walking the native heaps; if nothing follows, the walk did not return and the process was ended");
+        Console.Out.Flush();
+        var walk = new Thread(() =>
+        {
+            Console.WriteLine($"at the end: {Blocks()}");
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); GC.WaitForPendingFinalizers();
+            Console.WriteLine($"after two full GCs with their finalizers: {Memory()}");
+            Console.WriteLine($"after two full GCs with their finalizers: {Blocks()}");
+        }) { IsBackground = true };
+        TerminateProcess(0, 0); // found now (no process has the handle 0): later nothing may be looked up
+        walk.Start();
+        if (!walk.Join(60_000)) TerminateProcess(GetCurrentProcess(), 0);
         return 0;
 
         void Print()
@@ -471,6 +481,8 @@ static unsafe partial class Stress
                 $"{GC.GetGCMemoryInfo().FinalizationPendingCount} objects wait for their finalizer; threads that are suspended: {Suspended()}";
         }
 
+        [DllImport("kernel32")] static extern nint HeapCreate(uint options, nuint initial, nuint maximum);
+        [DllImport("kernel32")] static extern int HeapDestroy(nint heap);
         [DllImport("kernel32")] static extern int HeapLock(nint heap);
         [DllImport("kernel32")] static extern int HeapUnlock(nint heap);
         [DllImport("kernel32")] static extern int HeapWalk(nint heap, HeapEntry* entry);
@@ -486,7 +498,15 @@ static unsafe partial class Stress
             var at = new ulong[Most];
             var handles = stackalloc nint[256];
             var blocks = 0;
-            for (int i = 0, count = (int)Math.Min(GetProcessHeaps(256, handles), 256); i < count; i++)
+            var heaps = (int)Math.Min(GetProcessHeaps(256, handles), 256);
+            // The three functions are found before a heap is locked (finding one takes locks of the loader), and no
+            // GC begins while one is: a GC stops this thread, and may itself want the heap.
+            var none = new HeapEntry();
+            var own = HeapCreate(0, 0, 0);
+            if (own != 0 && HeapLock(own) != 0) { HeapWalk(own, &none); HeapUnlock(own); }
+            if (own != 0) HeapDestroy(own);
+            var quiet = GC.TryStartNoGCRegion(16 << 20);
+            for (var i = 0; i < heaps; i++)
             {
                 if (HeapLock(handles[i]) == 0) continue;
                 var entry = new HeapEntry();
@@ -498,6 +518,7 @@ static unsafe partial class Stress
                 }
                 HeapUnlock(handles[i]);
             }
+            if (quiet) try { GC.EndNoGCRegion(); } catch (InvalidOperationException) { }
             var sizes = new Dictionary<uint, (long Count, ulong Example)>();
             for (var i = 0; i < blocks; i++)
             {
@@ -547,6 +568,7 @@ static unsafe partial class Stress
     private static Dictionary<uint, long>? s_blocks;
     [DllImport("kernel32")] private static extern int ReadProcessMemory(nint process, void* address, void* buffer, nuint size, out nuint read);
     [DllImport("kernel32")] private static extern nint GetCurrentProcess();
+    [DllImport("kernel32")] private static extern int TerminateProcess(nint process, uint code);
     private static Dictionary<ulong, double>? s_first;
     private static long s_methods, s_methodsAt;
 
