@@ -258,7 +258,43 @@ static class AsyncWork
 
 static unsafe partial class Stress
 {
-    private /// <summary>Stops threads and lets them go on, from native code (native/heap_walk.c), as the sampler does and nothing else.</summary>
+    private /// <summary>
+/// DPP_JIT_LOG=1: which methods the runtime compiles after the first 20 s, and in which tier, without the dynamic methods
+/// of the workload: what is compiled when the runtime begins to put code at new addresses? At most 1500 lines.
+/// </summary>
+sealed class CompiledLog : System.Diagnostics.Tracing.EventListener
+{
+    private readonly long _start = Stopwatch.GetTimestamp();
+    private int _lines;
+
+    protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+    {
+        // JIT (0x10) and Compilation (0x1000000000): MethodLoadVerbose, and the background work of tiered compilation.
+        if (source.Name == "Microsoft-Windows-DotNETRuntime") EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Verbose, (System.Diagnostics.Tracing.EventKeywords)0x1000000010);
+    }
+
+    protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+    {
+        var seconds = Stopwatch.GetElapsedTime(_start).TotalSeconds;
+        if (seconds < 20 || e.EventName is null || e.Payload is null || e.PayloadNames is null) return;
+        object? Field(string name) => e.PayloadNames.IndexOf(name) is var i and >= 0 ? e.Payload[i] : null;
+        string line;
+        if (e.EventName.StartsWith("MethodLoadVerbose", StringComparison.Ordinal))
+        {
+            var type = Field("MethodNamespace") as string ?? "";
+            if (type == "dynamicClass" || type.StartsWith("Stress", StringComparison.Ordinal)) return; // the workload's own
+            // Bits 7 to 9 of the flags: 1 not optimized, 2 optimized, 3 quick (tier 0), 4 tier 1, 5 tier 1 on-stack replacement.
+            var tier = Convert.ToUInt32(Field("MethodFlags") ?? 0u) >> 7 & 7;
+            line = $"tier {tier switch { 1 => "minopt", 2 => "optimized", 3 => "0", 4 => "1", 5 => "1-osr", _ => tier.ToString() }} {type}.{Field("MethodName")}";
+        }
+        else if (e.EventName.StartsWith("TieredCompilation", StringComparison.Ordinal))
+            line = $"{e.EventName} {string.Join(' ', e.PayloadNames.Zip(e.Payload, (n, v) => $"{n}={v}"))}";
+        else return;
+        if (Interlocked.Increment(ref _lines) <= 1500) Console.WriteLine($"compiled at {seconds:0.0} s: {line}");
+    }
+}
+
+/// <summary>Stops threads and lets them go on, from native code (native/heap_walk.c), as the sampler does and nothing else.</summary>
 static unsafe class Suspender
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -402,6 +438,7 @@ sealed class Worker { public required string Name; public required Action Step; 
     public static int Run(int seconds, bool native, string sampler = "1")
     {
         AllocationTrace.Begin();
+        using var compiled = Environment.GetEnvironmentVariable("DPP_JIT_LOG") == "1" ? new CompiledLog() : null;
         var workers = new List<Worker>();
         // DPP_WORKERS_WITHOUT: kinds of workers that are left out, as "jit,assembly" for an app that makes no code at run time.
         var left = (Environment.GetEnvironmentVariable("DPP_WORKERS_WITHOUT") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
