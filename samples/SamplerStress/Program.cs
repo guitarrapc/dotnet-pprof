@@ -13,7 +13,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
 //   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them:
 //                                    exit code 3 when more than 0.5 % have a wrong caller or 2 % stop too early
-//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, or "none" or "ring", for comparison]
+//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, or "none", "ring", "pss", "threads" or "memory", for comparison]
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s
 //   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
@@ -373,13 +373,29 @@ sealed class Worker { public required string Name; public required Action Step; 
             if (native)
             {
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
-                if (sampler is "none" or "ring")
+                if (sampler is "none" or "ring" or "pss" or "threads" or "memory")
                 {
-                    // "ring": no sampler, but 16 MB of memory that come and go with every stretch, as the buffer of the sampler
-                    // does with every recording (it was thought to move where the runtime puts its code: it does not).
-                    var ring = sampler == "ring" && OperatingSystem.IsWindows() ? WindowsInterop.VirtualAlloc(null, 16 << 20, WindowsInterop.MemReserve | WindowsInterop.MemCommit, WindowsInterop.PageReadWrite) : null;
+                    // No sampler, but one of the things that it does besides stopping threads, for the same stretch:
+                    // "ring": 16 MB of memory that come and go, as its buffer does (thought to move where the runtime puts its code: it does not);
+                    // "pss": a snapshot of the threads of the process every 20 ms, from a thread of the highest priority;
+                    // "threads": three threads of the highest priority that begin and end;
+                    // "memory": its table of threads, 8192 slots of 48 bytes, from the native heap.
+                    var windows = OperatingSystem.IsWindows();
+                    var ring = sampler == "ring" && windows ? WindowsInterop.VirtualAlloc(null, 16 << 20, WindowsInterop.MemReserve | WindowsInterop.MemCommit, WindowsInterop.PageReadWrite) : null;
+                    var slots = sampler == "memory" ? NativeMemory.AllocZeroed(8192, 48) : null;
+                    var over = false;
+                    var also = new List<Thread>();
+                    for (var i = 0; i < (sampler == "threads" ? 3 : sampler == "pss" && windows ? 1 : 0); i++)
+                    {
+                        var thread = new Thread(() => { while (!Volatile.Read(ref over)) { if (sampler == "pss") s_snapshots += Snapshot(); Thread.Sleep(20); } }) { IsBackground = true, Priority = ThreadPriority.Highest };
+                        thread.Start();
+                        also.Add(thread);
+                    }
                     if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
+                    Volatile.Write(ref over, true);
+                    foreach (var thread in also) thread.Join();
                     if (ring != null) WindowsInterop.VirtualFree(ring, 0, WindowsInterop.MemRelease);
+                    NativeMemory.Free(slots);
                     frozen = Check(workers);
                     if (frozen != "") Diagnose(workers, sampler);
                     recordings++;
@@ -433,7 +449,7 @@ sealed class Worker { public required string Name; public required Action Step; 
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"at the end: {Memory()}");
-        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers");
+        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers{(s_snapshots > 0 ? $", {s_snapshots} threads listed in snapshots" : "")}");
         // A look at what is in the native heaps, after the verdict. The walk and the end of a process that stands still
         // are native code (native/heap_walk.c says why): the exit code 3 means that the process was ended.
         if (!OperatingSystem.IsWindows()) return 0;
@@ -642,6 +658,23 @@ sealed class Worker { public required string Name; public required Action Step; 
     }
 
     private static Dictionary<uint, long>? s_blocks;
+    private static long s_snapshots;
+
+    /// <summary>What the sampler does to list the threads: a snapshot of this process, walked and freed. Returns the threads seen.</summary>
+    private static int Snapshot()
+    {
+        using var process = Process.GetCurrentProcess();
+        if (WindowsInterop.PssCaptureSnapshot(process.Handle, WindowsInterop.PssCaptureThreads, 0, out var snapshot) != 0) return 0;
+        var threads = 0;
+        if (WindowsInterop.PssWalkMarkerCreate(0, out var marker) == 0)
+        {
+            var entry = stackalloc byte[WindowsInterop.PssThreadEntrySize];
+            while (WindowsInterop.PssWalkSnapshot(snapshot, WindowsInterop.PssWalkThreads, marker, entry, WindowsInterop.PssThreadEntrySize) == 0) threads++;
+            WindowsInterop.PssWalkMarkerFree(marker);
+        }
+        WindowsInterop.PssFreeSnapshot(WindowsInterop.GetCurrentProcess(), snapshot);
+        return threads;
+    }
     private static readonly HashSet<ulong> s_code32 = [], s_code8 = [], s_code2 = [];
     [DllImport("kernel32")] private static extern int ReadProcessMemory(nint process, void* address, void* buffer, nuint size, out nuint read);
     [DllImport("kernel32")] private static extern nint GetCurrentProcess();
