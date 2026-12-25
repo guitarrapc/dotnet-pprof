@@ -18,10 +18,10 @@ namespace DotNetPprof.Native.Sampling.Windows;
 /// Every method here, and of <see cref="X64Unwinder"/> and <see cref="X64Code"/>, is compiled once and optimized
 /// (AggressiveOptimization), not in the tiers of the runtime. This code first runs when a recording begins, in the middle
 /// of the app's life, and with tiers the runtime compiles it a second time after 30 calls. In an app that makes and drops
-/// code all the time (dynamic methods, collectible assemblies) that second compilation was followed, on .NET 10, by code
-/// heaps that came and went at new addresses, a table of code addresses of the runtime that grew by 1 MB a minute and
-/// is never freed, and compiling at half the speed (SamplerStress stress showed it: 21 of 21 runs with tiers, 0 of 12
-/// without; code of the class library that begins to run late does the same to such an app, without any sampler).
+/// code all the time (dynamic methods, collectible assemblies) code that is compiled a second time during a recording
+/// sets off a state of the .NET 10 runtime in which a table of its own grows without end (docs/native.md, How it works on
+/// Windows). Without tiers for this code that began later in SamplerStress stress, not never: the class library's code
+/// that is called from here is still compiled in tiers.
 /// </remarks>
 internal sealed unsafe class WindowsCpuSource : ISampleSource
 {

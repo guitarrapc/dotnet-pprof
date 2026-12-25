@@ -46,8 +46,8 @@ public class X64CodeTests
     [Fact]
     public void The_sampler_s_own_code_is_compiled_once_outside_the_tiers_of_the_runtime()
     {
-        // Compiled a second time in the middle of a recording, it left an app that makes code all the time with a
-        // runtime whose table of code addresses grew without end (docs/native.md, How it works on Windows).
+        // Code that is compiled a second time in the middle of a recording can leave an app that makes code all the
+        // time with a runtime whose table of code addresses grows without end (docs/native.md, How it works on Windows).
         var missing = new[] { typeof(WindowsCpuSource), typeof(X64Unwinder), typeof(X64Code) }
             .SelectMany(t => t.GetMembers(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly))
             .OfType<System.Reflection.MethodBase>()
