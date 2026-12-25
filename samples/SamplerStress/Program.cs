@@ -373,20 +373,16 @@ static unsafe partial class Stress
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"at the end: {Memory()}");
         Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers");
-        // A look at what is in the native heaps, after the verdict: it locks the heaps, and should it not return, the
-        // process is ended as it is (no message then: writing one needs the heap).
-        Console.WriteLine("blocks: walking the native heaps; if nothing follows, the walk did not return and the process was ended");
+        // A look at what is in the native heaps, after the verdict. The walk and the end of a process that stands still
+        // are native code (native/heap_walk.c says why): the exit code 3 means that the process was ended.
+        if (!OperatingSystem.IsWindows()) return 0;
+        Console.WriteLine("blocks: walking the native heaps; if nothing follows, the process stood still and was ended with the exit code 3");
         Console.Out.Flush();
-        var walk = new Thread(() =>
-        {
-            Console.WriteLine($"at the end: {Blocks()}");
-            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); GC.WaitForPendingFinalizers();
-            Console.WriteLine($"after two full GCs with their finalizers: {Memory()}");
-            Console.WriteLine($"after two full GCs with their finalizers: {Blocks()}");
-        }) { IsBackground = true };
-        TerminateProcess(0, 0); // found now (no process has the handle 0): later nothing may be looked up
-        walk.Start();
-        if (!walk.Join(60_000)) TerminateProcess(GetCurrentProcess(), 0);
+        if (dpp_end_after(120_000, 3) == 0) { Console.WriteLine("blocks: not walked, the thread that ends the process did not start"); return 0; }
+        Console.WriteLine($"at the end: {Blocks()}");
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); GC.WaitForPendingFinalizers();
+        Console.WriteLine($"after two full GCs with their finalizers: {Memory()}");
+        Console.WriteLine($"after two full GCs with their finalizers: {Blocks()}");
         return 0;
 
         void Print()
@@ -481,44 +477,21 @@ static unsafe partial class Stress
                 $"{GC.GetGCMemoryInfo().FinalizationPendingCount} objects wait for their finalizer; threads that are suspended: {Suspended()}";
         }
 
-        [DllImport("kernel32")] static extern nint HeapCreate(uint options, nuint initial, nuint maximum);
-        [DllImport("kernel32")] static extern int HeapDestroy(nint heap);
-        [DllImport("kernel32")] static extern int HeapLock(nint heap);
-        [DllImport("kernel32")] static extern int HeapUnlock(nint heap);
-        [DllImport("kernel32")] static extern int HeapWalk(nint heap, HeapEntry* entry);
+        [DllImport("dpp_heap_walk")] static extern uint dpp_heap_walk(uint* sizes, ulong* addresses, uint capacity);
+        [DllImport("dpp_heap_walk")] static extern int dpp_end_after(uint milliseconds, uint code);
 
         // What is allocated in the native heaps, by the size of the blocks, and against the first time this was asked:
         // blocks that are never freed show as a size whose count goes up. Some bytes of one such block say what it is.
         static string Blocks()
         {
             if (!OperatingSystem.IsWindows()) return "";
-            // Nothing is allocated while a heap is locked: a GC that began then could wait for the heap, and this thread for the GC.
             const int Most = 8_000_000;
             var seen = new uint[Most];
             var at = new ulong[Most];
-            var handles = stackalloc nint[256];
-            var blocks = 0;
-            var heaps = (int)Math.Min(GetProcessHeaps(256, handles), 256);
-            // The three functions are found before a heap is locked (finding one takes locks of the loader), and no
-            // GC begins while one is: a GC stops this thread, and may itself want the heap.
-            var none = new HeapEntry();
-            var own = HeapCreate(0, 0, 0);
-            if (own != 0 && HeapLock(own) != 0) { HeapWalk(own, &none); HeapUnlock(own); }
-            if (own != 0) HeapDestroy(own);
-            var quiet = GC.TryStartNoGCRegion(16 << 20);
-            for (var i = 0; i < heaps; i++)
-            {
-                if (HeapLock(handles[i]) == 0) continue;
-                var entry = new HeapEntry();
-                while (blocks < Most && HeapWalk(handles[i], &entry) != 0)
-                {
-                    if ((entry.Flags & 4) == 0) continue; // not in use
-                    seen[blocks] = entry.Size;
-                    at[blocks++] = (ulong)entry.Data;
-                }
-                HeapUnlock(handles[i]);
-            }
-            if (quiet) try { GC.EndNoGCRegion(); } catch (InvalidOperationException) { }
+            int blocks;
+            fixed (uint* sizesTo = seen)
+            fixed (ulong* atTo = at)
+                blocks = (int)Math.Min(dpp_heap_walk(sizesTo, atTo, Most), Most);
             var sizes = new Dictionary<uint, (long Count, ulong Example)>();
             for (var i = 0; i < blocks; i++)
             {
@@ -568,7 +541,6 @@ static unsafe partial class Stress
     private static Dictionary<uint, long>? s_blocks;
     [DllImport("kernel32")] private static extern int ReadProcessMemory(nint process, void* address, void* buffer, nuint size, out nuint read);
     [DllImport("kernel32")] private static extern nint GetCurrentProcess();
-    [DllImport("kernel32")] private static extern int TerminateProcess(nint process, uint code);
     private static Dictionary<ulong, double>? s_first;
     private static long s_methods, s_methodsAt;
 
@@ -951,5 +923,3 @@ static unsafe class Long
 
 struct HeapSummaryData { public uint Size; public nuint Allocated, Committed, Reserved, MaxReserve; }
 
-[StructLayout(LayoutKind.Explicit, Size = 40)]
-unsafe struct HeapEntry { [FieldOffset(0)] public void* Data; [FieldOffset(8)] public uint Size; [FieldOffset(12)] public byte Overhead; [FieldOffset(13)] public byte Region; [FieldOffset(14)] public ushort Flags; }

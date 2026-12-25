@@ -1,0 +1,10 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetProcessHeaps
+HeapLock
+HeapUnlock
+HeapWalk
+CreateThread
+Sleep
+GetCurrentProcess
+TerminateProcess
