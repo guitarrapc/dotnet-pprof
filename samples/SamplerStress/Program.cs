@@ -373,11 +373,12 @@ sealed class Worker { public required string Name; public required Action Step; 
             if (native)
             {
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
-                if (sampler is "none" or "ring" or "pss" or "threads" or "memory")
+                if (sampler is "none" or "ring" or "pss" or "pss-slow" or "toolhelp" or "next" or "threads" or "memory")
                 {
                     // No sampler, but one of the things that it does besides stopping threads, for the same stretch:
                     // "ring": 16 MB of memory that come and go, as its buffer does (thought to move where the runtime puts its code: it does not);
-                    // "pss": a snapshot of the threads of the process every 20 ms, from a thread of the highest priority;
+                    // "pss": a snapshot of the threads of the process every 20 ms, from a thread of the highest priority
+                    // ("pss-slow": every second; "toolhelp", "next": every 20 ms, with other ways to list the threads);
                     // "threads": three threads of the highest priority that begin and end;
                     // "memory": its table of threads, 8192 slots of 48 bytes, from the native heap.
                     var windows = OperatingSystem.IsWindows();
@@ -385,9 +386,14 @@ sealed class Worker { public required string Name; public required Action Step; 
                     var slots = sampler == "memory" ? NativeMemory.AllocZeroed(8192, 48) : null;
                     var over = false;
                     var also = new List<Thread>();
-                    for (var i = 0; i < (sampler == "threads" ? 3 : sampler == "pss" && windows ? 1 : 0); i++)
+                    for (var i = 0; i < (sampler == "threads" ? 3 : sampler is "pss" or "pss-slow" or "toolhelp" or "next" && windows ? 1 : 0); i++)
                     {
-                        var thread = new Thread(() => { while (!Volatile.Read(ref over)) { if (sampler == "pss") s_snapshots += Snapshot(); Thread.Sleep(20); } }) { IsBackground = true, Priority = ThreadPriority.Highest };
+                        var thread = new Thread(() => { while (!Volatile.Read(ref over))
+                            {
+                                s_snapshots += sampler switch { "pss" or "pss-slow" => Snapshot(), "toolhelp" => Toolhelp(), "next" => Next(), _ => 0 };
+                                for (var wait = sampler == "pss-slow" ? 50 : 1; wait > 0 && !Volatile.Read(ref over); wait--) Thread.Sleep(20);
+                            }
+                        }) { IsBackground = true, Priority = ThreadPriority.Highest };
                         thread.Start();
                         also.Add(thread);
                     }
@@ -659,6 +665,40 @@ sealed class Worker { public required string Name; public required Action Step; 
 
     private static Dictionary<uint, long>? s_blocks;
     private static long s_snapshots;
+
+    [DllImport("kernel32")] private static extern nint CreateToolhelp32Snapshot(uint flags, uint process);
+    [DllImport("kernel32")] private static extern int Thread32First(nint snapshot, uint* entry);
+    [DllImport("kernel32")] private static extern int Thread32Next(nint snapshot, uint* entry);
+    [DllImport("kernel32")] private static extern int CloseHandle(nint handle);
+    [DllImport("ntdll")] private static extern int NtGetNextThread(nint process, nint thread, uint access, uint attributes, uint flags, out nint next);
+
+    /// <summary>Another way to list the threads: the snapshot of the tool help functions, which holds the threads of every process.</summary>
+    private static int Toolhelp()
+    {
+        var snapshot = CreateToolhelp32Snapshot(4, 0); // TH32CS_SNAPTHREAD
+        if (snapshot == -1) return 0;
+        var entry = stackalloc uint[7]; // THREADENTRY32: size, usage, thread id, process id, ...
+        entry[0] = 28;
+        var threads = 0;
+        for (var more = Thread32First(snapshot, entry); more != 0; more = Thread32Next(snapshot, entry)) if (entry[3] == (uint)Environment.ProcessId) threads++;
+        CloseHandle(snapshot);
+        return threads;
+    }
+
+    /// <summary>Another way to list the threads: NtGetNextThread of ntdll.dll, from one thread of this process to the next (not documented by Microsoft).</summary>
+    private static int Next()
+    {
+        var threads = 0;
+        nint thread = 0;
+        while (NtGetNextThread(WindowsInterop.GetCurrentProcess(), thread, 0x0800, 0, 0, out var next) >= 0) // THREAD_QUERY_LIMITED_INFORMATION
+        {
+            if (thread != 0) CloseHandle(thread);
+            thread = next;
+            threads++;
+        }
+        if (thread != 0) CloseHandle(thread);
+        return threads;
+    }
 
     /// <summary>What the sampler does to list the threads: a snapshot of this process, walked and freed. Returns the threads seen.</summary>
     private static int Snapshot()
