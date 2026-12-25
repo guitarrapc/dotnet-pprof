@@ -234,7 +234,7 @@ The Windows sampler (`scripts/sampler-check.sh os`; twelve runs on GitHub runner
 | workload | runners | desktop PC |
 |---|---|---|
 | as many busy threads as cores, functions of 0.3 to 0.5 s | 0.93 to 1.04 | 0.93 to 1.03 (one run of ten: 0.82 to 1.26) |
-| 1.5 ms pieces between waits of 20 ms | 0.79 to 1.13 | 0.68 to 1.13 |
+| 1.5 ms pieces between waits of 20 ms | 0.75 to 1.13 | 0.68 to 1.13 |
 | the same with other threads busy | 0.83 to 1.05 | 0.90 to 1.06 |
 | a native call that blocks for 3 ms between work: the work | 0.92 to 1.07 | 0.96 to 1.08 |
 | two functions of 0.2 and 0.6 ms called in turn | 0.92 to 1.08 and 0.98 to 1.05 | 0.94 to 1.11 and 0.99 to 1.04 |
