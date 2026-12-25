@@ -505,13 +505,34 @@ static unsafe partial class Stress
                 .OrderByDescending(x => x.More * x.Size).Take(10).ToList();
             var text = new System.Text.StringBuilder($"blocks in use: {blocks}, {sizes.Sum(x => x.Key * (double)x.Value.Count) / 1048576:0.0} MB; grown most since the first time (size: count now, more than then, MB more): ");
             foreach (var g in grown) text.Append($"{g.Size}: {g.Count}, +{g.More}, {g.More * (double)g.Size / 1048576:0.00}; ");
-            // The block may be freed by now: read it as memory of the process that may be gone.
-            foreach (var g in grown.Take(4))
+            // What the blocks of the three sizes that grew most hold: of 10 blocks each, the 8 byte words that are not 0,
+            // as offset=value, and for a value that points into a module, its name and the offset there (a table of
+            // functions tells whose the block is). A block may be freed by now: it is read as memory that may be gone.
+            using var process = Process.GetCurrentProcess();
+            var modules = new List<(ulong From, ulong To, string Name)>();
+            foreach (ProcessModule m in process.Modules) modules.Add(((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName));
+            foreach (var g in grown.Take(3))
             {
-                var bytes = new byte[Math.Min(g.Size, 48u)];
-                fixed (byte* to = bytes)
-                    if (bytes.Length > 0 && ReadProcessMemory(GetCurrentProcess(), (void*)g.Example, to, (nuint)bytes.Length, out _) != 0)
-                        text.Append($"a block of {g.Size}: {Convert.ToHexString(bytes)}; ");
+                var shown = 0;
+                for (var i = blocks - 1; i >= 0 && shown < 10; i--)
+                {
+                    if (seen[i] != g.Size) continue;
+                    var words = new ulong[Math.Min(g.Size, 4096u) / 8];
+                    if (words.Length == 0) break;
+                    fixed (ulong* to = words)
+                        if (ReadProcessMemory(GetCurrentProcess(), (void*)at[i], to, (nuint)(words.Length * 8), out _) == 0) continue;
+                    shown++;
+                    text.Append($"\n  a block of {g.Size} at {at[i]:x}:");
+                    var listed = 0;
+                    for (var w = 0; w < words.Length && listed < 48; w++)
+                    {
+                        if (words[w] == 0) continue;
+                        listed++;
+                        var module = modules.FirstOrDefault(m => words[w] >= m.From && words[w] < m.To);
+                        text.Append(module.Name is null ? $" {w * 8}={words[w]:x}" : $" {w * 8}={module.Name}+{words[w] - module.From:x}");
+                    }
+                    text.Append($" ({words.Count(x => x != 0)} of {words.Length} words are not 0)");
+                }
             }
             return text.ToString();
         }
