@@ -384,6 +384,9 @@ static unsafe partial class Stress
         }
 
         // Does memory grow, and whose is it: the GC's, or native memory?
+        [DllImport("kernel32")] static extern uint GetProcessHeaps(uint count, nint* heaps);
+        [DllImport("kernel32")] static extern int HeapSummary(nint heap, uint flags, HeapSummaryData* summary);
+
         // What the private memory is, by the kind of its pages: code that was made at run time, the stacks and heaps
         // (the GC's among them), the changed pages of images, and what is mapped.
         static string Regions()
@@ -402,8 +405,26 @@ static unsafe partial class Stress
                 else if (info.Type == 0x1000000) { if ((info.Protect & 0xCC) == 0x04 || (info.Protect & 0xCC) == 0x40) image += info.Size; }
                 else mapped += info.Size;
             }
+            // The native heaps of the process: what is allocated in them, and what they have committed for it.
+            var heaps = "";
+            try
+            {
+                var handles = stackalloc nint[256];
+                var count = (int)Math.Min(GetProcessHeaps(256, handles), 256);
+                nuint allocated = 0, committed = 0, most = 0;
+                for (var i = 0; i < count; i++)
+                {
+                    var summary = new HeapSummaryData { Size = (uint)sizeof(HeapSummaryData) };
+                    if (HeapSummary(handles[i], 0, &summary) == 0) continue;
+                    allocated += summary.Allocated;
+                    committed += summary.Committed;
+                    most = Math.Max(most, summary.Committed);
+                }
+                heaps = $"; {count} native heaps: allocated {allocated / 1048576.0:0.0} MB, committed {committed / 1048576.0:0.0} MB (the largest {most / 1048576.0:0.0})";
+            }
+            catch (EntryPointNotFoundException) { }
             double mb = 1024 * 1024;
-            return $"pages: private code {code / mb:0.0} MB in {codeRegions}, private data {data / mb:0.0} MB in {dataRegions}, images written to {image / mb:0.0} MB, mapped {mapped / mb:0.0} MB, private reserved {reserved / mb:0} MB; " +
+            return heaps.TrimStart(';', ' ') + (heaps.Length > 0 ? "; " : "") + $"pages: private code {code / mb:0.0} MB in {codeRegions}, private data {data / mb:0.0} MB in {dataRegions}, images written to {image / mb:0.0} MB, mapped {mapped / mb:0.0} MB, private reserved {reserved / mb:0} MB; " +
                 $"{System.Runtime.JitInfo.GetCompiledMethodCount()} methods compiled, {System.Runtime.JitInfo.GetCompiledILBytes() / 1024} KB of IL, {AppDomain.CurrentDomain.GetAssemblies().Length} assemblies, {Process.GetCurrentProcess().Threads.Count} threads";
         }
 
@@ -792,3 +813,5 @@ static unsafe class Long
         return 3;
     }
 }
+
+struct HeapSummaryData { public uint Size; public nuint Allocated, Committed, Reserved, MaxReserve; }
