@@ -504,7 +504,9 @@ static unsafe partial class Stress
                 ref var size = ref CollectionsMarshal.GetValueRefOrAddDefault(sizes, seen[i], out _);
                 size = (size.Count + 1, at[i]);
             }
-            var first = s_blocks ??= sizes.ToDictionary(x => x.Key, x => x.Value.Count);
+            // The first time: against nothing, so the sizes that hold the most are listed.
+            var first = s_blocks ?? [];
+            s_blocks ??= sizes.ToDictionary(x => x.Key, x => x.Value.Count);
             var grown = sizes.Select(x => (Size: x.Key, x.Value.Count, More: x.Value.Count - first.GetValueOrDefault(x.Key), x.Value.Example))
                 .OrderByDescending(x => x.More * x.Size).Take(10).ToList();
             var text = new System.Text.StringBuilder($"blocks in use: {blocks}, {sizes.Sum(x => x.Key * (double)x.Value.Count) / 1048576:0.0} MB; grown most since the first time (size: count now, more than then, MB more): ");
