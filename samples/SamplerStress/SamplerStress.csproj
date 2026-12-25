@@ -8,6 +8,10 @@
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The walk of the native heaps at the end of "stress" (Windows): native/heap_walk.c, built by native/build.sh. -->
+    <None Include="native\dpp_heap_walk.dll" CopyToOutputDirectory="PreserveNewest" Link="dpp_heap_walk.dll" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\DotNetPprof\DotNetPprof.csproj" />
   </ItemGroup>
 </Project>

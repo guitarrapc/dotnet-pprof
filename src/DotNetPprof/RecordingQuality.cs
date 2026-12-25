@@ -34,7 +34,7 @@ public enum QualityIssueKind
     SamplerFallback,
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
-    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows arm64, a BenchmarkDotNet benchmark; the wall profile on macOS and Windows).
+    /// (<see cref="CpuSampler.Runtime"/>), because it is the default there (Windows), or because nothing else can (a BenchmarkDotNet benchmark; the wall profile on macOS and Windows).
     /// The share of a function is approximate where code runs for a few milliseconds or less at a time. With
     /// <see cref="QualityIssue.Degrades"/> the share of any function, the top entry included, can be far from the
     /// time it used: the CPU time that the OS counted for each thread could not be read for the recording, or it is a

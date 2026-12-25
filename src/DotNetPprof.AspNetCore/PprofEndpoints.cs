@@ -40,6 +40,12 @@ public sealed class PprofEndpointOptions
 
     /// <summary>The profiles served (all by default). The others are not mapped (404) and not on the index page.</summary>
     public PprofEndpointProfiles Profiles { get; set; } = PprofEndpointProfiles.All;
+
+    /// <summary>
+    /// Who takes the samples of <c>/debug/pprof/profile</c>, as <see cref="PprofOptions.CpuSampler"/> for <c>Pprof.Start</c>.
+    /// On Windows the sampler of dotnet-pprof's own runs only with <see cref="DotNetPprof.CpuSampler.Os"/>.
+    /// </summary>
+    public CpuSampler CpuSampler { get; set; } = CpuSampler.Auto;
 }
 
 public static class PprofEndpoints
@@ -71,6 +77,7 @@ public static class PprofEndpoints
             throw new ArgumentOutOfRangeException(nameof(configure), options.MaxDuration, $"MaxDuration must be between 1 s and {MaxSeconds} s.");
         var max = (int)options.MaxDuration.TotalSeconds;
         var on = options.Profiles;
+        var sampler = options.CpuSampler;
         int Default(int seconds) => Math.Min(seconds, max);
 
         var group = endpoints.MapGroup(prefix);
@@ -81,7 +88,7 @@ public static class PprofEndpoints
                     ? on.HasFlag(PprofEndpointProfiles.Wall)
                         ? Collect(ctx, ProfileKind.Wall, seconds ?? Default(30), max)
                         : Error(ctx, StatusCodes.Status404NotFound, "the wall profile is not served here (PprofEndpointOptions.Profiles)")
-                    : Collect(ctx, ProfileKind.Cpu, seconds ?? Default(30), max));
+                    : Collect(ctx, ProfileKind.Cpu, seconds ?? Default(30), max, sampler));
         if (on.HasFlag(PprofEndpointProfiles.Wall))
             group.MapGet("/wall", (HttpContext ctx, int? seconds) => Collect(ctx, ProfileKind.Wall, seconds ?? Default(30), max));
         if (on.HasFlag(PprofEndpointProfiles.Allocs))
@@ -96,7 +103,7 @@ public static class PprofEndpoints
         return group;
     }
 
-    private static async Task Collect(HttpContext ctx, ProfileKind kind, int seconds, int maxSeconds)
+    private static async Task Collect(HttpContext ctx, ProfileKind kind, int seconds, int maxSeconds, CpuSampler cpuSampler = CpuSampler.Auto)
     {
         if (seconds < 1 || seconds > maxSeconds)
         {
@@ -119,7 +126,7 @@ public static class PprofEndpoints
 
         ProfileBuilder? profile = null;
         Exception? error = null;
-        try { profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(seconds), ctx.RequestAborted); }
+        try { profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(seconds), cpuSampler, started: null, ctx.RequestAborted); }
         catch (Exception e) { error = e; }
 
         await gate.WaitAsync(CancellationToken.None);

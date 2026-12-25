@@ -14,6 +14,8 @@ using var profile = Pprof.Start(new()
     Mutex = "out/mutex.pb.gz",
     // JIT code has no file: save it, so pprof -disasm can show its instructions (Linux).
     CodeDirectory = "out/code",
+    // The Windows sampler runs only where it is asked for.
+    CpuSampler = args.Contains("--os-sampler") ? CpuSampler.Os : CpuSampler.Auto,
 });
 
 Console.WriteLine($"hash rounds: {Work.Hash(1500)}");

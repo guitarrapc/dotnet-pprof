@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Buffers.Binary;
 
 namespace DotNetPprof.Native.Sampling.Windows;
@@ -17,6 +18,7 @@ internal static class X64Code
     /// The epilog that begins at the start of <paramref name="code"/>, up to its return or its jump out, or null. A jump
     /// alone, with nothing freed before it, is not told from one inside the function: it is no epilog here.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static Frame? Epilog(ReadOnlySpan<byte> code)
     {
         var fromFrame = false;
@@ -44,10 +46,12 @@ internal static class X64Code
     }
 
     /// <summary>A push, or <c>sub rsp</c>: compilers make them at the beginning of a function only.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static bool BeginsFrame(ReadOnlySpan<byte> code) =>
         code is [(>= 0x50 and <= 0x57), ..] or [0x41, (>= 0x50 and <= 0x57), ..] or [0x48, 0x83 or 0x81, 0xEC, ..];
 
     /// <summary><c>jmp</c> through a register or memory.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static bool JumpsAway(ReadOnlySpan<byte> code)
     {
         var i = (code[0] & 0xF0) == 0x40 ? 1 : 0;
@@ -55,6 +59,7 @@ internal static class X64Code
     }
 
     /// <summary>The length of the instruction at the start of <paramref name="code"/>, 0 when it is none that a compiler makes, or is cut off.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static int Length(ReadOnlySpan<byte> code)
     {
         var i = 0;
@@ -117,8 +122,10 @@ internal static class X64Code
     }
 
     // The slices the caller gives are longer than any instruction, except at the end of the memory.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int Fits(int length) => length;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int Map(int map, byte op, ReadOnlySpan<byte> code, int at) => map switch
     {
         1 => op == 0x77 ? at : ModRm(code, at, HasByteAfter0F(op) ? 1 : 0),
@@ -127,8 +134,10 @@ internal static class X64Code
         _ => 0,
     };
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool HasByteAfter0F(byte op) => op is (>= 0x70 and <= 0x73) or 0xA4 or 0xAC or 0xBA or 0xC2 or (>= 0xC4 and <= 0xC6);
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int ModRm(ReadOnlySpan<byte> code, int at, int immediate)
     {
         if (at >= code.Length) return 0;
@@ -145,6 +154,7 @@ internal static class X64Code
     }
 
     /// <summary>True when the bytes before a return address, which are at the end of <paramref name="before"/>, can be a call.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static bool EndsWithCall(ReadOnlySpan<byte> before)
     {
         // call rel32; call [rip + x]; call register or memory with every form of address.

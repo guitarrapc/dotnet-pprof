@@ -44,6 +44,20 @@ public class X64CodeTests
         Assert.Equal(length, X64Code.Length([.. Convert.FromHexString(code), .. new byte[16]]));
 
     [Fact]
+    public void The_sampler_s_own_code_is_compiled_once_outside_the_tiers_of_the_runtime()
+    {
+        // Compiled a second time in the middle of a recording, it left an app that makes code all the time with a
+        // runtime whose table of code addresses grew without end (docs/native.md, How it works on Windows).
+        var missing = new[] { typeof(WindowsCpuSource), typeof(X64Unwinder), typeof(X64Code) }
+            .SelectMany(t => t.GetMembers(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly))
+            .OfType<System.Reflection.MethodBase>()
+            .Where(m => !m.IsAbstract && m.GetMethodBody() is not null && !m.IsSpecialName && !m.Name.Contains('<') && !m.IsDefined(typeof(CompilerGeneratedAttribute), false))
+            .Where(m => (m.MethodImplementationFlags & System.Reflection.MethodImplAttributes.AggressiveOptimization) == 0)
+            .Select(m => $"{m.DeclaringType!.Name}.{m.Name}").Distinct().ToList();
+        Assert.Empty(missing);
+    }
+
+    [Fact]
     public void An_epilog_says_how_the_frame_is_freed()
     {
         // add rsp, 40; pop rbx; pop rsi; pop r14; pop rbp; ret
@@ -249,15 +263,21 @@ public partial class WindowsSamplerTests
         // After a Sleep a thread goes on at a tick of the clock, where the sampler looks too.
         var threads = Enumerable.Range(0, 2).Select(_ => new Thread(() => { while (!Volatile.Read(ref stop)) { Thread.Sleep(2); Thread.SpinWait(30_000); } }) { IsBackground = true }).ToArray();
         foreach (var t in threads) t.Start();
-        using var source = new WindowsCpuSource(1_000_000);
-        source.Start();
-        source.OpenWindow(Stopwatch.GetTimestamp());
-        Thread.Sleep(4000);
-        source.CloseWindow(Stopwatch.GetTimestamp());
-        var set = source.Stop();
+        // Whether the looks fall on the first moments of such a thread depends on how the clock of the machine stands
+        // (one recording in eight on a runner had too few of them): up to three recordings.
+        QualityIssue? note = null;
+        for (var attempt = 0; attempt < 3 && note is null; attempt++)
+        {
+            using var source = new WindowsCpuSource(1_000_000);
+            source.Start();
+            source.OpenWindow(Stopwatch.GetTimestamp());
+            Thread.Sleep(4000);
+            source.CloseWindow(Stopwatch.GetTimestamp());
+            note = source.Stop().Notes.FirstOrDefault(n => n.Kind == QualityIssueKind.StartsAtClockTicks);
+        }
         Volatile.Write(ref stop, true);
         foreach (var t in threads) t.Join();
-        var note = Assert.Single(set.Notes, n => n.Kind == QualityIssueKind.StartsAtClockTicks);
+        Assert.NotNull(note);
         Assert.False(note.Degrades);
     }
 

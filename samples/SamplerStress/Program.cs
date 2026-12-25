@@ -14,7 +14,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress unwind             X64Unwinder against RtlVirtualUnwind, over the code of the loaded modules
 //   SamplerStress walk <seconds>     whole stacks of ordinary .NET work, against the tables that the runtime has for them:
 //                                    exit code 3 when more than 0.5 % have a wrong caller or 2 % stop too early
-//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, or "none", for comparison]
+//   SamplerStress stress <seconds> [period in ms, or "runtime": the runtime's sampler, or "none", "ring", "pss", "threads" or "memory", for comparison]
 //                                    every kind of work that takes locks in the runtime or the OS, while the sampler
 //                                    runs: exit code 2 when a worker made no progress for 10 s (macOS: 40 s)
 //   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
@@ -23,6 +23,13 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 //   SamplerStress none <seconds>     the same work without a sampler: what the runtime does on its own
 var mode = args.Length > 0 ? args[0] : "stress";
+// An exception that nobody handles ends the process here, with what it was: the runtime would write it to the event log of Windows.
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+{
+    Console.WriteLine($"UNHANDLED: {e.ExceptionObject}");
+    Console.Out.Flush();
+    Process.GetCurrentProcess().Kill();
+};
 var seconds = args.Length > 1 && int.TryParse(args[1], out var number) ? number : 30;
 return mode switch
 {
@@ -254,7 +261,158 @@ static class AsyncWork
 
 static unsafe partial class Stress
 {
-    private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; public uint Tid; }
+    private /// <summary>
+/// DPP_JIT_LOG=1: which methods the runtime compiles after the first 20 s, and in which tier, without the dynamic methods
+/// of the workload: what is compiled when the runtime begins to put code at new addresses? At most 1500 lines.
+/// </summary>
+sealed class CompiledLog : System.Diagnostics.Tracing.EventListener
+{
+    private readonly long _start = Stopwatch.GetTimestamp();
+    private int _lines;
+
+    protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+    {
+        // JIT (0x10) and Compilation (0x1000000000): MethodLoadVerbose, and the background work of tiered compilation.
+        if (source.Name == "Microsoft-Windows-DotNETRuntime") EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Verbose, (System.Diagnostics.Tracing.EventKeywords)0x1000000010);
+    }
+
+    protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+    {
+        var seconds = Stopwatch.GetElapsedTime(_start).TotalSeconds;
+        if (seconds < 20 || e.EventName is null || e.Payload is null || e.PayloadNames is null) return;
+        object? Field(string name) => e.PayloadNames.IndexOf(name) is var i and >= 0 ? e.Payload[i] : null;
+        string line;
+        if (e.EventName.StartsWith("MethodLoadVerbose", StringComparison.Ordinal))
+        {
+            var type = Field("MethodNamespace") as string ?? "";
+            if (type == "dynamicClass" || type.StartsWith("Stress", StringComparison.Ordinal)) return; // the workload's own
+            // Bits 7 to 9 of the flags: 1 not optimized, 2 optimized, 3 quick (tier 0), 4 tier 1, 5 tier 1 on-stack replacement.
+            var tier = Convert.ToUInt32(Field("MethodFlags") ?? 0u) >> 7 & 7;
+            line = $"tier {tier switch { 1 => "minopt", 2 => "optimized", 3 => "0", 4 => "1", 5 => "1-osr", _ => tier.ToString() }} {type}.{Field("MethodName")}";
+        }
+        else if (e.EventName.StartsWith("TieredCompilation", StringComparison.Ordinal))
+            line = $"{e.EventName} {string.Join(' ', e.PayloadNames.Zip(e.Payload, (n, v) => $"{n}={v}"))}";
+        else return;
+        if (Interlocked.Increment(ref _lines) <= 1500) Console.WriteLine($"compiled at {seconds:0.0} s: {line}");
+    }
+}
+
+/// <summary>Stops threads and lets them go on, from native code (native/heap_walk.c), as the sampler does and nothing else.</summary>
+static unsafe class Suspender
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Native { public nint* Threads; public ulong* Cycles; public uint Count, Period, What; public volatile uint Stop, Done; public ulong Stopped; public nint LockLoader, UnlockLoader; }
+    [DllImport("dpp_heap_walk")] private static extern int dpp_suspend(Native* suspender);
+    private static Native* s_native;
+    private static nint[]? s_handles;
+    private static ulong s_stopped;
+    private static int s_times;
+    public static string Told => s_times == 0 ? "" : $", {s_stopped} stops of {s_handles!.Length} threads in {s_times} stretches";
+
+    public static void Begin(List<Worker> workers, int what)
+    {
+        if (s_handles is null)
+        {
+            // The threads that there are now, once: the workers, and what the runtime and the thread pool have.
+            var only = Environment.GetEnvironmentVariable("DPP_SUSPEND_ONLY");
+            var own = WindowsInterop.GetCurrentThreadId();
+            var kinds = workers.Where(w => w.Tid != 0).ToDictionary(w => w.Tid, w => w.Name);
+            var ids = new List<uint>();
+            using var process = Process.GetCurrentProcess();
+            foreach (ProcessThread t in process.Threads)
+            {
+                var id = (uint)t.Id;
+                var kind = kinds.GetValueOrDefault(id, "runtime");
+                if (id != own && (string.IsNullOrEmpty(only) || only == kind)) ids.Add(id);
+                t.Dispose();
+            }
+            s_handles = ids.Select(id => WindowsInterop.OpenThread(WindowsInterop.ThreadSuspendResume | WindowsInterop.ThreadGetContext | WindowsInterop.ThreadQueryLimitedInformation, 0, id)).Where(h => h != 0).ToArray();
+            Console.WriteLine($"threads are stopped ({what}: 1 only that, 2 with their registers read, 3 and under the loader lock): {s_handles.Length} threads{(string.IsNullOrEmpty(only) ? "" : " of " + only)}");
+        }
+        var ntdll = NativeLibrary.Load("ntdll.dll");
+        s_native = (Native*)NativeMemory.AllocZeroed((nuint)sizeof(Native));
+        s_native->Threads = (nint*)NativeMemory.AllocZeroed((nuint)s_handles.Length, 8);
+        s_native->Cycles = (ulong*)NativeMemory.AllocZeroed((nuint)s_handles.Length, 8);
+        for (var i = 0; i < s_handles.Length; i++) s_native->Threads[i] = s_handles[i];
+        s_native->Count = (uint)s_handles.Length;
+        s_native->Period = uint.TryParse(Environment.GetEnvironmentVariable("DPP_SUSPEND_PERIOD"), out var period) && period > 0 ? period : 5;
+        s_native->What = (uint)what;
+        s_native->LockLoader = NativeLibrary.GetExport(ntdll, "LdrLockLoaderLock");
+        s_native->UnlockLoader = NativeLibrary.GetExport(ntdll, "LdrUnlockLoaderLock");
+        if (dpp_suspend(s_native) == 0) { s_native->Done = 1; Console.WriteLine("threads are not stopped: the thread for it did not start"); }
+    }
+
+    public static void End()
+    {
+        if (s_native == null) return;
+        s_native->Stop = 1;
+        while (s_native->Done == 0) Thread.Sleep(1);
+        s_stopped += s_native->Stopped;
+        s_times++;
+        NativeMemory.Free(s_native->Threads);
+        NativeMemory.Free(s_native->Cycles);
+        NativeMemory.Free(s_native);
+        s_native = null;
+    }
+}
+
+/// <summary>
+/// Who allocates the blocks of one size (DPP_TRACE_SIZE, in bytes) in the native heaps: every module's import of
+/// RtlAllocateHeap is led through native/heap_walk.c, which keeps the callers. Only for looking into a leak.
+/// </summary>
+static unsafe class AllocationTrace
+{
+    public static uint Size;
+    private static nint* s_table;
+    [DllImport("dpp_heap_walk")] private static extern nint* dpp_trace(nint allocate, ulong size);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] private static extern nint GetModuleHandleW(string name);
+    [DllImport("kernel32", CharSet = CharSet.Ansi, BestFitMapping = false)] private static extern nint GetProcAddress(nint module, string name);
+    [DllImport("kernel32")] private static extern int VirtualProtect(void* address, nuint size, uint protection, out uint before);
+
+    public static void Begin()
+    {
+        if (!OperatingSystem.IsWindows() || !uint.TryParse(Environment.GetEnvironmentVariable("DPP_TRACE_SIZE"), out var size) || size == 0) return;
+        var walk = NativeLibrary.Load("dpp_heap_walk", typeof(AllocationTrace).Assembly, null);
+        var to = NativeLibrary.GetExport(walk, "dpp_allocate");
+        var allocate = GetProcAddress(GetModuleHandleW("ntdll.dll"), "RtlAllocateHeap");
+        if (allocate == 0) return;
+        s_table = dpp_trace(allocate, size);
+        var written = 0;
+        using var process = Process.GetCurrentProcess();
+        foreach (ProcessModule module in process.Modules)
+        {
+            var from = (byte*)module.BaseAddress;
+            if ((nint)from == walk || module.ModuleName.Equals("ntdll.dll", StringComparison.OrdinalIgnoreCase)) continue;
+            var pe = from + *(int*)(from + 0x3C);
+            if (*(ushort*)(pe + 24) != 0x20B) continue; // PE32+
+            var imports = *(uint*)(pe + 24 + 120);
+            if (imports == 0) continue;
+            // An import descriptor: 20 bytes, the name at 12, the table of addresses at 16; the last one is empty.
+            for (var d = from + imports; *(uint*)(d + 12) != 0; d += 20)
+                for (var slot = (nint*)(from + *(uint*)(d + 16)); *slot != 0; slot++)
+                {
+                    if (*slot != allocate || VirtualProtect(slot, 8, 4, out var before) == 0) continue;
+                    *slot = to;
+                    VirtualProtect(slot, 8, before, out _);
+                    written++;
+                }
+        }
+        Size = size;
+        Console.WriteLine($"allocations of {size} bytes are traced: {written} imports of RtlAllocateHeap lead through the trace");
+    }
+
+    /// <summary>The return addresses kept for the block, innermost first; null when another block took its place in the table.</summary>
+    public static ulong[]? Callers(ulong block)
+    {
+        var entry = s_table + (nint)((block >> 4) * 0x9E3779B97F4A7C15ul >> (64 - 17)) * 12;
+        if ((ulong)entry[0] != block) return null;
+        var callers = new List<ulong>();
+        for (var i = 1; i < 12 && entry[i] != 0; i++) callers.Add((ulong)entry[i]);
+        return callers.ToArray();
+    }
+}
+
+sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; public uint Tid; }
 
     // A worker without a step for 10 s: does it stand still because something left it suspended, and does it go on later?
     private static void Diagnose(List<Worker> workers, string sampler)
@@ -282,8 +440,13 @@ static unsafe partial class Stress
 
     public static int Run(int seconds, bool native, string sampler = "1")
     {
+        AllocationTrace.Begin();
+        using var compiled = Environment.GetEnvironmentVariable("DPP_JIT_LOG") == "1" ? new CompiledLog() : null;
         var workers = new List<Worker>();
-        void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
+        // DPP_WORKERS_WITHOUT: kinds of workers that are left out, as "jit,assembly" for an app that makes no code at run time.
+        var left = (Environment.GetEnvironmentVariable("DPP_WORKERS_WITHOUT") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (left.Length > 0) Console.WriteLine($"without the workers: {string.Join(' ', left)}");
+        void Add(string name, int count, Action step) { for (var i = 0; i < count && !left.Contains(name); i++) workers.Add(new Worker { Name = name, Step = step }); }
         var cores = Environment.ProcessorCount;
         Add("allocate", cores, Allocate);
         Add("gc0", 1, () => GC.Collect(0));
@@ -345,9 +508,47 @@ static unsafe partial class Stress
             else if (native)
             {
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
-                if (sampler == "none")
+                if (sampler is "none" or "ring" or "pss" or "pss-slow" or "toolhelp" or "next" or "threads" or "memory" or "arrays" or "late" or "suspend1" or "suspend2" or "suspend3")
                 {
+                    // No sampler, but one of the things that it does besides stopping threads, for the same stretch:
+                    // "ring": 16 MB of memory that come and go, as its buffer does (thought to move where the runtime puts its code: it does not);
+                    // "pss": a snapshot of the threads of the process every 20 ms, from a thread of the highest priority
+                    // ("pss-slow": every second; "toolhelp", "next": every 20 ms, with other ways to list the threads);
+                    // "threads": three threads of the highest priority that begin and end;
+                    // "memory": its table of threads, 8192 slots of 48 bytes, from the native heap;
+                    // "suspend1": threads that have run are stopped and let go on, by a native thread, every DPP_SUSPEND_PERIOD
+                    // ms (5); "suspend2": with GetThreadContext in between; "suspend3": and under the loader lock, as the
+                    // sampler does. DPP_SUSPEND_ONLY: only the workers of that kind, or "runtime": only threads that are no workers.
+                    var windows = OperatingSystem.IsWindows();
+                    if (sampler.StartsWith("suspend") && windows) Suspender.Begin(workers, sampler[^1] - '0');
+                    var ring = sampler == "ring" && windows ? WindowsInterop.VirtualAlloc(null, 16 << 20, WindowsInterop.MemReserve | WindowsInterop.MemCommit, WindowsInterop.PageReadWrite) : null;
+                    var slots = sampler == "memory" ? NativeMemory.AllocZeroed(8192, 48) : null;
+                    // "arrays": a byte[] of the size of the table of functions of every module, as the sampler has for the
+                    // modules that it finds in stacks, anew with every recording.
+                    var arrays = sampler == "arrays" && windows ? Tables() : null;
+                    // "late": code of the class library that has not run before runs from the 20th stretch on, often
+                    // enough to be compiled a second time: what the walk of the stacks is to the runtime, without a sampler.
+                    if (sampler == "late" && recordings >= 20) for (var i = 0; i < 40; i++) s_late += Late(recordings * 40 + i);
+                    var over = false;
+                    var also = new List<Thread>();
+                    for (var i = 0; i < (sampler == "threads" ? 3 : sampler is "pss" or "pss-slow" or "toolhelp" or "next" && windows ? 1 : 0); i++)
+                    {
+                        var thread = new Thread(() => { while (!Volatile.Read(ref over))
+                            {
+                                s_snapshots += sampler switch { "pss" or "pss-slow" => Snapshot(), "toolhelp" => Toolhelp(), "next" => Next(), _ => 0 };
+                                for (var wait = sampler == "pss-slow" ? 50 : 1; wait > 0 && !Volatile.Read(ref over); wait--) Thread.Sleep(20);
+                            }
+                        }) { IsBackground = true, Priority = ThreadPriority.Highest };
+                        thread.Start();
+                        also.Add(thread);
+                    }
                     if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
+                    Volatile.Write(ref over, true);
+                    foreach (var thread in also) thread.Join();
+                    if (ring != null) WindowsInterop.VirtualFree(ring, 0, WindowsInterop.MemRelease);
+                    NativeMemory.Free(slots);
+                    GC.KeepAlive(arrays);
+                    Suspender.End();
                     frozen = Check(workers);
                     if (frozen != "") Diagnose(workers, sampler);
                     recordings++;
@@ -402,8 +603,19 @@ static unsafe partial class Stress
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         // A thread that the sampler holds for long is the harm that this run looks for (0.7 s before the watching thread).
         if (heldMost > 100_000_000) { Console.WriteLine($"HELD: the sampler stopped a thread for {heldMost / 1e6:0} ms"); return 2; }
-        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers; the longest time that one stood still: {s_longest.Seconds:0.0} s ({s_longest.Name})" +
-            (OperatingSystem.IsMacOS() && sampler != "none" ? $"; the sampler stopped a thread for {heldMost / 1e3:0} us at most, {rescued} resumed by the watcher" : ""));
+        Console.WriteLine($"at the end: {Memory()}");
+        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers{(s_snapshots > 0 ? $", {s_snapshots} threads listed in snapshots" : "")}{Suspender.Told}{(s_late != 0 ? $", late code ran ({s_late})" : "")}{(s_tableBytes > 0 ? $", arrays of {s_tableBytes / 1024} KB in each stretch" : "")}" +
+            (OperatingSystem.IsMacOS() && sampler != "none" ? $"; the longest time that a worker stood still: {s_longest.Seconds:0.0} s ({s_longest.Name}); the sampler stopped a thread for {heldMost / 1e3:0} us at most, {rescued} resumed by the watcher" : ""));
+        // A look at what is in the native heaps, after the verdict. The walk and the end of a process that stands still
+        // are native code (native/heap_walk.c says why): the exit code 3 means that the process was ended.
+        if (!OperatingSystem.IsWindows()) return 0;
+        Console.WriteLine("blocks: walking the native heaps; if nothing follows, the process stood still and was ended with the exit code 3");
+        Console.Out.Flush();
+        if (dpp_end_after(120_000, 3) == 0) { Console.WriteLine("blocks: not walked, the thread that ends the process did not start"); return 0; }
+        Console.WriteLine($"at the end: {Blocks()}");
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); GC.WaitForPendingFinalizers();
+        Console.WriteLine($"after two full GCs with their finalizers: {Memory()}");
+        Console.WriteLine($"after two full GCs with their finalizers: {Blocks()}");
         return 0;
 
         void Print()
@@ -416,14 +628,299 @@ static unsafe partial class Stress
         }
 
         // Does memory grow, and whose is it: the GC's, or native memory?
+        [DllImport("kernel32")] static extern uint GetProcessHeaps(uint count, nint* heaps);
+        [DllImport("kernel32")] static extern int HeapSummary(nint heap, uint flags, HeapSummaryData* summary);
+
+        // What the private memory is, by the kind of its pages: code that was made at run time, the stacks and heaps
+        // (the GC's among them), the changed pages of images, and what is mapped.
+        static string Regions()
+        {
+            if (!OperatingSystem.IsWindows()) return "";
+            double code = 0, data = 0, image = 0, mapped = 0, reserved = 0;
+            int codeRegions = 0, dataRegions = 0;
+            var now32 = new HashSet<ulong>();
+            MemoryInformation info;
+            for (ulong at = 0x10000; WindowsInterop.VirtualQuery((void*)at, &info, (nuint)sizeof(MemoryInformation)) != 0; at = info.Base + info.Size)
+            {
+                if (info.State == 0x2000 && info.Type == 0x20000) reserved += info.Size;
+                if (info.State != 0x1000) continue;
+                var executable = (info.Protect & 0xF0) != 0;
+                // Where code is: the runtime keeps a table by address for it, with a node of 2048 bytes for every
+                // 32 MB, 8 GB and 2 TB of addresses that ever held code, and never frees one.
+                if (executable && info.Type != 0x1000000)
+                    for (var a = info.Base; a < info.Base + info.Size; a += 1 << 17) { now32.Add(a >> 25); s_code32.Add(a >> 25); s_code8.Add(a >> 33); s_code2.Add(a >> 41); }
+                if (info.Type == 0x20000 && executable) { code += info.Size; codeRegions++; }
+                else if (info.Type == 0x20000) { data += info.Size; dataRegions++; }
+                else if (info.Type == 0x1000000) { if ((info.Protect & 0xCC) == 0x04 || (info.Protect & 0xCC) == 0x40) image += info.Size; }
+                else mapped += info.Size;
+            }
+            // The native heaps of the process: what is allocated in them, and what they have committed for it.
+            var heaps = "";
+            try
+            {
+                var handles = stackalloc nint[256];
+                var count = (int)Math.Min(GetProcessHeaps(256, handles), 256);
+                nuint allocated = 0, committed = 0, most = 0;
+                for (var i = 0; i < count; i++)
+                {
+                    var summary = new HeapSummaryData { Size = (uint)sizeof(HeapSummaryData) };
+                    if (HeapSummary(handles[i], 0, &summary) == 0) continue;
+                    allocated += summary.Allocated;
+                    committed += summary.Committed;
+                    most = Math.Max(most, summary.Committed);
+                }
+                heaps = $"; {count} native heaps: allocated {allocated / 1048576.0:0.0} MB, committed {committed / 1048576.0:0.0} MB (the largest {most / 1048576.0:0.0})";
+            }
+            catch (EntryPointNotFoundException) { }
+            double mb = 1024 * 1024;
+            heaps += $"; code outside of images is in {now32.Count} areas of 32 MB now, seen so far in {s_code32.Count} of 32 MB, {s_code8.Count} of 8 GB, {s_code2.Count} of 2 TB";
+            return heaps.TrimStart(';', ' ') + (heaps.Length > 0 ? "; " : "") + $"pages: private code {code / mb:0.0} MB in {codeRegions}, private data {data / mb:0.0} MB in {dataRegions}, images written to {image / mb:0.0} MB, mapped {mapped / mb:0.0} MB, private reserved {reserved / mb:0} MB; " +
+                $"{System.Runtime.JitInfo.GetCompiledMethodCount()} methods compiled, {System.Runtime.JitInfo.GetCompiledILBytes() / 1024} KB of IL, {AppDomain.CurrentDomain.GetAssemblies().Length} assemblies, {Process.GetCurrentProcess().Threads.Count} threads";
+        }
+
+        // Where the private memory is, by the allocation that it is in: the reservations of the GC (some hundred GB,
+        // of which it commits what it uses), the stacks of the threads (an allocation with a guard page), and the rest
+        // (the native heaps, and what the runtime and others allocate directly). Of the rest, those that grew most
+        // since the first line.
+        static string Places()
+        {
+            if (!OperatingSystem.IsWindows()) return "";
+            var all = new Dictionary<ulong, (double Committed, double Size, bool Guard)>();
+            MemoryInformation info;
+            for (ulong at = 0x10000; WindowsInterop.VirtualQuery((void*)at, &info, (nuint)sizeof(MemoryInformation)) != 0; at = info.Base + info.Size)
+            {
+                if (info.State == 0x10000 || info.Type != 0x20000) continue;
+                all.TryGetValue(info.AllocationBase, out var a);
+                all[info.AllocationBase] = (a.Committed + (info.State == 0x1000 ? info.Size : 0), a.Size + info.Size, a.Guard || (info.State == 0x1000 && (info.Protect & 0x100) != 0));
+            }
+            var heaps = new HashSet<ulong>();
+            var handles = stackalloc nint[256];
+            for (int i = 0, count = (int)Math.Min(GetProcessHeaps(256, handles), 256); i < count; i++) heaps.Add((ulong)handles[i]);
+            const double Mb = 1024 * 1024, Large = 1024 * Mb;
+            var gc = all.Where(a => a.Value.Size >= Large).ToList();
+            var stacks = all.Where(a => a.Value.Size < Large && a.Value.Guard).ToList();
+            var rest = all.Where(a => a.Value.Size < Large && !a.Value.Guard).ToDictionary(a => a.Key, a => a.Value);
+            var first = s_first ??= rest.ToDictionary(a => a.Key, a => a.Value.Committed);
+            var added = rest.Where(a => !first.ContainsKey(a.Key)).ToList();
+            var grown = rest.Select(a => (a.Key, a.Value, Before: first.GetValueOrDefault(a.Key))).OrderByDescending(a => a.Value.Committed - a.Before).Take(6)
+                .Select(a => $"{a.Key:x}{(heaps.Contains(a.Key) ? " (a heap)" : "")} of {a.Value.Size / Mb:0.0} MB: {a.Before / Mb:0.0} to {a.Value.Committed / Mb:0.0}");
+            var gone = first.Where(a => !rest.ContainsKey(a.Key)).Sum(a => a.Value);
+            var methods = (long)System.Runtime.JitInfo.GetCompiledMethodCount();
+            var now = Environment.TickCount64;
+            var rate = s_methodsAt == 0 ? 0 : (methods - s_methods) * 1000.0 / Math.Max(1, now - s_methodsAt);
+            (s_methods, s_methodsAt) = (methods, now);
+            return $"places: {gc.Count} reservations of 1 GB or more (the GC's) with {gc.Sum(a => a.Value.Committed) / Mb:0.0} MB committed ({string.Join(", ", gc.Select(a => $"{a.Value.Size / Large:0} GB: {a.Value.Committed / Mb:0.0}"))}); " +
+                $"{stacks.Count} stacks with {stacks.Sum(a => a.Value.Committed) / Mb:0.0} MB committed; {rest.Count} other allocations with {rest.Sum(a => a.Value.Committed) / Mb:0.0} MB committed, " +
+                $"{added.Count} of them new since the first line with {added.Sum(a => a.Value.Committed) / Mb:0.0} MB (the largest {(added.Count > 0 ? added.Max(a => a.Value.Committed) : 0) / Mb:0.0}), and {gone / Mb:0.0} MB of the first line's are gone; " +
+                $"grown most: {string.Join("; ", grown)}; {rate:0} methods compiled a second since the last line; " +
+                $"{GC.GetGCMemoryInfo().FinalizationPendingCount} objects wait for their finalizer; threads that are suspended: {Suspended()}";
+        }
+
+        [DllImport("dpp_heap_walk")] static extern uint dpp_heap_walk(uint* sizes, ulong* addresses, uint capacity);
+        [DllImport("dpp_heap_walk")] static extern int dpp_end_after(uint milliseconds, uint code);
+
+        // What is allocated in the native heaps, by the size of the blocks, and against the first time this was asked:
+        // blocks that are never freed show as a size whose count goes up. Some bytes of one such block say what it is.
+        static string Blocks()
+        {
+            if (!OperatingSystem.IsWindows()) return "";
+            const int Most = 8_000_000;
+            var seen = new uint[Most];
+            var at = new ulong[Most];
+            int blocks;
+            fixed (uint* sizesTo = seen)
+            fixed (ulong* atTo = at)
+                blocks = (int)Math.Min(dpp_heap_walk(sizesTo, atTo, Most), Most);
+            var sizes = new Dictionary<uint, (long Count, ulong Example)>();
+            for (var i = 0; i < blocks; i++)
+            {
+                ref var size = ref CollectionsMarshal.GetValueRefOrAddDefault(sizes, seen[i], out _);
+                size = (size.Count + 1, at[i]);
+            }
+            // The first time: against nothing, so the sizes that hold the most are listed.
+            var first = s_blocks ?? [];
+            s_blocks ??= sizes.ToDictionary(x => x.Key, x => x.Value.Count);
+            var grown = sizes.Select(x => (Size: x.Key, x.Value.Count, More: x.Value.Count - first.GetValueOrDefault(x.Key), x.Value.Example))
+                .OrderByDescending(x => x.More * x.Size).Take(10).ToList();
+            var text = new System.Text.StringBuilder($"blocks in use: {blocks}, {sizes.Sum(x => x.Key * (double)x.Value.Count) / 1048576:0.0} MB; grown most since the first time (size: count now, more than then, MB more): ");
+            foreach (var g in grown) text.Append($"{g.Size}: {g.Count}, +{g.More}, {g.More * (double)g.Size / 1048576:0.00}; ");
+            // What the blocks of the three sizes that grew most hold: of 10 blocks each, the 8 byte words that are not 0,
+            // as offset=value, and for a value that points into a module, its name and the offset there (a table of
+            // functions tells whose the block is). A block may be freed by now: it is read as memory that may be gone.
+            using var process = Process.GetCurrentProcess();
+            var modules = new List<(ulong From, ulong To, string Name)>();
+            foreach (ProcessModule m in process.Modules) modules.Add(((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName));
+            if (AllocationTrace.Size != 0)
+            {
+                // Who allocated the blocks of the traced size that are still there, by the callers they share.
+                var stacks = new Dictionary<string, int>();
+                var unknown = 0;
+                for (var i = 0; i < blocks; i++)
+                {
+                    if (seen[i] != AllocationTrace.Size) continue;
+                    if (AllocationTrace.Callers(at[i]) is not { } callers) { unknown++; continue; }
+                    var stack = string.Join(" < ", callers.Select(c => modules.FirstOrDefault(m => c >= m.From && c < m.To) is { Name: { } name } m ? $"{name}+{c - m.From:x}" : $"{c:x}"));
+                    stacks[stack] = stacks.GetValueOrDefault(stack) + 1;
+                }
+                text.Append($"\n  blocks of {AllocationTrace.Size} by who allocated them ({unknown} are not in the table):");
+                foreach (var (stack, count) in stacks.OrderByDescending(x => x.Value).Take(12)) text.Append($"\n  {count} from {stack}");
+            }
+            foreach (var g in grown.Take(3))
+            {
+                var shown = 0;
+                for (var i = blocks - 1; i >= 0 && shown < 10; i--)
+                {
+                    if (seen[i] != g.Size) continue;
+                    var words = new ulong[Math.Min(g.Size, 4096u) / 8];
+                    if (words.Length == 0) break;
+                    fixed (ulong* to = words)
+                        if (ReadProcessMemory(GetCurrentProcess(), (void*)at[i], to, (nuint)(words.Length * 8), out _) == 0) continue;
+                    shown++;
+                    text.Append($"\n  a block of {g.Size} at {at[i]:x}:");
+                    var listed = 0;
+                    for (var w = 0; w < words.Length && listed < 48; w++)
+                    {
+                        if (words[w] == 0) continue;
+                        listed++;
+                        var module = modules.FirstOrDefault(m => words[w] >= m.From && words[w] < m.To);
+                        text.Append(module.Name is null ? $" {w * 8}={words[w]:x}" : $" {w * 8}={module.Name}+{words[w] - module.From:x}");
+                    }
+                    text.Append($" ({words.Count(x => x != 0)} of {words.Length} words are not 0)");
+                }
+            }
+            return text.ToString();
+        }
+
+        // A thread that someone suspended and did not resume waits with this reason, for as long as it lasts.
+        static string Suspended()
+        {
+            using var process = Process.GetCurrentProcess();
+            var ids = new List<int>();
+            foreach (ProcessThread t in process.Threads)
+            {
+                try { if (t.ThreadState == System.Diagnostics.ThreadState.Wait && t.WaitReason == ThreadWaitReason.Suspended) ids.Add(t.Id); } catch (InvalidOperationException) { }
+                t.Dispose();
+            }
+            return ids.Count == 0 ? "none" : string.Join(" ", ids);
+        }
+
         static string Memory()
         {
             using var process = Process.GetCurrentProcess();
             var gc = GC.GetGCMemoryInfo();
             double mb = 1024 * 1024;
-            return $"memory after {Environment.TickCount64 / 1000 % 100000} s: private {process.PrivateMemorySize64 / mb:0.0} MB, of the GC {gc.TotalCommittedBytes / mb:0.0} MB (in use {GC.GetTotalMemory(false) / mb:0.0}), other {(process.PrivateMemorySize64 - gc.TotalCommittedBytes) / mb:0.0} MB, handles {process.HandleCount}";
+            return $"memory after {Environment.TickCount64 / 1000 % 100000} s: private {process.PrivateMemorySize64 / mb:0.0} MB, of the GC {gc.TotalCommittedBytes / mb:0.0} MB (in use {GC.GetTotalMemory(false) / mb:0.0}), other {(process.PrivateMemorySize64 - gc.TotalCommittedBytes) / mb:0.0} MB, handles {process.HandleCount}; {Regions()}; {Places()}";
         }
     }
+
+    private static Dictionary<uint, long>? s_blocks;
+    private static long s_snapshots;
+
+    [DllImport("kernel32")] private static extern nint CreateToolhelp32Snapshot(uint flags, uint process);
+    [DllImport("kernel32")] private static extern int Thread32First(nint snapshot, uint* entry);
+    [DllImport("kernel32")] private static extern int Thread32Next(nint snapshot, uint* entry);
+    [DllImport("kernel32")] private static extern int CloseHandle(nint handle);
+    [DllImport("ntdll")] private static extern int NtGetNextThread(nint process, nint thread, uint access, uint attributes, uint flags, out nint next);
+
+    private static long s_tableBytes, s_late;
+
+    /// <summary>Ordinary code of the class library, none of which makes code at run time (no compiled Regex, no serializer, no expression tree).</summary>
+    private static long Late(int i)
+    {
+        long sum = 0;
+        var words = Enumerable.Range(i, 50).Select(x => (x * 2654435761u).ToString("x8", System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        sum += words.OrderByDescending(w => w, StringComparer.Ordinal).GroupBy(w => w[0]).Select(g => g.Count()).Where(c => c > 1).Sum();
+        sum += new System.Text.RegularExpressions.Regex(@"([0-9]+)[a-f]{2,}(?<tail>\d*)$").Matches(string.Join(' ', words)).Count;
+        sum += (long)(System.Numerics.BigInteger.ModPow(i + 12345, 65537, System.Numerics.BigInteger.Pow(2, 127) - 1) % 1000);
+        var xml = new System.Xml.Linq.XElement("r", words.Take(10).Select(w => new System.Xml.Linq.XElement("w", new System.Xml.Linq.XAttribute("v", w))));
+        sum += System.Xml.Linq.XElement.Parse(xml.ToString()).Descendants("w").Count();
+        sum += new Uri($"https://example.com:8443/a/{i}/b?x={words[0]}#f").Segments.Length + System.Net.IPAddress.Parse($"10.{i % 250}.2.3").GetAddressBytes()[1];
+        sum += DateTime.Parse("2026-12-25T10:20:30Z", System.Globalization.CultureInfo.InvariantCulture).AddDays(i).ToString("R", System.Globalization.CultureInfo.GetCultureInfo("fr-FR")).Length;
+        sum += (long)(decimal.Round(1234.5678m * i / 7m, 3) % 10) + string.Format(System.Globalization.CultureInfo.GetCultureInfo("de-DE"), "{0:N2} {1:P1} {2:E3}", i * 1.5, 0.123, 1e9).Length;
+        using (var buffer = new MemoryStream())
+        {
+            using (var deflate = new System.IO.Compression.DeflateStream(buffer, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true)) deflate.Write(System.Text.Encoding.UTF8.GetBytes(string.Concat(words)));
+            sum += buffer.Length;
+        }
+        var set = System.Collections.Immutable.ImmutableSortedDictionary.CreateRange(words.Distinct().Select((w, n) => KeyValuePair.Create(w, n)));
+        sum += set.Remove(words[0]).Count + new System.Collections.Concurrent.ConcurrentDictionary<string, int>(set).Count + string.Join(',', new SortedSet<string>(words).Reverse()).Normalize(System.Text.NormalizationForm.FormKD).Length;
+        return sum;
+    }
+
+    /// <summary>An array of the size of the table of functions (the exception directory) of every module of the process.</summary>
+    private static List<byte[]> Tables()
+    {
+        // The sizes are read once (the list of the modules can fail while modules come and go, and is work of its own).
+        if (s_tableSizes is null)
+        {
+            var sizes = new List<int>();
+            try
+            {
+                using var process = Process.GetCurrentProcess();
+                foreach (ProcessModule module in process.Modules)
+                {
+                    var from = (byte*)module.BaseAddress;
+                    var pe = from + *(int*)(from + 0x3C);
+                    var bytes = *(ushort*)(pe + 24) == 0x20B ? *(uint*)(pe + 24 + 112 + 3 * 8 + 4) : 0;
+                    if (bytes is > 0 and < 64 << 20) sizes.Add((int)bytes);
+                }
+            }
+            catch (System.ComponentModel.Win32Exception) { return []; } // the next stretch tries again
+            s_tableSizes = sizes;
+            s_tableBytes = sizes.Sum(x => (long)x);
+        }
+        return s_tableSizes.Select(size => new byte[size]).ToList();
+    }
+    private static List<int>? s_tableSizes;
+
+    /// <summary>Another way to list the threads: the snapshot of the tool help functions, which holds the threads of every process.</summary>
+    private static int Toolhelp()
+    {
+        var snapshot = CreateToolhelp32Snapshot(4, 0); // TH32CS_SNAPTHREAD
+        if (snapshot == -1) return 0;
+        var entry = stackalloc uint[7]; // THREADENTRY32: size, usage, thread id, process id, ...
+        entry[0] = 28;
+        var threads = 0;
+        for (var more = Thread32First(snapshot, entry); more != 0; more = Thread32Next(snapshot, entry)) if (entry[3] == (uint)Environment.ProcessId) threads++;
+        CloseHandle(snapshot);
+        return threads;
+    }
+
+    /// <summary>Another way to list the threads: NtGetNextThread of ntdll.dll, from one thread of this process to the next (not documented by Microsoft).</summary>
+    private static int Next()
+    {
+        var threads = 0;
+        nint thread = 0;
+        while (NtGetNextThread(WindowsInterop.GetCurrentProcess(), thread, 0x0800, 0, 0, out var next) >= 0) // THREAD_QUERY_LIMITED_INFORMATION
+        {
+            if (thread != 0) CloseHandle(thread);
+            thread = next;
+            threads++;
+        }
+        if (thread != 0) CloseHandle(thread);
+        return threads;
+    }
+
+    /// <summary>What the sampler does to list the threads: a snapshot of this process, walked and freed. Returns the threads seen.</summary>
+    private static int Snapshot()
+    {
+        using var process = Process.GetCurrentProcess();
+        if (WindowsInterop.PssCaptureSnapshot(process.Handle, WindowsInterop.PssCaptureThreads, 0, out var snapshot) != 0) return 0;
+        var threads = 0;
+        if (WindowsInterop.PssWalkMarkerCreate(0, out var marker) == 0)
+        {
+            var entry = stackalloc byte[WindowsInterop.PssThreadEntrySize];
+            while (WindowsInterop.PssWalkSnapshot(snapshot, WindowsInterop.PssWalkThreads, marker, entry, WindowsInterop.PssThreadEntrySize) == 0) threads++;
+            WindowsInterop.PssWalkMarkerFree(marker);
+        }
+        WindowsInterop.PssFreeSnapshot(WindowsInterop.GetCurrentProcess(), snapshot);
+        return threads;
+    }
+    private static readonly HashSet<ulong> s_code32 = [], s_code8 = [], s_code2 = [];
+    [DllImport("kernel32")] private static extern int ReadProcessMemory(nint process, void* address, void* buffer, nuint size, out nuint read);
+    [DllImport("kernel32")] private static extern nint GetCurrentProcess();
+    private static Dictionary<ulong, double>? s_first;
+    private static long s_methods, s_methodsAt;
 
     private static Dictionary<string, double> Measure(List<Worker> workers, int milliseconds)
     {
@@ -827,3 +1324,6 @@ static unsafe class Long
         return 3;
     }
 }
+
+struct HeapSummaryData { public uint Size; public nuint Allocated, Committed, Reserved, MaxReserve; }
+

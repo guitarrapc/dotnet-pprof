@@ -57,17 +57,29 @@ elif [ "$(uname -s)" = Linux ]; then
   echo "ok: -disasm shows the JIT code of Work.Hash"
 fi
 
-# The library's own OS samplers, on Windows and macOS: they need no rights, so they always run.
-own_sampler="" hash_library=""
-case "$(uname -s)-$(uname -m)" in
-  MINGW*-x86_64 | MSYS*-x86_64) own_sampler=Windows; hash_library='\[bcryptPrimitives\.dll\]' ;;
-  Darwin-*) own_sampler=macOS; hash_library='\[libcorecrypto\.dylib\]' ;;
-esac
-if [ -n "$own_sampler" ]; then
-  go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "sampled by the OS ($own_sampler)" ||
-    { go tool pprof -comments "$console/out/cpu.pb.gz"; fail "the cpu profile is not from the $own_sampler sampler"; }
-  expect "$console/out/cpu.pb.gz" "$hash_library"
-  echo "ok: the $own_sampler sampler, with native frames under Work.Hash"
+# The macOS sampler needs no rights and is the default there.
+if [ "$(uname -s)" = Darwin ]; then
+  go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "sampled by the OS (macOS)" ||
+    { go tool pprof -comments "$console/out/cpu.pb.gz"; fail "the cpu profile is not from the macOS sampler"; }
+  expect "$console/out/cpu.pb.gz" '\[libcorecrypto\.dylib\]'
+  echo "ok: the macOS sampler, with native frames under Work.Hash"
+fi
+# The Windows sampler needs no rights, but it runs only where it is asked for (CpuSampler.Os).
+os_sampler() { go tool pprof -comments "$1" | grep -q "sampled by the OS (Windows)" || { go tool pprof -comments "$1"; fail "$1 is not from the Windows sampler"; }; }
+windows=""
+case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
+if [ -n "$windows" ]; then
+  # Into a variable first: grep -q ends at its match, and the pipe would fail with it (pipefail).
+  said="$(go tool pprof -comments "$console/out/cpu.pb.gz")"
+  case "$said" in *"is what the .NET runtime's SampleProfiler sampled"*) ;; *) echo "$said"; fail "without CpuSampler.Os the cpu profile is not from the runtime's sampler" ;; esac
+  case "$said" in *"cpu from the .NET runtime's SampleProfiler, because"*) echo "$said"; fail "the runtime's sampler is called a fallback on Windows" ;; esac
+  echo "ok: on Windows the runtime's sampler is the default, and no fallback"
+  rm -rf "$console/out"
+  (cd "$console" && dotnet run -c "$config" --no-build -- --os-sampler)
+  os_sampler "$console/out/cpu.pb.gz"
+  expect "$console/out/cpu.pb.gz" 'Work\.Hash'
+  expect "$console/out/cpu.pb.gz" '\[bcryptPrimitives\.dll\]'
+  echo "ok: the Windows sampler with CpuSampler.Os, with native frames under Work.Hash"
 fi
 
 for exit in --exit --exit-while-stopping; do

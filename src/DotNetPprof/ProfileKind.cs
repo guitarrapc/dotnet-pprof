@@ -40,9 +40,11 @@ public enum ProfileKind
 public enum CpuSampler
 {
     /// <summary>
-    /// The OS wherever it can sample the current process (Linux under JIT and NativeAOT, macOS and Windows x64 under JIT). Under JIT, where it
+    /// The OS on Linux (JIT and NativeAOT) and on macOS (JIT), where it can sample the current process. Under JIT, where it
     /// cannot (another OS, another process, perf_event refused), as <see cref="Runtime"/>; where the OS sampler was
     /// refused the profile is degraded (<see cref="QualityIssueKind.SamplerFallback"/>) and says how to allow it.
+    /// On Windows it is <see cref="Runtime"/>: the Windows sampler stops threads of the app for some microseconds, so
+    /// it runs only where <see cref="Os"/> asks for it.
     /// </summary>
     Auto,
     /// <summary>
@@ -57,7 +59,8 @@ public enum CpuSampler
     /// time. Linux (JIT and NativeAOT): perf_event, with an address per frame (-addresses, -disasm); call stacks follow
     /// frame pointers, and under JIT the names of managed code come from the runtime's jitdump, turned on for the
     /// recording. macOS and Windows x64 (JIT): the threads that are on a CPU are stopped for some microseconds, about
-    /// every millisecond (macOS) or some hundred times a second for the whole process (Windows). Refused elsewhere for now.
+    /// every millisecond (macOS) or some hundred times a second for the whole process (Windows); on Windows only this
+    /// value turns that sampler on. Refused elsewhere for now.
     /// </summary>
     Os,
 }
