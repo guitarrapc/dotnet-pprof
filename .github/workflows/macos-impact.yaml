@@ -1,0 +1,51 @@
+# TEMPORARY: what a cpu recording costs the app on GitHub's Macs. Not to be merged.
+name: macOS impact (temporary)
+on:
+  push:
+    branches: [claude/project-thread-3vuap8]
+permissions:
+  contents: read
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+        what: [load, web, accuracy]
+    name: ${{ matrix.os }} ${{ matrix.what }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - if: matrix.what != 'accuracy'
+        run: dotnet build samples/ImpactCheck -c Release --nologo -v q | grep -v warning || true
+      - if: matrix.what == 'load'
+        env:
+          MODES: none,os,os100,runtime
+        run: |
+          app="dotnet samples/ImpactCheck/bin/Release/net10.0/ImpactCheck.dll"
+          echo "== as many threads as cores"; $app load 1 5 6 2>/dev/null
+          echo "== four times as many threads as cores"; $app load 4 5 6 2>/dev/null
+          echo "== as many threads as cores, server GC"; DOTNET_gcServer=1 $app load 1 5 6 2>/dev/null
+      - if: matrix.what == 'web'
+        env:
+          MODES: none,os,os100,runtime
+        run: |
+          app="dotnet samples/ImpactCheck/bin/Release/net10.0/ImpactCheck.dll"
+          echo "== 30 % of the highest rate"; DOTNET_gcServer=1 $app web 30 10 5 2>/dev/null
+          echo "== 70 % of the highest rate"; DOTNET_gcServer=1 $app web 70 10 5 2>/dev/null
+      - if: matrix.what == 'accuracy'
+        run: |
+          for i in 1 2 3; do echo "#### 1000 looks a second, round $i"; ./scripts/sampler-check.sh os ordinary,parallel,bursts,light,wakes,busy; done
+          export DPP_MAC_PERIOD_US=10000
+          for i in 1 2 3; do echo "#### 100 looks a second, round $i"; ./scripts/sampler-check.sh os ordinary,parallel,bursts,light,wakes,busy; done
