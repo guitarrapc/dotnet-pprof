@@ -402,13 +402,6 @@ sealed class Worker { public required string Name; public required Action Step; 
     public static int Run(int seconds, bool native, string sampler = "1")
     {
         AllocationTrace.Begin();
-        // DPP_TEST_WITHOUT: the sampler without some of what it does (WindowsCpuSource.TestWithout says which).
-        if (OperatingSystem.IsWindows() && int.TryParse(Environment.GetEnvironmentVariable("DPP_TEST_WITHOUT"), out var skipped) && skipped != 0)
-        {
-            DotNetPprof.Native.Sampling.Windows.WindowsCpuSource.TestLockLoader = NativeLibrary.GetExport(NativeLibrary.Load("dpp_heap_walk", typeof(Stress).Assembly, null), "dpp_never");
-            DotNetPprof.Native.Sampling.Windows.WindowsCpuSource.TestWithout = skipped;
-            Console.WriteLine($"the sampler is without {skipped} (1: stopping threads, 2: opening threads, 4: listing threads more than once, 8: the priority of its threads, 16: walking the stacks, 32: copying the tables of the modules with every recording, 64: reading the memory of generated code, 128: keeping what the walk of the stacks found)");
-        }
         var workers = new List<Worker>();
         // DPP_WORKERS_WITHOUT: kinds of workers that are left out, as "jit,assembly" for an app that makes no code at run time.
         var left = (Environment.GetEnvironmentVariable("DPP_WORKERS_WITHOUT") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

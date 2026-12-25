@@ -80,14 +80,6 @@ EXPORT void *dpp_trace(void *rtl_allocate_heap, u64 size)
     return traces;
 }
 
-// In the place of LdrLockLoaderLock, for a sampler that is to stop no thread: the lock is never given.
-EXPORT int WINAPI dpp_never(u32 flags, u32 *disposition, u64 *cookie)
-{
-    (void)flags; (void)cookie;
-    *disposition = 0;
-    return -1;
-}
-
 // Threads that are stopped and let go on, and nothing else: is it this that changes how the runtime behaves? A thread that
 // the runtime does not know goes through the given threads every period, and stops those that have run since the last time.
 // what: 1 SuspendThread and ResumeThread, 2 with GetThreadContext between them, 3 as 2 and under the loader lock.

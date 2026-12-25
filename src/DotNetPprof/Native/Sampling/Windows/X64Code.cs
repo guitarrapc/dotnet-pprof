@@ -122,6 +122,7 @@ internal static class X64Code
     }
 
     // The slices the caller gives are longer than any instruction, except at the end of the memory.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int Fits(int length) => length;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -133,6 +134,7 @@ internal static class X64Code
         _ => 0,
     };
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool HasByteAfter0F(byte op) => op is (>= 0x70 and <= 0x73) or 0xA4 or 0xAC or 0xBA or 0xC2 or (>= 0xC4 and <= 0xC6);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

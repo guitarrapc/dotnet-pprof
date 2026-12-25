@@ -14,18 +14,19 @@ namespace DotNetPprof.Native.Sampling.Windows;
 /// The loop is native code (native/dotnet_pprof_sampler.c says why, and what it may do while a thread is suspended). The
 /// reader thread here lists the threads of the process and walks the copied stacks (<see cref="X64Unwinder"/>).
 /// </remarks>
+/// <remarks>
+/// Every method here, and of <see cref="X64Unwinder"/> and <see cref="X64Code"/>, is compiled once and optimized
+/// (AggressiveOptimization), not in the tiers of the runtime. This code first runs when a recording begins, in the middle
+/// of the app's life, and with tiers the runtime compiles it a second time after 30 calls. In an app that makes and drops
+/// code all the time (dynamic methods, collectible assemblies) that second compilation was followed, on .NET 10, by code
+/// heaps that came and went at new addresses, a table of code addresses of the runtime that grew by 1 MB a minute and
+/// is never freed, and compiling at half the speed (SamplerStress stress showed it: 21 of 21 runs with tiers, 0 of 12
+/// without; code of the class library that begins to run late does the same to such an app, without any sampler).
+/// </remarks>
 internal sealed unsafe class WindowsCpuSource : ISampleSource
 {
     private const int MaxThreads = 8192;
     private const int RingBytes = 16 << 20;
-    // Only for SamplerStress, while it is looked into what of the sampler changes how the runtime behaves; 0 otherwise.
-    // 1: no thread is stopped (TestLockLoader never gives the lock), 2: no thread is opened, 4: the threads are listed
-    // once only, 8: the sampler's threads have the usual priority, 16: the stacks of the samples are not walked,
-    // 32: the tables of functions of the modules are copied once for the process, not for every recording,
-    // 64: no memory of generated code is read (a walk ends at its first frame in generated code),
-    // 128: the stacks are walked and what the walk found is thrown away.
-    internal static int TestWithout;
-    internal static nint TestLockLoader;
     private const int MaxStackBytes = 64 << 10;
     private const int MaxFrames = 1024;
     // So many samples of a thread share the CPU time that it used from the first to the last of them, each by the time
@@ -133,7 +134,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->MaxStack = MaxStackBytes;
         _native->Processors = s_processors;
         _native->CyclesPerMillisecond = Math.Max(1, (long)(1e6 / s_nanosPerCycle.Value));
-        _native->LockLoader = (TestWithout & 1) != 0 ? TestLockLoader : lockLoader;
+        _native->LockLoader = lockLoader;
         _native->UnlockLoader = unlockLoader;
         _native->Period = _periodNanos / 100;
         _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
@@ -156,7 +157,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             ready.Signal();
             try { body(); }
             finally { ProfilerThreads.Remove(id); }
-        }) { IsBackground = true, Name = name, Priority = (TestWithout & 8) != 0 ? ThreadPriority.Normal : ThreadPriority.Highest };
+        }) { IsBackground = true, Name = name, Priority = ThreadPriority.Highest };
         thread.UnsafeStart();
         return thread;
     }
@@ -193,6 +194,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     /// <summary>For tests: the threads whose handles are held now (listed, and ended with a slot not yet given back).</summary>
     internal (int Listed, int Retiring) Held { get { lock (_gate) return (_threads.Count, _retiring.Count); } }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static ulong Cycles(ThreadState thread) => QueryThreadCycleTime(thread.Handle, out var cycles) != 0 ? cycles : thread.Last;
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -250,9 +252,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         thread.Looks++;
         RecordHook?.Invoke(record);
         var sp = record->Registers[4];
-        var complete = true;
-        var count = (TestWithout & 16) != 0 ? 0 : _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out complete);
-        if ((TestWithout & 128) != 0) { count = 0; complete = true; }
+        var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
         record->Registers[4] = sp;
         Walked++;
         if (!complete)
@@ -287,13 +287,13 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         thread.Cycles = 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static long Nanos(ulong cycles) => (long)(cycles * s_nanosPerCycle.Value);
 
     // Under _gate: takes the threads that are new, and gives back the slots of those that ended.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void List(bool baseline)
     {
-        if ((TestWithout & 4) != 0 && !baseline) return;
         // Free: the loop writes no more samples of it, and those that it wrote are taken now, while the thread is known.
         var free = _retiring.FindAll(t => Volatile.Read(ref _native->Slots[t.Slot].State) == NativeSlot.Free);
         Drain();
@@ -306,7 +306,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             _retiring.Remove(thread);
         }
         _listed.Clear();
-        if (!ThreadIds(_listed) || (TestWithout & 2) != 0) return;
+        if (!ThreadIds(_listed)) return;
         // The runtime's session reader and the like: the profiler's own work is not the app's. (An id is used again once
         // its thread has ended.)
         var own = ProfilerThreads.Ids;
