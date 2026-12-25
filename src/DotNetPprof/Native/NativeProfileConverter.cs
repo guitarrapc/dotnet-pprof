@@ -259,7 +259,7 @@ internal static class NativeProfileConverter
         if (stack.Length == 0) return stack;
         if (stack.Length > 1 && lr == stack[1]) return stack;
         var caller = frame(lr, true);
-        if (caller.Mapping is null || caller.SystemName == frame(stack[0], false).SystemName) return stack;
+        if (caller is { Mapping: null, Unnamed: true } || caller.SystemName == frame(stack[0], false).SystemName) return stack;
         if (stack.Length > 1 && caller.SystemName == frame(stack[1], true).SystemName) return stack;
         return [stack[0], lr, .. stack[1..]];
     }

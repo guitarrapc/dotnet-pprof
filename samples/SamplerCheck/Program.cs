@@ -95,6 +95,17 @@ var scenarios = new Dictionary<string, Action>
             next.WaitOne(20);
         }
     }),
+    // The same with long waits: threads that a sampler may have stopped looking at closely.
+    ["light"] = () => OnThreads(4, _ =>
+    {
+        for (var end = Stopwatch.GetTimestamp() + 8 * Stopwatch.Frequency; Stopwatch.GetTimestamp() < end;)
+        {
+            Timed.Run("BurstJson", () => Work.BurstJson(burstCalls[1]));
+            Timed.Run("BurstSort", () => Work.BurstSort(burstCalls[0]));
+            Timed.Run("BurstHash", () => Work.BurstHash(burstCalls[2]));
+            Thread.Sleep(100);
+        }
+    }),
     // The same pieces without the waits, on three times as many threads as cores: every thread waits for a core
     // most of the time, in managed and in native code alike.
     ["busy"] = () => OnThreads(3 * Environment.ProcessorCount, _ =>

@@ -3,7 +3,7 @@ namespace DotNetPprof;
 public enum ProfileKind
 {
     /// <summary>
-    /// On-CPU time. On Linux and Windows x64: every thread, all code, the time in the kernel included. Elsewhere
+    /// On-CPU time. On Linux, macOS and Windows x64: every thread, all code, the time in the kernel included. Elsewhere
     /// the runtime's approximation (threads running managed code), marked so in the profile's comments.
     /// </summary>
     Cpu,
@@ -40,7 +40,7 @@ public enum ProfileKind
 public enum CpuSampler
 {
     /// <summary>
-    /// The OS on Linux, where it can sample the current process (JIT and NativeAOT). Under JIT, where it
+    /// The OS on Linux (JIT and NativeAOT) and on macOS (JIT), where it can sample the current process. Under JIT, where it
     /// cannot (another OS, another process, perf_event refused), as <see cref="Runtime"/>; where the OS sampler was
     /// refused the profile is degraded (<see cref="QualityIssueKind.SamplerFallback"/>) and says how to allow it.
     /// On Windows it is <see cref="Runtime"/>: the Windows sampler stops threads of the app for some microseconds, so
@@ -58,8 +58,9 @@ public enum CpuSampler
     /// The operating system: the real CPU time of every thread, also in native libraries and in code generated at run
     /// time. Linux (JIT and NativeAOT): perf_event, with an address per frame (-addresses, -disasm); call stacks follow
     /// frame pointers, and under JIT the names of managed code come from the runtime's jitdump, turned on for the
-    /// recording. Windows x64 (JIT): the threads that are on a CPU are stopped for some microseconds, some
-    /// hundred times a second for the whole process; only this value turns that sampler on. Refused elsewhere for now.
+    /// recording. macOS and Windows x64 (JIT): the threads that are on a CPU are stopped for some microseconds, about
+    /// every millisecond (macOS) or some hundred times a second for the whole process (Windows); on Windows only this
+    /// value turns that sampler on. Refused elsewhere for now.
     /// </summary>
     Os,
 }

@@ -17,7 +17,7 @@ public enum QualityLevel
 /// <summary>Who took the samples (or recorded the events) of a profile.</summary>
 public enum ProfileSource
 {
-    /// <summary>The operating system (Linux perf_event, the Windows sampler): the records that were dropped are counted (<see cref="RecordingQuality.LossRatio"/>).</summary>
+    /// <summary>The operating system (Linux perf_event, the Windows and macOS samplers): the records that were dropped are counted (<see cref="RecordingQuality.LossRatio"/>).</summary>
     Os,
     /// <summary>The .NET runtime (EventPipe): the events it dropped are counted, over the whole session (<see cref="RecordingQuality.LossRatio"/>).</summary>
     Runtime,
@@ -34,7 +34,7 @@ public enum QualityIssueKind
     SamplerFallback,
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
-    /// (<see cref="CpuSampler.Runtime"/>) because it is the default there (Windows), or because nothing else can (macOS, a BenchmarkDotNet benchmark; the wall profile on Windows).
+    /// (<see cref="CpuSampler.Runtime"/>), because it is the default there (Windows), or because nothing else can (a BenchmarkDotNet benchmark; the wall profile on macOS and Windows).
     /// The share of a function is approximate where code runs for a few milliseconds or less at a time. With
     /// <see cref="QualityIssue.Degrades"/> the share of any function, the top entry included, can be far from the
     /// time it used: the CPU time that the OS counted for each thread could not be read for the recording, or it is a
@@ -49,6 +49,7 @@ public enum QualityIssueKind
     /// <summary>
     /// The kernel throttled the sampling (kernel.perf_event_max_sample_rate): samples are missing, and how many is not known.
     /// An event profile is refused for it (its counts would be too low); the others are degraded.
+    /// On macOS: the sampler looked at the threads only every 3 ms or less often, to keep its own cost low.
     /// </summary>
     Throttled,
     /// <summary>
@@ -127,7 +128,7 @@ internal static class RuntimeSamplerNote
         "The share of a function is APPROXIMATE: the runtime stops a thread only at certain points of its code (safe points), so the time of code that runs for a few milliseconds or less " +
         "at a time can be at the code next to it or at its caller. Measured: a function that runs for 300 ms or more at a time has 0.94 to 1.09 of its CPU time, " +
         "work in pieces of 1 to 2 ms 0.3 to 1.3, a function under a millisecond can have none, and a short call into native code (P/Invoke) many times its share. " +
-        "Time such code itself before acting on it (or use the OS sampler: Linux with perf_event allowed or Windows x64, in the process itself)";
+        "Time such code itself before acting on it (or use the OS sampler: Linux with perf_event allowed, macOS or Windows x64, in the process itself)";
 
     private const string Corrected =
         "cpu: the total and the time of each thread are the CPU time that the OS counted; which function a thread was in is what the .NET runtime's SampleProfiler sampled. " + ShortCode;

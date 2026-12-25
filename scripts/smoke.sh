@@ -57,10 +57,19 @@ elif [ "$(uname -s)" = Linux ]; then
   echo "ok: -disasm shows the JIT code of Work.Hash"
 fi
 
+# The macOS sampler needs no rights and is the default there.
+if [ "$(uname -s)" = Darwin ]; then
+  go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "sampled by the OS (macOS)" ||
+    { go tool pprof -comments "$console/out/cpu.pb.gz"; fail "the cpu profile is not from the macOS sampler"; }
+  expect "$console/out/cpu.pb.gz" '\[libcorecrypto\.dylib\]'
+  echo "ok: the macOS sampler, with native frames under Work.Hash"
+fi
 # The Windows sampler needs no rights, but it runs only where it is asked for (CpuSampler.Os).
 os_sampler() { go tool pprof -comments "$1" | grep -q "sampled by the OS (Windows)" || { go tool pprof -comments "$1"; fail "$1 is not from the Windows sampler"; }; }
 windows=""
 case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
+own_sampler=""
+if [ -n "$windows" ]; then own_sampler=Windows; elif [ "$(uname -s)" = Darwin ]; then own_sampler=macOS; fi
 if [ -n "$windows" ]; then
   # Into a variable first: grep -q ends at its match, and the pipe would fail with it (pipefail).
   said="$(go tool pprof -comments "$console/out/cpu.pb.gz")"
@@ -500,6 +509,9 @@ if (cd "$pkg/out" && find . \( -iname 'msdia140.dll' -o -iname 'KernelTraceContr
   ls -R "$pkg/out"; fail "the output has TraceEvent's Windows native files"
 fi
 [ -f "$pkg/out/runtimes/win-x64/native/dotnet_pprof_sampler.dll" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the Windows sampler"; }
+for rid in osx-arm64 osx-x64; do
+  [ -f "$pkg/out/runtimes/$rid/native/libdotnet_pprof_sampler.dylib" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the macOS sampler ($rid)"; }
+done
 echo "ok: the app's own msdia140.dll is kept, TraceEvent's files are not copied"
 dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/keep" -p:DotNetPprofKeepTraceEventNative=true --nologo -v q
 [ -f "$pkg/keep/amd64/msdia140.dll" ] || fail "DotNetPprofKeepTraceEventNative=true does not keep TraceEvent's files"
@@ -510,11 +522,15 @@ echo "ok: DotNetPprofKeepTraceEventNative=true keeps them"
 CHECK=1 "$root/scripts/sampler-check.sh" runtime ordinary,idle || fail "a cpu profile of the runtime's sampler says Ok and is off"
 echo "ok: an Ok cpu profile of the runtime's sampler has each function at its CPU time"
 
-if [ -n "$windows" ]; then
-  # The Windows sampler, also with functions under a millisecond and with more busy threads than cores. (Not
+if [ -n "$own_sampler" ]; then
+  # The Windows and the macOS sampler, also with functions under a millisecond and with more busy threads than cores. (Not
   # "interleaved": what its small functions cost is measured alone, and in turn they cost more.)
-  CHECK=1 "$root/scripts/sampler-check.sh" os ordinary,parallel,bursts,busy,blocking,leaves,pinvoke,oversubscribed,idle || fail "a cpu profile of the Windows sampler says Ok and is off"
-  echo "ok: a cpu profile of the Windows sampler has each function at its CPU time"
+  # Nor "leaves" on macOS: it is compared with the cost of a call before the recording, and a runner's virtual cores
+  # change their speed by more than the check allows.
+  scenarios=ordinary,parallel,bursts,busy,blocking,pinvoke,oversubscribed,idle
+  [ "$own_sampler" = macOS ] || scenarios="$scenarios,leaves"
+  CHECK=1 "$root/scripts/sampler-check.sh" os "$scenarios" || fail "a cpu profile of the $own_sampler sampler says Ok and is off"
+  echo "ok: a cpu profile of the $own_sampler sampler has each function at its CPU time"
 fi
 
 echo "All smoke checks passed on $(uname -s) $(uname -m)"
