@@ -43,8 +43,6 @@ jobs:
       - name: Windows CPU sampler, stacks and stress
         if: runner.os == 'Windows'
         shell: bash
-        env:
-          DPP_TRACE_SIZE: 2048 # "stress" says who allocated the blocks of this size that are still there at its end
         run: |
           app=samples/SamplerStress/bin/Release/net10.0/SamplerStress.exe
           for check in "unwind" "walk 10" "stress 30" "exit 100" "long 40"; do
