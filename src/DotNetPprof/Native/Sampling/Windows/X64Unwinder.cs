@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Buffers.Binary;
 using static DotNetPprof.Native.Sampling.Windows.WindowsInterop;
 
@@ -50,6 +51,7 @@ internal sealed unsafe class X64Unwinder
     /// Writes the addresses of the frames, leaf first, and returns how many. <paramref name="complete"/>: the walk came
     /// to the thread's start. <paramref name="registers"/> (17, as in <see cref="NativeRecord"/>) are changed.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public int Walk(ulong* registers, byte* stack, int stackBytes, Span<ulong> frames, out bool complete)
     {
         if (Environment.TickCount64 - _cleared > 1000)
@@ -79,6 +81,7 @@ internal sealed unsafe class X64Unwinder
     }
 
     /// <summary>One frame: the registers become the caller's. False when it cannot be told.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool Step(ulong* r, bool leaf)
     {
         var pc = r[Rip];
@@ -91,6 +94,7 @@ internal sealed unsafe class X64Unwinder
         return StepWith(f, r, leaf);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool StepWith(Function f, ulong* r, bool leaf)
     {
         var pc = r[Rip];
@@ -105,6 +109,7 @@ internal sealed unsafe class X64Unwinder
         return Pop(r, Rip);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Undo(ulong* r, Function f, int done, out bool machineFrame)
     {
         machineFrame = false;
@@ -164,6 +169,7 @@ internal sealed unsafe class X64Unwinder
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int Slots(ushort code) => ((code >> 8) & 15) switch
     {
         1 => (code >> 12) == 0 ? 2 : 3,
@@ -176,6 +182,7 @@ internal sealed unsafe class X64Unwinder
     /// True when the address is in an epilog, and then the rest of it has been carried out. An epilog has a fixed
     /// form: it frees the stack (<c>add rsp</c> or <c>lea rsp</c>), pops registers, and returns or jumps out.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Epilog(ulong* r, Function f, ulong pc)
     {
         Span<byte> code = stackalloc byte[48];
@@ -225,6 +232,7 @@ internal sealed unsafe class X64Unwinder
 
     private bool Pop(ulong* r, int register) => Pop(new Span<ulong>(r, 17), register);
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Pop(Span<ulong> r, int register)
     {
         if (!Load(r[Rsp], out var value)) return false;
@@ -233,6 +241,7 @@ internal sealed unsafe class X64Unwinder
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Load(ulong address, out ulong value)
     {
         if (address < _low || address + 8 > _high) { value = 0; return false; }
@@ -241,6 +250,7 @@ internal sealed unsafe class X64Unwinder
     }
 
     /// <summary>Tests: what the walk takes the memory at an address for.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal string Explain(ulong address)
     {
         var region = RegionOf(address);
@@ -251,6 +261,7 @@ internal sealed unsafe class X64Unwinder
     }
 
     /// <summary>Tests: the walk reads this memory as the stack.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void Use(ulong address, byte* stack, int bytes) 
     {
         _low = address;
@@ -278,6 +289,7 @@ internal sealed unsafe class X64Unwinder
     /// first seen is not the end of the code any more. (A method that lay across that end had no epilog for the walk, and
     /// for up to a second 1 to 2 % of the stacks stopped there.) True when executable memory of the same allocation follows.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Grow(Region region)
     {
         MemoryInformation info;
@@ -288,6 +300,7 @@ internal sealed unsafe class X64Unwinder
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Region? RegionOf(ulong address)
     {
         foreach (var known in _regions) if (address >= known.Start && address < known.End) return known;
@@ -311,6 +324,7 @@ internal sealed unsafe class X64Unwinder
     private string _moduleError = "";
     private bool _behind;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Region? Module(ulong image, ulong address)
     {
         Span<byte> head = stackalloc byte[0x40];
@@ -340,6 +354,7 @@ internal sealed unsafe class X64Unwinder
 
     private Function? Find(ulong pc) => RegionOf(pc) is { Table: not null } module ? Find(pc, module) : null;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Function? Find(ulong pc, Region module)
     {
         if (_byAddress.TryGetValue(pc, out var known)) return known;
@@ -364,6 +379,7 @@ internal sealed unsafe class X64Unwinder
     /// where the return address is, and which registers the caller gets back. The result is taken only when a call is
     /// before the return address; otherwise the frame pointer is followed, which most JIT code keeps.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool StepGenerated(ulong* r, ulong pc, Region region, bool leaf)
     {
         // The scans below read up to some hundred bytes from the address on.
@@ -404,6 +420,7 @@ internal sealed unsafe class X64Unwinder
     /// The first instructions of a method: pushes, then the stack pointer moves, then rbp is set (<c>push rbp; push rbx;
     /// sub rsp, 32; lea rbp, [rsp + 40]</c>). Anywhere in there the return address is told from what has run already.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool Prolog(ulong* r, ulong pc, Region region)
     {
         // The pushes before the address, read backwards, and the instruction at it.
@@ -444,6 +461,7 @@ internal sealed unsafe class X64Unwinder
     /// Follows the instructions from the address on, through jumps and both ways of a branch, to an epilog: every way
     /// that returns frees the same frame. Null when no way does (a block that only throws), or it is far.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private X64Code.Frame? NextEpilog(ulong pc, Region region)
     {
         const int MaxInstructions = 4000;
@@ -489,12 +507,14 @@ internal sealed unsafe class X64Unwinder
     }
 
     /// <summary>The jump of a tail call, right after the frame was freed.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool IsTailJump(ulong pc)
     {
         Span<byte> code = stackalloc byte[5];
         return TryRead(pc - 4, code) && code[4] is 0xE9 or 0xEB && (code[..3] is [0x48, 0x83, 0xC4] || code[3] is >= 0x58 and <= 0x5F);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool IsStub(ulong pc, Region region)
     {
         var length = (int)Math.Min(96, region.End - pc);
@@ -514,6 +534,7 @@ internal sealed unsafe class X64Unwinder
     /// The frame of a method that never returns (it only throws), from its beginning: pushes and <c>sub rsp</c>. Methods
     /// begin at a multiple of 16, and the instructions from there must come to the address exactly.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private X64Code.Frame? FrameFromStart(ulong pc, Region region)
     {
         const int Back = 512;
@@ -542,6 +563,7 @@ internal sealed unsafe class X64Unwinder
         return null;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool AfterCall(ulong address)
     {
         if (address < 0x10000) return false;
@@ -551,12 +573,14 @@ internal sealed unsafe class X64Unwinder
     }
 
     /// <summary>Tests: one frame of any code by the table entry that RtlLookupFunctionEntry gave, as a reference.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal bool StepByEntry(ulong* r, ulong image, uint* entry, bool leaf)
     {
         Span<byte> raw = stackalloc byte[12];
         return TryRead((ulong)entry, raw) && Read(image, raw, 0) is { } f && StepWith(f, r, leaf);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static Function? Read(ulong image, ReadOnlySpan<byte> entry, int depth)
     {
         var f = new Function

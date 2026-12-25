@@ -410,7 +410,10 @@ sealed class Worker { public required string Name; public required Action Step; 
             Console.WriteLine($"the sampler is without {skipped} (1: stopping threads, 2: opening threads, 4: listing threads more than once, 8: the priority of its threads, 16: walking the stacks, 32: copying the tables of the modules with every recording, 64: reading the memory of generated code, 128: keeping what the walk of the stacks found)");
         }
         var workers = new List<Worker>();
-        void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
+        // DPP_WORKERS_WITHOUT: kinds of workers that are left out, as "jit,assembly" for an app that makes no code at run time.
+        var left = (Environment.GetEnvironmentVariable("DPP_WORKERS_WITHOUT") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (left.Length > 0) Console.WriteLine($"without the workers: {string.Join(' ', left)}");
+        void Add(string name, int count, Action step) { for (var i = 0; i < count && !left.Contains(name); i++) workers.Add(new Worker { Name = name, Step = step }); }
         var cores = Environment.ProcessorCount;
         Add("allocate", cores, Allocate);
         Add("gc0", 1, () => GC.Collect(0));

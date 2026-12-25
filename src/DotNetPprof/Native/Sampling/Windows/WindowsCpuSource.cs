@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using static DotNetPprof.Native.Sampling.Windows.WindowsInterop;
@@ -99,6 +100,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
 
     /// <param name="periodNanos">The time between two looks at the threads, on average.</param>
     /// <param name="onList">Called about every 100 ms while sampling (the modules, for the symbols).</param>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public WindowsCpuSource(long periodNanos, Action? onList = null)
     {
         _onList = onList;
@@ -106,6 +108,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _set = new SampleSet { PeriodNanos = periodNanos };
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Start()
     {
         try
@@ -143,6 +146,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         ready.Wait();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Thread Run(string name, CountdownEvent ready, Action body)
     {
         var thread = new Thread(() =>
@@ -163,6 +167,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         "a function that runs for less than about 1 ms at a time right after a Sleep or a timer is approximate (every look is right after an interrupt of the clock, which also wakes such threads); " +
         $"the threads were looked at {Statistics.Ticks} times: a function that ran at only a few of those moments can be far off by chance";
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void OpenWindow(long start)
     {
         lock (_gate)
@@ -173,6 +178,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void CloseWindow(long end)
     {
         lock (_gate)
@@ -189,6 +195,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
 
     private static ulong Cycles(ThreadState thread) => QueryThreadCycleTime(thread.Handle, out var cycles) != 0 ? cycles : thread.Last;
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Read()
     {
         // The other two are the profiler's own as well: they are known once they run.
@@ -215,6 +222,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     }
 
     // Under _gate.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Drain()
     {
         var written = Volatile.Read(ref _native->Written);
@@ -228,6 +236,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Take(NativeRecord* record)
     {
         if (record->Time < _from || record->Time > _to || _own.Contains((int)record->Tid)) return;
@@ -262,6 +271,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         if (thread.Samples.Count == SharingSamples || thread.Frames.Count > SharingFrames) Share(thread);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Share(ThreadState thread)
     {
         double intervals = 0;
@@ -280,6 +290,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private static long Nanos(ulong cycles) => (long)(cycles * s_nanosPerCycle.Value);
 
     // Under _gate: takes the threads that are new, and gives back the slots of those that ended.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void List(bool baseline)
     {
         if ((TestWithout & 4) != 0 && !baseline) return;
@@ -338,6 +349,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void AddNotes(ulong total, ulong without)
     {
         if (_set.Truncated > 0)
@@ -363,6 +375,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
                 $"{100.0 * without / total:0} % of the CPU time has no sample (threads that end within some milliseconds, or a very short recording): it is in the frame [cpu time without a sample]", degrades: true);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Finish(ThreadState thread)
     {
         thread.End ??= Cycles(thread);
@@ -371,6 +384,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     }
 
     // Once the samples of the thread have their values.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Count(ThreadState thread)
     {
         if (!thread.Counted) return;
@@ -387,6 +401,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     }
 
     /// <summary>The threads of this process, from a snapshot of it alone: Process.Threads walks every process of the machine.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool ThreadIds(HashSet<int> ids)
     {
         if (PssCaptureSnapshot(_process, PssCaptureThreads, 0, out var snapshot) != 0) return false;
@@ -404,6 +419,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         finally { PssFreeSnapshot(GetCurrentProcess(), snapshot); }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static string? NameOf(nint handle)
     {
         if (GetThreadDescription(handle, out var text) < 0 || text is null) return null;
@@ -427,6 +443,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         return most > 0 ? 1 / most : 0;
     });
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public SampleSet Stop()
     {
         if (_done) return _set;
@@ -458,6 +475,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         return _set;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Dispose()
     {
         if (_native == null) return;
