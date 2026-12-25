@@ -102,10 +102,14 @@ public sealed class KnownWorkloadTests : IDisposable
             var held = TimeSpan.Zero;
             var p = Mutex(_ =>
             {
-                var clock = Stopwatch.StartNew();
-                waiter = Run(() => { if (newLock) WaitOnLock(gate); else Wait(monitor); });
+                // The clock starts on the waiting thread, right before it waits: on a busy machine a new thread began to
+                // run 0.37 s after its start (a macOS runner), and the wait is that much shorter than the time since then.
+                Stopwatch? clock = null;
+                using var started = new ManualResetEventSlim();
+                waiter = Run(() => { clock = Stopwatch.StartNew(); started.Set(); if (newLock) WaitOnLock(gate); else Wait(monitor); });
+                started.Wait();
                 Thread.Sleep(500); // at least: a busy machine sleeps longer, so the clock is the reference
-                held = clock.Elapsed;
+                held = clock!.Elapsed;
             }, out var quality);
             var wait = Assert.Single(WaitsIn(p, newLock ? nameof(WaitOnLock) : "KnownWorkloadTests.Wait"));
             Assert.Equal(1, wait.Value[0]);
