@@ -62,9 +62,10 @@ os_sampler() { go tool pprof -comments "$1" | grep -q "sampled by the OS (Window
 windows=""
 case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
 if [ -n "$windows" ]; then
-  go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "is what the .NET runtime's SampleProfiler sampled" \
-    || { go tool pprof -comments "$console/out/cpu.pb.gz"; fail "without CpuSampler.Os the cpu profile is not from the runtime's sampler"; }
-  go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler, because" && fail "the runtime's sampler is called a fallback on Windows"
+  # Into a variable first: grep -q ends at its match, and the pipe would fail with it (pipefail).
+  said="$(go tool pprof -comments "$console/out/cpu.pb.gz")"
+  case "$said" in *"is what the .NET runtime's SampleProfiler sampled"*) ;; *) echo "$said"; fail "without CpuSampler.Os the cpu profile is not from the runtime's sampler" ;; esac
+  case "$said" in *"cpu from the .NET runtime's SampleProfiler, because"*) echo "$said"; fail "the runtime's sampler is called a fallback on Windows" ;; esac
   echo "ok: on Windows the runtime's sampler is the default, and no fallback"
   rm -rf "$console/out"
   (cd "$console" && dotnet run -c "$config" --no-build -- --os-sampler)
