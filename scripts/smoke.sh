@@ -57,14 +57,21 @@ elif [ "$(uname -s)" = Linux ]; then
   echo "ok: -disasm shows the JIT code of Work.Hash"
 fi
 
-# The OS sampler where there is one: on Windows it needs no rights, so it always runs.
+# The Windows sampler needs no rights, but it runs only where it is asked for (CpuSampler.Os).
 os_sampler() { go tool pprof -comments "$1" | grep -q "sampled by the OS (Windows)" || { go tool pprof -comments "$1"; fail "$1 is not from the Windows sampler"; }; }
 windows=""
 case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
 if [ -n "$windows" ]; then
+  go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler" \
+    || { go tool pprof -comments "$console/out/cpu.pb.gz"; fail "without CpuSampler.Os the cpu profile is not from the runtime's sampler"; }
+  go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "SamplerFallback" && fail "the runtime's sampler is called a fallback on Windows"
+  echo "ok: on Windows the runtime's sampler is the default, and no fallback"
+  rm -rf "$console/out"
+  (cd "$console" && dotnet run -c "$config" --no-build -- --os-sampler)
   os_sampler "$console/out/cpu.pb.gz"
+  expect "$console/out/cpu.pb.gz" 'Work\.Hash'
   expect "$console/out/cpu.pb.gz" '\[bcryptPrimitives\.dll\]'
-  echo "ok: the Windows sampler, with native frames under Work.Hash"
+  echo "ok: the Windows sampler with CpuSampler.Os, with native frames under Work.Hash"
 fi
 
 for exit in --exit --exit-while-stopping; do
