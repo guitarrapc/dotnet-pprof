@@ -11,7 +11,8 @@ internal static unsafe partial class WindowsInterop
     public const uint ProcessQueryInformation = 0x0400, ProcessVmRead = 0x0010;
     public const uint PssCaptureThreads = 0x80;
     public const int PssWalkThreads = 3;
-    public const int PssThreadEntrySize = 120, PssThreadEntryThreadId = 20; // PSS_THREAD_ENTRY, 64-bit
+    public const int PssThreadEntrySize = 120, PssThreadEntryThreadId = 20, PssThreadEntryFlags = 104; // PSS_THREAD_ENTRY, 64-bit
+    public const uint PssThreadTerminated = 1;
     public const uint MemCommit = 0x1000, MemReserve = 0x2000, MemRelease = 0x8000, PageReadWrite = 0x04;
 
     [LibraryImport(SamplerLibrary)] public static partial uint dpp_sampler_run(NativeSampler* sampler);
@@ -71,6 +72,7 @@ internal struct NativeSlot
     public uint Tid;
     public ulong StackLow, StackHigh;
     public ulong SeenCycles;
+    public ulong Woken;
 }
 
 /// <summary>Record in native/dotnet_pprof_sampler.c; the copied stack follows it.</summary>
@@ -102,12 +104,11 @@ internal unsafe struct NativeSampler
     public uint MaxStack;
     public uint SlotCount;
     public uint Processors;
-    public uint Options;
     public long CyclesPerMillisecond;
     public nint LockLoader, UnlockLoader;
     public ulong Written, Read;
     public nint Held;
     public ulong Holds;
     public ulong Ticks, Samples, Lost, Failed, Rescued, OffCpu;
-    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy, Woken, Exact, Clock;
+    public ulong HeldTotal, HeldMax, WaitTotal, WaitMax, Busy, Woken;
 }

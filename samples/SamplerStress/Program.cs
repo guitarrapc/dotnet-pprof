@@ -19,6 +19,7 @@ using DotNetPprof.Native.Sampling.Windows;
 //                                    runs: exit code 2 when a worker made no progress for 10 s (macOS: 40 s)
 //   SamplerStress exit <times> ["none"]       the process ends while the sampler runs, in every way there is: exit code 2 when it hangs
 //   SamplerStress phase <seconds> [sleep|event|idle] [busy]  how long after a thread woke do the looks of the sampler see it?
+//   SamplerStress long <seconds> [none]  one recording while threads start and end: do handles or memory grow in it?
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 //   SamplerStress none <seconds>     the same work without a sampler: what the runtime does on its own
 var mode = args.Length > 0 ? args[0] : "stress";
@@ -33,6 +34,7 @@ return mode switch
     "exit-child" => Exits.Child(args[1], sampler: args is not [.., "none"]),
     "managed" => Stress.Run(seconds, native: false),
     "none" => Stress.Run(seconds, native: false, "none"),
+    "long" => Long.Run(seconds, sampler: args is not [.., "none"]),
     "phase" => Phase.Run(seconds, args.Length > 2 ? args[2] : "sleep", args is [.., "busy"]),
     _ => 1,
 };
@@ -252,7 +254,31 @@ static class AsyncWork
 
 static unsafe partial class Stress
 {
-    private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; }
+    private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; public uint Tid; }
+
+    // A worker without a step for 10 s: does it stand still because something left it suspended, and does it go on later?
+    private static void Diagnose(List<Worker> workers, string sampler)
+    {
+        var still = workers.Where(w => w.LastChange != 0 && Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds > 10).ToList();
+        if (still.Count == 0) return;
+        Console.WriteLine($"DIAGNOSE ({sampler}): {still.Count} of {workers.Count} workers without a step for 10 s: {string.Join(' ', still.GroupBy(w => w.Name).Select(g => $"{g.Key}:{g.Count()}"))}");
+        var at = workers.ToDictionary(w => w, w => Interlocked.Read(ref w.Steps));
+        for (var round = 0; round < 3; round++)
+        {
+            if (round > 0) Console.WriteLine($"DIAGNOSE round {round}: moved in the last 3 s, by kind: {string.Join(' ', workers.GroupBy(w => w.Name).Select(g => $"{g.Key}:{g.Count(w => Interlocked.Read(ref w.Steps) != at[w])}/{g.Count()}"))}");
+            foreach (var w in workers) at[w] = Interlocked.Read(ref w.Steps);
+            foreach (var w in still.Take(12))
+            {
+                var handle = WindowsInterop.OpenThread(0x0002 | 0x0040 | 0x0800, 0, w.Tid); // suspend/resume, query
+                var count = handle == 0 ? uint.MaxValue : SuspendThread(handle);
+                if (handle != 0 && count != uint.MaxValue) ResumeThread(handle);
+                WindowsInterop.QueryThreadCycleTime(handle, out var cycles);
+                Console.WriteLine($"DIAGNOSE round {round}: {w.Name} tid {w.Tid} steps {Interlocked.Read(ref w.Steps)} suspended {count} times before this, cycles {cycles}");
+                if (handle != 0) WindowsInterop.CloseHandle(handle);
+            }
+            Thread.Sleep(3000);
+        }
+    }
 
     public static int Run(int seconds, bool native, string sampler = "1")
     {
@@ -278,7 +304,7 @@ static unsafe partial class Stress
         if (!OperatingSystem.IsMacOS() || Environment.GetEnvironmentVariable("DEEP") == "1") Add("deep", 2, () => Deep(2000));
 
         var stop = false;
-        var threads = workers.Select(w => new Thread(() => { while (!Volatile.Read(ref stop)) { w.Step(); Interlocked.Increment(ref w.Steps); } }, 4 << 20) { IsBackground = true, Name = "w " + w.Name }).ToArray();
+        var threads = workers.Select(w => new Thread(() => { w.Tid = WindowsInterop.GetCurrentThreadId(); while (!Volatile.Read(ref stop)) { w.Step(); Interlocked.Increment(ref w.Steps); } }, 4 << 20) { IsBackground = true, Name = "w " + w.Name }).ToArray();
         var frozen = "";
         // The watch must not need the runtime: it is a managed thread too, so the caller of this program has a time limit.
         foreach (var t in threads) t.Start();
@@ -323,7 +349,9 @@ static unsafe partial class Stress
                 {
                     if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                     frozen = Check(workers);
+                    if (frozen != "") Diagnose(workers, sampler);
                     recordings++;
+                    if (recordings % 16 == 0) Console.WriteLine($"{recordings} stretches: {Memory()}");
                     continue;
                 }
                 if (sampler == "runtime")
@@ -335,13 +363,18 @@ static unsafe partial class Stress
                     continue;
                 }
                 using var source = new WindowsCpuSource(long.Parse(sampler) * 1_000_000) { IncompleteHook = Where };
+                var began = Stopwatch.GetTimestamp();
                 source.Start();
+                if (Stopwatch.GetElapsedTime(began).TotalSeconds > 2) Console.WriteLine($"DIAGNOSE: the start of recording {recordings} took {Stopwatch.GetElapsedTime(began).TotalSeconds:0.0} s");
                 source.OpenWindow(Stopwatch.GetTimestamp());
                 // Short recordings and long ones: the start and the stop are part of the test.
                 if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                 frozen = Check(workers);
+                if (frozen != "") { var now = source.Statistics; Console.WriteLine($"DIAGNOSE: this recording: {now.Ticks} ticks, {now.Samples} samples, failed {now.Failed}, rescued {now.Rescued}"); Diagnose(workers, sampler); }
                 source.CloseWindow(Stopwatch.GetTimestamp());
+                began = Stopwatch.GetTimestamp();
                 var set = source.Stop();
+                if (Stopwatch.GetElapsedTime(began).TotalSeconds > 2) Console.WriteLine($"DIAGNOSE: the stop of recording {recordings} took {Stopwatch.GetElapsedTime(began).TotalSeconds:0.0} s");
                 var s = source.Statistics;
                 totals.Ticks += s.Ticks; totals.Samples += s.Samples; totals.Lost += s.Lost; totals.Failed += s.Failed; totals.Rescued += s.Rescued;
                 totals.OffCpu += s.OffCpu; totals.HeldTotal += s.HeldTotal; totals.HeldMax = Math.Max(totals.HeldMax, s.HeldMax); totals.WaitTotal += s.WaitTotal; totals.WaitMax = Math.Max(totals.WaitMax, s.WaitMax); totals.Busy += s.Busy; totals.Woken += s.Woken;
@@ -379,6 +412,16 @@ static unsafe partial class Stress
             Console.WriteLine($"{recordings} recordings: {totals.Samples} samples in {totals.Ticks} ticks, lost {totals.Lost}, woken {totals.Woken}, failed {totals.Failed}, rescued {totals.Rescued}, " +
                 $"stopped for {totals.HeldTotal * micros / Math.Max(1, totals.Samples):0.0} us on average, {totals.HeldMax * micros:0} us at most, after a wait of {totals.WaitTotal * micros / Math.Max(1, totals.Samples):0.0} us, {totals.WaitMax * micros:0} at most; " +
                 $"loop {totals.Busy * micros / Math.Max(1, totals.Ticks):0} us a tick; {100.0 * incomplete / Math.Max(1, walked):0.00} % of the stacks not to the root; {GC.CollectionCount(0)} GCs");
+            if (recordings % 16 == 0) Console.WriteLine($"{recordings} recordings: {Memory()}");
+        }
+
+        // Does memory grow, and whose is it: the GC's, or native memory?
+        static string Memory()
+        {
+            using var process = Process.GetCurrentProcess();
+            var gc = GC.GetGCMemoryInfo();
+            double mb = 1024 * 1024;
+            return $"memory after {Environment.TickCount64 / 1000 % 100000} s: private {process.PrivateMemorySize64 / mb:0.0} MB, of the GC {gc.TotalCommittedBytes / mb:0.0} MB (in use {GC.GetTotalMemory(false) / mb:0.0}), other {(process.PrivateMemorySize64 - gc.TotalCommittedBytes) / mb:0.0} MB, handles {process.HandleCount}";
         }
     }
 
@@ -394,21 +437,32 @@ static unsafe partial class Stress
     // more than 10 s, also without a sampler.
     private static readonly int s_patience = OperatingSystem.IsMacOS() ? 40 : 10;
     private static (double Seconds, string Name) s_longest;
+    private static long s_lastCheck, s_firstCheck;
 
     private static string Check(List<Worker> workers)
     {
         var now = Stopwatch.GetTimestamp();
+        var frozen = "";
+        var moved = 0;
         foreach (var w in workers)
         {
             var steps = Interlocked.Read(ref w.Steps);
-            if (steps != w.LastSteps || w.LastChange == 0) (w.LastSteps, w.LastChange) = (steps, now);
-            else if (Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds is var seconds)
+            if (steps != w.LastSteps || w.LastChange == 0) { (w.LastSteps, w.LastChange) = (steps, now); moved++; }
+            // Not one step in 10 s (40 s on a Mac, see s_patience), and in 30 times what a step of this worker takes on this
+            // machine: with 50 times as many threads as cores, a worker that starts threads took 16 s for a step on a
+            // runner, with or without a sampler.
+            else if (Stopwatch.GetElapsedTime(w.LastChange).TotalSeconds is var still)
             {
-                if (seconds > s_longest.Seconds) s_longest = (seconds, w.Name);
-                if (seconds > s_patience) return $"{w.Name} for {seconds:0} s; {workers.Count(o => o.LastChange == now)} of {workers.Count} workers went on since the last look";
+                if (still > s_longest.Seconds) s_longest = (still, w.Name);
+                if (frozen == "" && still > s_patience &&
+                    still > 30 * Stopwatch.GetElapsedTime(s_firstCheck, now).TotalSeconds / Math.Max(1, steps)) frozen = w.Name;
             }
         }
-        return "";
+        if (s_firstCheck == 0) s_firstCheck = now;
+        var gap = s_lastCheck == 0 ? 0 : Stopwatch.GetElapsedTime(s_lastCheck, now).TotalSeconds;
+        if (frozen != "" || gap > 10) Console.WriteLine($"DIAGNOSE: {gap:0.0} s since the last check, {moved} of {workers.Count} workers have moved since then; frozen: '{frozen}'");
+        s_lastCheck = now;
+        return frozen;
     }
 
     private static readonly Dictionary<string, int> s_where = [];
@@ -636,7 +690,7 @@ static partial class Exits
 /// number for every part of the work; a sampler in step with the waits of the app does not.
 /// "sleep": the wait is a timer (Thread.Sleep). "event": another thread wakes them, at moments of its own.
 /// "idle": they wait for a second, so the app does next to nothing: what does the sampler cost then?
-/// "busy" as a fourth argument: every core has a thread that never waits, so that the sampler does not spin.
+/// "busy" as a fourth argument: every core has a thread that never waits.
 /// </summary>
 static unsafe class Phase
 {
@@ -693,6 +747,7 @@ static unsafe class Phase
             }
         }
         NativeSampler statistics;
+        string? note;
         var cpu = Environment.CpuUsage.TotalTime;
         using (var source = new WindowsCpuSource(1_000_000) { RecordHook = Look })
         {
@@ -700,7 +755,7 @@ static unsafe class Phase
             source.OpenWindow(Stopwatch.GetTimestamp());
             Thread.Sleep(seconds * 1000);
             source.CloseWindow(Stopwatch.GetTimestamp());
-            source.Stop();
+            note = source.Stop().Notes.Find(n => n.Kind == DotNetPprof.QualityIssueKind.StartsAtClockTicks)?.Message;
             statistics = source.Statistics;
         }
         cpu = Environment.CpuUsage.TotalTime - cpu;
@@ -708,13 +763,67 @@ static unsafe class Phase
         var bursts = workers.Sum(w => Volatile.Read(ref w.Count));
         // The first 100 us are not counted: a thread is seen only some ten microseconds after it has started.
         var mean = bins.Skip(2).Average();
-        Console.WriteLine($"{wait}{(busy ? ", every core busy" : "")}: {statistics.Ticks} looks, {statistics.Exact} of them at moments of their own, {statistics.Samples} samples, " +
-            $"{statistics.Woken} left out as just woken, a timer takes {statistics.Clock / 10.0:0} us, {bursts} times at work, {outside} samples outside the work; the process used {cpu.TotalMilliseconds:0} ms of CPU time in {seconds} s");
+        Console.WriteLine($"{wait}{(busy ? ", every core busy" : "")}: {statistics.Ticks} looks, {statistics.Samples} samples, " +
+            $"{statistics.Woken} left out as just woken, {bursts} times at work, {outside} samples outside the work; the process used {cpu.TotalMilliseconds:0} ms of CPU time in {seconds} s");
         Console.WriteLine("microseconds since the thread woke: looks that saw it there, and against the mean (1.00 everywhere: no bias)");
         for (var i = 0; i < bins.Length; i++)
             Console.WriteLine($"  {i * BinMicros,5} {bins[i],7} {bins[i] / mean,6:0.00}  {new string('#', (int)Math.Round(20 * bins[i] / mean))}");
         double Part(int from, int to) => bins.Skip(from / BinMicros).Take((to - from) / BinMicros).Sum() / (double)((to - from) / BinMicros) / mean;
         Console.WriteLine($"by parts: 100 to 500 us {Part(100, 500):0.00}, 500 to 1000 us {Part(500, 1000):0.00}, 1000 to 1500 us {Part(1000, 1500):0.00}");
+        Console.WriteLine($"note: {(note is null ? "none" : note[..note.IndexOf('(')])}");
         return 0;
+    }
+}
+
+/// <summary>
+/// One long recording of an app whose threads come and go, as those of a thread pool do. The sampler keeps a handle and
+/// some state for every thread: what it keeps must not grow with the threads that have ended.
+/// </summary>
+static unsafe class Long
+{
+    public static int Run(int seconds, bool sampler)
+    {
+        var stop = false;
+        long started = 0;
+        var starters = Enumerable.Range(0, 2).Select(_ => new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                var threads = Enumerable.Range(0, 8).Select(_ => new Thread(() => { Thread.SpinWait(200_000); Thread.Sleep(30); })).ToArray();
+                foreach (var t in threads) t.Start();
+                foreach (var t in threads) t.Join();
+                Interlocked.Add(ref started, threads.Length);
+            }
+        }) { IsBackground = true }).ToArray();
+        foreach (var t in starters) t.Start();
+        Thread.Sleep(2000);
+        using var source = sampler ? new WindowsCpuSource(1_000_000) : null;
+        source?.Start();
+        source?.OpenWindow(Stopwatch.GetTimestamp());
+        var lines = new List<(double Seconds, int Handles, double Private)>();
+        var clock = Stopwatch.StartNew();
+        while (clock.Elapsed.TotalSeconds < seconds)
+        {
+            Thread.Sleep(Math.Max(1000, seconds * 1000 / 12));
+            // A Thread object of .NET holds a handle until it is finalized: those are not the sampler's.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            using var process = Process.GetCurrentProcess();
+            lines.Add((clock.Elapsed.TotalSeconds, process.HandleCount, process.PrivateMemorySize64 / 1048576.0));
+            Console.WriteLine($"{(sampler ? "recording" : "no sampler")}, after {lines[^1].Seconds,5:0} s: {Interlocked.Read(ref started),7} threads have ended, handles {lines[^1].Handles}, private {lines[^1].Private:0.0} MB, GC heap {GC.GetTotalMemory(false) / 1048576.0:0.0} MB, the sampler holds {source?.Held}");
+        }
+        // The handles of the process say little: the runtime closes those of its own ended threads when it likes.
+        var held = source?.Held ?? default;
+        source?.CloseWindow(Stopwatch.GetTimestamp());
+        var samples = source?.Stop().Samples;
+        Volatile.Write(ref stop, true);
+        foreach (var t in starters) t.Join();
+        // From the first quarter on: the pool of the runtime and the like settle first.
+        var from = lines[lines.Count / 4];
+        var grown = lines[^1].Handles - from.Handles;
+        Console.WriteLine($"{samples} samples; handles grew by {grown} from {from.Seconds:0} s to the end, private memory by {lines[^1].Private - from.Private:0.0} MB");
+        if (held.Listed + held.Retiring <= 200) return 0;
+        Console.WriteLine($"WRONG: the sampler holds the handles of {held.Listed} + {held.Retiring} threads, of which some 20 are alive");
+        return 3;
     }
 }

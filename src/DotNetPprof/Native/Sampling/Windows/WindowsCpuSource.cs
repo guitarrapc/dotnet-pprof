@@ -45,6 +45,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         public ulong Sampled;       // those that samples in the window have
         public ulong Total => End.GetValueOrDefault() is var end && end > Baseline ? end - Baseline : 0;
         public string? Name;
+        public long Looks;          // samples taken of it
+        public bool Counted;        // it ended, or the recording did, while the window was open: its CPU time is the window's
 
         // The samples whose values are not given yet.
         public readonly List<ulong> Frames = [];
@@ -57,7 +59,10 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private readonly X64Unwinder _unwinder = new();
     private readonly ulong[] _frames = new ulong[MaxFrames];
     private readonly Dictionary<int, ThreadState> _threads = [];
-    private readonly List<ThreadState> _finished = [];
+    // Of the threads that are done, in cycles. Nothing is kept per thread that has ended: an app can start and end
+    // threads for as long as it is recorded.
+    private ulong _total, _without, _counted;
+    private ulong _atTicks; // of threads that were often found just woken: see QualityIssueKind.StartsAtClockTicks
     private readonly Stack<int> _freeSlots = new();
     private readonly List<ThreadState> _retiring = [];
     private readonly HashSet<int> _listed = [];
@@ -97,7 +102,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     {
         try
         {
-            if (dpp_sampler_size() != sizeof(NativeSampler)) throw new ProfilerUnavailableException($"{SamplerLibrary}.dll is of another version of DotNetPprof.");
+            if (dpp_sampler_size() != (uint)(sizeof(NativeSampler) | sizeof(NativeSlot) << 16)) throw new ProfilerUnavailableException($"{SamplerLibrary}.dll is of another version of DotNetPprof.");
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
@@ -116,7 +121,6 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
         _native->Processors = s_processors;
-        _native->Options = uint.Parse(Environment.GetEnvironmentVariable("DPP_OPTIONS") ?? "0"); // EXPERIMENT
         _native->CyclesPerMillisecond = Math.Max(1, (long)(1e6 / s_nanosPerCycle.Value));
         _native->LockLoader = lockLoader;
         _native->UnlockLoader = unlockLoader;
@@ -148,9 +152,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     public string CpuComment =>
         "dotnet-pprof: on-CPU, sampled by the OS (Windows): at random moments the threads that are on a CPU are stopped for some microseconds; " +
         "CPU time of each thread from its cycle counter, user and kernel mode; stacks by unwind tables; " +
-        $"the threads were looked at {Statistics.Ticks} times: a function that ran at only a few of those moments can be far off by chance; " +
-        $"{Statistics.Exact} of the looks were at moments of their own, the others right after an interrupt of the clock, as no core was idle: " +
-        "those see too seldom or too often what a thread does in the first millisecond after a wait";
+        "a function that runs for less than about 1 ms at a time right after a Sleep or a timer is approximate (every look is right after an interrupt of the clock, which also wakes such threads); " +
+        $"the threads were looked at {Statistics.Ticks} times: a function that ran at only a few of those moments can be far off by chance";
 
     public void OpenWindow(long start)
     {
@@ -172,6 +175,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             _processCycles = cycles - _processCycles;
         }
     }
+
+    /// <summary>For tests: the threads whose handles are held now (listed, and ended with a slot not yet given back).</summary>
+    internal (int Listed, int Retiring) Held { get { lock (_gate) return (_threads.Count, _retiring.Count); } }
 
     private static ulong Cycles(ThreadState thread) => QueryThreadCycleTime(thread.Handle, out var cycles) != 0 ? cycles : thread.Last;
 
@@ -224,6 +230,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         var cycles = record->Cycles - since;
         thread.Last = record->Cycles;
         thread.Sampled += cycles;
+        thread.Looks++;
         RecordHook?.Invoke(record);
         var sp = record->Registers[4];
         var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
@@ -271,6 +278,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         foreach (var thread in free)
         {
             Share(thread);
+            Count(thread);
             CloseHandle(thread.Handle);
             _freeSlots.Push(thread.Slot);
             _retiring.Remove(thread);
@@ -313,7 +321,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             if (_listed.Contains(tid)) continue;
             _threads.Remove(tid);
             Finish(thread);
-            if (thread.Slot < 0) { CloseHandle(thread.Handle); continue; }
+            if (thread.Slot < 0) { Count(thread); CloseHandle(thread.Handle); continue; }
             Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
             _retiring.Add(thread);
         }
@@ -331,6 +339,12 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         if (_set.LossRatio > 0)
             _set.Note(QualityIssueKind.RecordsLost,
                 $"{lost} samples ({_set.LossRatio:P2}) found no room, because the reader could not keep up: their CPU time is with the next sample of the thread", degrades: _set.LossRatio > 0.01);
+        if (_atTicks > total / 20)
+            _set.Note(QualityIssueKind.StartsAtClockTicks,
+                $"{100.0 * _atTicks / total:0} % of the CPU time is of threads that often began to run at a tick of the system clock (after a Sleep, a timer, a wait with a timeout). " +
+                "The sampler looks at those same ticks, so it sees such a thread at the same few moments after each wait: a function that runs for less than about 1 ms right after the wait " +
+                "can show far too little or too much (0.1 to 1.4 times its CPU time were measured), and the functions that run after it have the difference. " +
+                "Functions that run for a millisecond or more at a time are right", degrades: false);
         if (_unlisted > 0)
             _set.Note(QualityIssueKind.ThreadsNotSampled, $"{_unlisted} threads were not sampled (more than {MaxThreads} at once): their CPU time is in the frame [cpu time without a sample]", degrades: true);
         if (without > total / 10 && Nanos(without) > 10_000_000)
@@ -342,7 +356,23 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     {
         thread.End ??= Cycles(thread);
         thread.Name = NameOf(thread.Handle) ?? thread.Name;
-        if (_from != long.MaxValue) _finished.Add(thread);
+        thread.Counted = _from != long.MaxValue;
+    }
+
+    // Once the samples of the thread have their values.
+    private void Count(ThreadState thread)
+    {
+        if (!thread.Counted) return;
+        thread.Counted = false;
+        _counted += thread.Total;
+        if (thread.Own) return;
+        _total += thread.Total;
+        _without += thread.Total - Math.Min(thread.Total, thread.Sampled);
+        // The slot is still the thread's: the loop has let go of it, or has ended.
+        if (thread.Slot >= 0 && _native->Slots[thread.Slot].Woken is var woken and >= 20 && woken * 20 > woken + (ulong)thread.Looks) _atTicks += thread.Total;
+        if (thread.Name is { } name) _set.NameThread(thread.Tid, name);
+        if (thread.Total > thread.Sampled && Nanos(thread.Total - thread.Sampled) is var rest and > 0)
+            _set.AddMeasured(thread.Tid, [SampleSet.WithoutSampleFrame], 1, rest);
     }
 
     /// <summary>The threads of this process, from a snapshot of it alone: Process.Threads walks every process of the machine.</summary>
@@ -353,7 +383,10 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         {
             if (PssWalkMarkerCreate(0, out var marker) != 0) return false;
             var entry = stackalloc byte[PssThreadEntrySize];
-            while (PssWalkSnapshot(snapshot, PssWalkThreads, marker, entry, PssThreadEntrySize) == 0) ids.Add(*(int*)(entry + PssThreadEntryThreadId));
+            // A thread that has ended stays in the list for as long as anyone holds a handle of it, as this sampler does:
+            // it must not count as there, or its handle would be held to the end of the recording.
+            while (PssWalkSnapshot(snapshot, PssWalkThreads, marker, entry, PssThreadEntrySize) == 0)
+                if ((*(uint*)(entry + PssThreadEntryFlags) & PssThreadTerminated) == 0) ids.Add(*(int*)(entry + PssThreadEntryThreadId));
             PssWalkMarkerFree(marker);
             return ids.Count > 0;
         }
@@ -399,17 +432,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             foreach (var thread in _threads.Values.Concat(_retiring)) Share(thread);
             foreach (var thread in _threads.Values) Finish(thread);
             Statistics = *_native;
-            ulong total = 0, without = 0, listed = 0;
-            foreach (var thread in _finished)
-            {
-                listed += thread.Total;
-                if (thread.Own) continue;
-                total += thread.Total;
-                without += thread.Total - Math.Min(thread.Total, thread.Sampled);
-                if (thread.Name is { } name) _set.NameThread(thread.Tid, name);
-                if (thread.Total > thread.Sampled && Nanos(thread.Total - thread.Sampled) is var rest and > 0)
-                    _set.AddMeasured(thread.Tid, [SampleSet.WithoutSampleFrame], 1, rest);
-            }
+            foreach (var thread in _threads.Values.Concat(_retiring)) Count(thread);
+            ulong total = _total, without = _without, listed = _counted;
             // Threads that started and ended from one list to the next are in the time of the process alone.
             if (_to != long.MaxValue && _processCycles > listed && _processCycles - listed is var unseen && Nanos(unseen) > 1_000_000)
             {

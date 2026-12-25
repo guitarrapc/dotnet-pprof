@@ -137,7 +137,7 @@ public partial class WindowsSamplerTests
     public void The_native_part_has_the_layout_that_the_managed_part_expects()
     {
         SkipElsewhere();
-        Assert.Equal((uint)Unsafe.SizeOf<NativeSampler>(), WindowsInterop.dpp_sampler_size());
+        Assert.Equal((uint)(Unsafe.SizeOf<NativeSampler>() | Unsafe.SizeOf<NativeSlot>() << 16), WindowsInterop.dpp_sampler_size());
     }
 
     [Fact]
@@ -216,9 +216,49 @@ public partial class WindowsSamplerTests
         var used = (process.TotalProcessorTime - before).TotalMilliseconds;
         source.CloseWindow(Stopwatch.GetTimestamp());
         var total = source.Stop().Stacks.Sum(s => s.Value) / 1e6;
-        // Less the sampler's own threads, whose loop may use a quarter of a core while one is idle; the OS counts steps of
-        // 15.6 ms. Without the threads that ended before a sample, next to nothing would be left.
-        Assert.InRange(total, used * 0.6 - 50, used * 1.1 + 50);
+        Assert.InRange(total, used * 0.75 - 50, used * 1.1 + 50); // less the sampler's own threads; the OS counts steps of 15.6 ms
+    }
+
+    [Fact]
+    public void A_thread_that_has_ended_is_let_go_of_while_the_recording_goes_on()
+    {
+        SkipElsewhere();
+        using var source = new WindowsCpuSource(1_000_000);
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        var before = source.Held.Listed;
+        for (var i = 0; i < 400; i++)
+        {
+            var thread = new Thread(() => Thread.SpinWait(20_000));
+            thread.Start();
+            thread.Join();
+        }
+        Thread.Sleep(500); // the threads are listed every 20 ms
+        var held = source.Held;
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        source.Stop();
+        // Windows lists a thread that has ended for as long as a handle of it is open: the sampler's own must not keep it there.
+        Assert.InRange(held.Listed + held.Retiring, 0, before + 50);
+    }
+
+    [Fact]
+    public void Threads_that_begin_to_run_at_the_ticks_of_the_clock_are_told()
+    {
+        SkipElsewhere();
+        var stop = false;
+        // After a Sleep a thread goes on at a tick of the clock, where the sampler looks too.
+        var threads = Enumerable.Range(0, 2).Select(_ => new Thread(() => { while (!Volatile.Read(ref stop)) { Thread.Sleep(2); Thread.SpinWait(30_000); } }) { IsBackground = true }).ToArray();
+        foreach (var t in threads) t.Start();
+        using var source = new WindowsCpuSource(1_000_000);
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        Thread.Sleep(4000);
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        var set = source.Stop();
+        Volatile.Write(ref stop, true);
+        foreach (var t in threads) t.Join();
+        var note = Assert.Single(set.Notes, n => n.Kind == QualityIssueKind.StartsAtClockTicks);
+        Assert.False(note.Degrades);
     }
 
     [Fact]
