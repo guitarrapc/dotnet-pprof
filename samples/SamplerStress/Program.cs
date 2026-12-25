@@ -429,14 +429,54 @@ static unsafe partial class Stress
                 $"{System.Runtime.JitInfo.GetCompiledMethodCount()} methods compiled, {System.Runtime.JitInfo.GetCompiledILBytes() / 1024} KB of IL, {AppDomain.CurrentDomain.GetAssemblies().Length} assemblies, {Process.GetCurrentProcess().Threads.Count} threads";
         }
 
+        // Where the private memory is, by the allocation that it is in: the reservations of the GC (some hundred GB,
+        // of which it commits what it uses), the stacks of the threads (an allocation with a guard page), and the rest
+        // (the native heaps, and what the runtime and others allocate directly). Of the rest, those that grew most
+        // since the first line.
+        static string Places()
+        {
+            if (!OperatingSystem.IsWindows()) return "";
+            var all = new Dictionary<ulong, (double Committed, double Size, bool Guard)>();
+            MemoryInformation info;
+            for (ulong at = 0x10000; WindowsInterop.VirtualQuery((void*)at, &info, (nuint)sizeof(MemoryInformation)) != 0; at = info.Base + info.Size)
+            {
+                if (info.State == 0x10000 || info.Type != 0x20000) continue;
+                all.TryGetValue(info.AllocationBase, out var a);
+                all[info.AllocationBase] = (a.Committed + (info.State == 0x1000 ? info.Size : 0), a.Size + info.Size, a.Guard || (info.State == 0x1000 && (info.Protect & 0x100) != 0));
+            }
+            var heaps = new HashSet<ulong>();
+            var handles = stackalloc nint[256];
+            for (int i = 0, count = (int)Math.Min(GetProcessHeaps(256, handles), 256); i < count; i++) heaps.Add((ulong)handles[i]);
+            const double Mb = 1024 * 1024, Large = 1024 * Mb;
+            var gc = all.Where(a => a.Value.Size >= Large).ToList();
+            var stacks = all.Where(a => a.Value.Size < Large && a.Value.Guard).ToList();
+            var rest = all.Where(a => a.Value.Size < Large && !a.Value.Guard).ToDictionary(a => a.Key, a => a.Value);
+            var first = s_first ??= rest.ToDictionary(a => a.Key, a => a.Value.Committed);
+            var added = rest.Where(a => !first.ContainsKey(a.Key)).ToList();
+            var grown = rest.Select(a => (a.Key, a.Value, Before: first.GetValueOrDefault(a.Key))).OrderByDescending(a => a.Value.Committed - a.Before).Take(6)
+                .Select(a => $"{a.Key:x}{(heaps.Contains(a.Key) ? " (a heap)" : "")} of {a.Value.Size / Mb:0.0} MB: {a.Before / Mb:0.0} to {a.Value.Committed / Mb:0.0}");
+            var gone = first.Where(a => !rest.ContainsKey(a.Key)).Sum(a => a.Value);
+            var methods = (long)System.Runtime.JitInfo.GetCompiledMethodCount();
+            var now = Environment.TickCount64;
+            var rate = s_methodsAt == 0 ? 0 : (methods - s_methods) * 1000.0 / Math.Max(1, now - s_methodsAt);
+            (s_methods, s_methodsAt) = (methods, now);
+            return $"places: {gc.Count} reservations of 1 GB or more (the GC's) with {gc.Sum(a => a.Value.Committed) / Mb:0.0} MB committed ({string.Join(", ", gc.Select(a => $"{a.Value.Size / Large:0} GB: {a.Value.Committed / Mb:0.0}"))}); " +
+                $"{stacks.Count} stacks with {stacks.Sum(a => a.Value.Committed) / Mb:0.0} MB committed; {rest.Count} other allocations with {rest.Sum(a => a.Value.Committed) / Mb:0.0} MB committed, " +
+                $"{added.Count} of them new since the first line with {added.Sum(a => a.Value.Committed) / Mb:0.0} MB (the largest {(added.Count > 0 ? added.Max(a => a.Value.Committed) : 0) / Mb:0.0}), and {gone / Mb:0.0} MB of the first line's are gone; " +
+                $"grown most: {string.Join("; ", grown)}; {rate:0} methods compiled a second since the last line";
+        }
+
         static string Memory()
         {
             using var process = Process.GetCurrentProcess();
             var gc = GC.GetGCMemoryInfo();
             double mb = 1024 * 1024;
-            return $"memory after {Environment.TickCount64 / 1000 % 100000} s: private {process.PrivateMemorySize64 / mb:0.0} MB, of the GC {gc.TotalCommittedBytes / mb:0.0} MB (in use {GC.GetTotalMemory(false) / mb:0.0}), other {(process.PrivateMemorySize64 - gc.TotalCommittedBytes) / mb:0.0} MB, handles {process.HandleCount}; {Regions()}";
+            return $"memory after {Environment.TickCount64 / 1000 % 100000} s: private {process.PrivateMemorySize64 / mb:0.0} MB, of the GC {gc.TotalCommittedBytes / mb:0.0} MB (in use {GC.GetTotalMemory(false) / mb:0.0}), other {(process.PrivateMemorySize64 - gc.TotalCommittedBytes) / mb:0.0} MB, handles {process.HandleCount}; {Regions()}; {Places()}";
         }
     }
+
+    private static Dictionary<ulong, double>? s_first;
+    private static long s_methods, s_methodsAt;
 
     private static Dictionary<string, double> Measure(List<Worker> workers, int milliseconds)
     {
