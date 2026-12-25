@@ -299,7 +299,7 @@ static unsafe partial class Stress
         Add("deep", 2, () => Deep(2000));
 
         var stop = false;
-        var threads = workers.Select(w => new Thread(() => { w.Tid = WindowsInterop.GetCurrentThreadId(); while (!Volatile.Read(ref stop)) { w.Step(); Interlocked.Increment(ref w.Steps); } }, 4 << 20) { IsBackground = true, Name = "w " + w.Name }).ToArray();
+        var threads = workers.Select(w => new Thread(() => { if (OperatingSystem.IsWindows()) w.Tid = WindowsInterop.GetCurrentThreadId(); while (!Volatile.Read(ref stop)) { w.Step(); Interlocked.Increment(ref w.Steps); } }, 4 << 20) { IsBackground = true, Name = "w " + w.Name }).ToArray();
         var frozen = "";
         // The watch must not need the runtime: it is a managed thread too, so the caller of this program has a time limit.
         foreach (var t in threads) t.Start();
