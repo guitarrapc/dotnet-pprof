@@ -342,7 +342,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         if (_atTicks > total / 20)
             _set.Note(QualityIssueKind.StartsAtClockTicks,
                 $"{100.0 * _atTicks / total:0} % of the CPU time is of threads that often began to run at a tick of the system clock (after a Sleep, a timer, a wait with a timeout). " +
-                "The sampler looks at those same ticks: what such a thread does in its first half millisecond after the wait is nearly unseen, and that CPU time is with the functions that run after it. " +
+                "The sampler looks at those same ticks, so it sees such a thread at the same few moments after each wait: a function that runs for less than about 1 ms right after the wait " +
+                "can show far too little or too much (0.1 to 1.4 times its CPU time were measured), and the functions that run after it have the difference. " +
                 "Functions that run for a millisecond or more at a time are right", degrades: false);
         if (_unlisted > 0)
             _set.Note(QualityIssueKind.ThreadsNotSampled, $"{_unlisted} threads were not sampled (more than {MaxThreads} at once): their CPU time is in the frame [cpu time without a sample]", degrades: true);

@@ -105,8 +105,9 @@ public enum QualityIssueKind
     CodeNotSaved,
     /// <summary>
     /// Threads of the app often began to run at a tick of the system clock (after a <c>Sleep</c>, a timer, a wait with a
-    /// timeout), and the Windows sampler looks at the threads at those same ticks: what such a thread does in its first
-    /// half millisecond after the wait is nearly unseen, and its CPU time is with the functions that run after it.
+    /// timeout), and the Windows sampler looks at the threads at those same ticks, so it sees such a thread at the same
+    /// few moments after each wait: a function that runs for less than about 1 ms right after the wait can show far too
+    /// little or too much, and the functions that run after it have the difference.
     /// Functions that run for a millisecond or more at a time are right, and so is the total, so it does not degrade the profile.
     /// </summary>
     StartsAtClockTicks,
