@@ -372,6 +372,10 @@ static unsafe partial class Stress
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"at the end: {Memory()}");
+        Console.WriteLine($"at the end: {Blocks()}");
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); GC.WaitForPendingFinalizers();
+        Console.WriteLine($"after two full GCs with their finalizers: {Memory()}");
+        Console.WriteLine($"after two full GCs with their finalizers: {Blocks()}");
         Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers");
         return 0;
 
@@ -463,7 +467,70 @@ static unsafe partial class Stress
             return $"places: {gc.Count} reservations of 1 GB or more (the GC's) with {gc.Sum(a => a.Value.Committed) / Mb:0.0} MB committed ({string.Join(", ", gc.Select(a => $"{a.Value.Size / Large:0} GB: {a.Value.Committed / Mb:0.0}"))}); " +
                 $"{stacks.Count} stacks with {stacks.Sum(a => a.Value.Committed) / Mb:0.0} MB committed; {rest.Count} other allocations with {rest.Sum(a => a.Value.Committed) / Mb:0.0} MB committed, " +
                 $"{added.Count} of them new since the first line with {added.Sum(a => a.Value.Committed) / Mb:0.0} MB (the largest {(added.Count > 0 ? added.Max(a => a.Value.Committed) : 0) / Mb:0.0}), and {gone / Mb:0.0} MB of the first line's are gone; " +
-                $"grown most: {string.Join("; ", grown)}; {rate:0} methods compiled a second since the last line";
+                $"grown most: {string.Join("; ", grown)}; {rate:0} methods compiled a second since the last line; " +
+                $"{GC.GetGCMemoryInfo().FinalizationPendingCount} objects wait for their finalizer; threads that are suspended: {Suspended()}";
+        }
+
+        [DllImport("kernel32")] static extern int HeapLock(nint heap);
+        [DllImport("kernel32")] static extern int HeapUnlock(nint heap);
+        [DllImport("kernel32")] static extern int HeapWalk(nint heap, HeapEntry* entry);
+
+        // What is allocated in the native heaps, by the size of the blocks, and against the first time this was asked:
+        // blocks that are never freed show as a size whose count goes up. Some bytes of one such block say what it is.
+        static string Blocks()
+        {
+            if (!OperatingSystem.IsWindows()) return "";
+            // Nothing is allocated while a heap is locked: a GC that began then could wait for the heap, and this thread for the GC.
+            const int Most = 8_000_000;
+            var seen = new uint[Most];
+            var at = new ulong[Most];
+            var handles = stackalloc nint[256];
+            var blocks = 0;
+            for (int i = 0, count = (int)Math.Min(GetProcessHeaps(256, handles), 256); i < count; i++)
+            {
+                if (HeapLock(handles[i]) == 0) continue;
+                var entry = new HeapEntry();
+                while (blocks < Most && HeapWalk(handles[i], &entry) != 0)
+                {
+                    if ((entry.Flags & 4) == 0) continue; // not in use
+                    seen[blocks] = entry.Size;
+                    at[blocks++] = (ulong)entry.Data;
+                }
+                HeapUnlock(handles[i]);
+            }
+            var sizes = new Dictionary<uint, (long Count, ulong Example)>();
+            for (var i = 0; i < blocks; i++)
+            {
+                ref var size = ref CollectionsMarshal.GetValueRefOrAddDefault(sizes, seen[i], out _);
+                size = (size.Count + 1, at[i]);
+            }
+            var first = s_blocks ??= sizes.ToDictionary(x => x.Key, x => x.Value.Count);
+            var grown = sizes.Select(x => (Size: x.Key, x.Value.Count, More: x.Value.Count - first.GetValueOrDefault(x.Key), x.Value.Example))
+                .OrderByDescending(x => x.More * x.Size).Take(10).ToList();
+            var text = new System.Text.StringBuilder($"blocks in use: {blocks}, {sizes.Sum(x => x.Key * (double)x.Value.Count) / 1048576:0.0} MB; grown most since the first time (size: count now, more than then, MB more): ");
+            foreach (var g in grown) text.Append($"{g.Size}: {g.Count}, +{g.More}, {g.More * (double)g.Size / 1048576:0.00}; ");
+            // The block may be freed by now: read it as memory of the process that may be gone.
+            foreach (var g in grown.Take(4))
+            {
+                var bytes = new byte[Math.Min(g.Size, 48u)];
+                fixed (byte* to = bytes)
+                    if (bytes.Length > 0 && ReadProcessMemory(GetCurrentProcess(), (void*)g.Example, to, (nuint)bytes.Length, out _) != 0)
+                        text.Append($"a block of {g.Size}: {Convert.ToHexString(bytes)}; ");
+            }
+            return text.ToString();
+        }
+
+        // A thread that someone suspended and did not resume waits with this reason, for as long as it lasts.
+        static string Suspended()
+        {
+            using var process = Process.GetCurrentProcess();
+            var ids = new List<int>();
+            foreach (ProcessThread t in process.Threads)
+            {
+                try { if (t.ThreadState == System.Diagnostics.ThreadState.Wait && t.WaitReason == ThreadWaitReason.Suspended) ids.Add(t.Id); } catch (InvalidOperationException) { }
+                t.Dispose();
+            }
+            return ids.Count == 0 ? "none" : string.Join(" ", ids);
         }
 
         static string Memory()
@@ -475,6 +542,9 @@ static unsafe partial class Stress
         }
     }
 
+    private static Dictionary<uint, long>? s_blocks;
+    [DllImport("kernel32")] private static extern int ReadProcessMemory(nint process, void* address, void* buffer, nuint size, out nuint read);
+    [DllImport("kernel32")] private static extern nint GetCurrentProcess();
     private static Dictionary<ulong, double>? s_first;
     private static long s_methods, s_methodsAt;
 
@@ -856,3 +926,6 @@ static unsafe class Long
 }
 
 struct HeapSummaryData { public uint Size; public nuint Allocated, Committed, Reserved, MaxReserve; }
+
+[StructLayout(LayoutKind.Explicit, Size = 40)]
+unsafe struct HeapEntry { [FieldOffset(0)] public void* Data; [FieldOffset(8)] public uint Size; [FieldOffset(12)] public byte Overhead; [FieldOffset(13)] public byte Region; [FieldOffset(14)] public ushort Flags; }
