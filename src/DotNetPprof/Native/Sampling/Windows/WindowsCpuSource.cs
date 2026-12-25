@@ -17,6 +17,11 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
 {
     private const int MaxThreads = 8192;
     private const int RingBytes = 16 << 20;
+    // Only for SamplerStress, while it is looked into what of the sampler changes how the runtime behaves; 0 otherwise.
+    // 1: no thread is stopped (TestLockLoader never gives the lock), 2: no thread is opened, 4: the threads are listed
+    // once only, 8: the sampler's threads have the usual priority.
+    internal static int TestWithout;
+    internal static nint TestLockLoader;
     private const int MaxStackBytes = 64 << 10;
     private const int MaxFrames = 1024;
     // So many samples of a thread share the CPU time that it used from the first to the last of them, each by the time
@@ -122,7 +127,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->MaxStack = MaxStackBytes;
         _native->Processors = s_processors;
         _native->CyclesPerMillisecond = Math.Max(1, (long)(1e6 / s_nanosPerCycle.Value));
-        _native->LockLoader = lockLoader;
+        _native->LockLoader = (TestWithout & 1) != 0 ? TestLockLoader : lockLoader;
         _native->UnlockLoader = unlockLoader;
         _native->Period = _periodNanos / 100;
         _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
@@ -144,7 +149,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             ready.Signal();
             try { body(); }
             finally { ProfilerThreads.Remove(id); }
-        }) { IsBackground = true, Name = name, Priority = ThreadPriority.Highest };
+        }) { IsBackground = true, Name = name, Priority = (TestWithout & 8) != 0 ? ThreadPriority.Normal : ThreadPriority.Highest };
         thread.UnsafeStart();
         return thread;
     }
@@ -272,6 +277,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     // Under _gate: takes the threads that are new, and gives back the slots of those that ended.
     private void List(bool baseline)
     {
+        if ((TestWithout & 4) != 0 && !baseline) return;
         // Free: the loop writes no more samples of it, and those that it wrote are taken now, while the thread is known.
         var free = _retiring.FindAll(t => Volatile.Read(ref _native->Slots[t.Slot].State) == NativeSlot.Free);
         Drain();
@@ -284,7 +290,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             _retiring.Remove(thread);
         }
         _listed.Clear();
-        if (!ThreadIds(_listed)) return;
+        if (!ThreadIds(_listed) || (TestWithout & 2) != 0) return;
         // The runtime's session reader and the like: the profiler's own work is not the app's. (An id is used again once
         // its thread has ended.)
         var own = ProfilerThreads.Ids;

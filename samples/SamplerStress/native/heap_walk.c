@@ -80,6 +80,14 @@ EXPORT void *dpp_trace(void *rtl_allocate_heap, u64 size)
     return traces;
 }
 
+// In the place of LdrLockLoaderLock, for a sampler that is to stop no thread: the lock is never given.
+EXPORT int WINAPI dpp_never(u32 flags, u32 *disposition, u64 *cookie)
+{
+    (void)flags; (void)cookie;
+    *disposition = 0;
+    return -1;
+}
+
 static u32 end_after_milliseconds, end_code;
 
 static u32 WINAPI end(void *argument)
