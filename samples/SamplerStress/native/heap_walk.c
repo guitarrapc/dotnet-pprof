@@ -88,6 +88,57 @@ EXPORT int WINAPI dpp_never(u32 flags, u32 *disposition, u64 *cookie)
     return -1;
 }
 
+// Threads that are stopped and let go on, and nothing else: is it this that changes how the runtime behaves? A thread that
+// the runtime does not know goes through the given threads every period, and stops those that have run since the last time.
+// what: 1 SuspendThread and ResumeThread, 2 with GetThreadContext between them, 3 as 2 and under the loader lock.
+typedef struct
+{
+    void **threads;
+    u64 *cycles;            // of each thread at the last look
+    u32 count, period, what;
+    volatile u32 stop, done;
+    u64 stopped;
+    int (WINAPI *lock_loader)(u32 flags, u32 *disposition, u64 *cookie);
+    int (WINAPI *unlock_loader)(u32 flags, u64 cookie);
+} Suspender;
+u32 WINAPI SuspendThread(void *thread);
+u32 WINAPI ResumeThread(void *thread);
+int WINAPI GetThreadContext(void *thread, void *context);
+int WINAPI QueryThreadCycleTime(void *thread, u64 *cycles);
+static __attribute__((aligned(16))) u8 suspender_context[1232];
+
+static u32 WINAPI suspend(void *argument)
+{
+    Suspender *s = (Suspender *)argument;
+    while (!s->stop)
+    {
+        u32 i;
+        Sleep(s->period);
+        for (i = 0; i < s->count && !s->stop; i++)
+        {
+            u64 cycles = 0, cookie = 0;
+            u32 disposition = 0;
+            if (!QueryThreadCycleTime(s->threads[i], &cycles) || cycles == s->cycles[i]) continue;
+            s->cycles[i] = cycles;
+            if (s->what == 3 && (s->lock_loader(2, &disposition, &cookie) < 0 || disposition != 1)) continue;
+            if (SuspendThread(s->threads[i]) != 0xFFFFFFFF)
+            {
+                if (s->what >= 2) { *(u32 *)(suspender_context + 0x30) = 0x100003; GetThreadContext(s->threads[i], suspender_context); }
+                ResumeThread(s->threads[i]);
+                s->stopped++;
+            }
+            if (s->what == 3) s->unlock_loader(0, cookie);
+        }
+    }
+    s->done = 1;
+    return 0;
+}
+
+EXPORT int dpp_suspend(Suspender *s)
+{
+    return CreateThread(0, 0, suspend, s, 0, 0) != 0;
+}
+
 static u32 end_after_milliseconds, end_code;
 
 static u32 WINAPI end(void *argument)

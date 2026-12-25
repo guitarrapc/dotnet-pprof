@@ -251,7 +251,66 @@ static class AsyncWork
 
 static unsafe partial class Stress
 {
-    private /// <summary>
+    private /// <summary>Stops threads and lets them go on, from native code (native/heap_walk.c), as the sampler does and nothing else.</summary>
+static unsafe class Suspender
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Native { public nint* Threads; public ulong* Cycles; public uint Count, Period, What; public volatile uint Stop, Done; public ulong Stopped; public nint LockLoader, UnlockLoader; }
+    [DllImport("dpp_heap_walk")] private static extern int dpp_suspend(Native* suspender);
+    private static Native* s_native;
+    private static nint[]? s_handles;
+    private static ulong s_stopped;
+    private static int s_times;
+    public static string Told => s_times == 0 ? "" : $", {s_stopped} stops of {s_handles!.Length} threads in {s_times} stretches";
+
+    public static void Begin(List<Worker> workers, int what)
+    {
+        if (s_handles is null)
+        {
+            // The threads that there are now, once: the workers, and what the runtime and the thread pool have.
+            var only = Environment.GetEnvironmentVariable("DPP_SUSPEND_ONLY");
+            var own = WindowsInterop.GetCurrentThreadId();
+            var kinds = workers.Where(w => w.Tid != 0).ToDictionary(w => w.Tid, w => w.Name);
+            var ids = new List<uint>();
+            using var process = Process.GetCurrentProcess();
+            foreach (ProcessThread t in process.Threads)
+            {
+                var id = (uint)t.Id;
+                var kind = kinds.GetValueOrDefault(id, "runtime");
+                if (id != own && (string.IsNullOrEmpty(only) || only == kind)) ids.Add(id);
+                t.Dispose();
+            }
+            s_handles = ids.Select(id => WindowsInterop.OpenThread(WindowsInterop.ThreadSuspendResume | WindowsInterop.ThreadGetContext | WindowsInterop.ThreadQueryLimitedInformation, 0, id)).Where(h => h != 0).ToArray();
+            Console.WriteLine($"threads are stopped ({what}: 1 only that, 2 with their registers read, 3 and under the loader lock): {s_handles.Length} threads{(string.IsNullOrEmpty(only) ? "" : " of " + only)}");
+        }
+        var ntdll = NativeLibrary.Load("ntdll.dll");
+        s_native = (Native*)NativeMemory.AllocZeroed((nuint)sizeof(Native));
+        s_native->Threads = (nint*)NativeMemory.AllocZeroed((nuint)s_handles.Length, 8);
+        s_native->Cycles = (ulong*)NativeMemory.AllocZeroed((nuint)s_handles.Length, 8);
+        for (var i = 0; i < s_handles.Length; i++) s_native->Threads[i] = s_handles[i];
+        s_native->Count = (uint)s_handles.Length;
+        s_native->Period = uint.TryParse(Environment.GetEnvironmentVariable("DPP_SUSPEND_PERIOD"), out var period) && period > 0 ? period : 5;
+        s_native->What = (uint)what;
+        s_native->LockLoader = NativeLibrary.GetExport(ntdll, "LdrLockLoaderLock");
+        s_native->UnlockLoader = NativeLibrary.GetExport(ntdll, "LdrUnlockLoaderLock");
+        if (dpp_suspend(s_native) == 0) { s_native->Done = 1; Console.WriteLine("threads are not stopped: the thread for it did not start"); }
+    }
+
+    public static void End()
+    {
+        if (s_native == null) return;
+        s_native->Stop = 1;
+        while (s_native->Done == 0) Thread.Sleep(1);
+        s_stopped += s_native->Stopped;
+        s_times++;
+        NativeMemory.Free(s_native->Threads);
+        NativeMemory.Free(s_native->Cycles);
+        NativeMemory.Free(s_native);
+        s_native = null;
+    }
+}
+
+/// <summary>
 /// Who allocates the blocks of one size (DPP_TRACE_SIZE, in bytes) in the native heaps: every module's import of
 /// RtlAllocateHeap is led through native/heap_walk.c, which keeps the callers. Only for looking into a leak.
 /// </summary>
@@ -380,15 +439,19 @@ sealed class Worker { public required string Name; public required Action Step; 
             if (native)
             {
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
-                if (sampler is "none" or "ring" or "pss" or "pss-slow" or "toolhelp" or "next" or "threads" or "memory")
+                if (sampler is "none" or "ring" or "pss" or "pss-slow" or "toolhelp" or "next" or "threads" or "memory" or "suspend1" or "suspend2" or "suspend3")
                 {
                     // No sampler, but one of the things that it does besides stopping threads, for the same stretch:
                     // "ring": 16 MB of memory that come and go, as its buffer does (thought to move where the runtime puts its code: it does not);
                     // "pss": a snapshot of the threads of the process every 20 ms, from a thread of the highest priority
                     // ("pss-slow": every second; "toolhelp", "next": every 20 ms, with other ways to list the threads);
                     // "threads": three threads of the highest priority that begin and end;
-                    // "memory": its table of threads, 8192 slots of 48 bytes, from the native heap.
+                    // "memory": its table of threads, 8192 slots of 48 bytes, from the native heap;
+                    // "suspend1": threads that have run are stopped and let go on, by a native thread, every DPP_SUSPEND_PERIOD
+                    // ms (5); "suspend2": with GetThreadContext in between; "suspend3": and under the loader lock, as the
+                    // sampler does. DPP_SUSPEND_ONLY: only the workers of that kind, or "runtime": only threads that are no workers.
                     var windows = OperatingSystem.IsWindows();
+                    if (sampler.StartsWith("suspend") && windows) Suspender.Begin(workers, sampler[^1] - '0');
                     var ring = sampler == "ring" && windows ? WindowsInterop.VirtualAlloc(null, 16 << 20, WindowsInterop.MemReserve | WindowsInterop.MemCommit, WindowsInterop.PageReadWrite) : null;
                     var slots = sampler == "memory" ? NativeMemory.AllocZeroed(8192, 48) : null;
                     var over = false;
@@ -409,6 +472,7 @@ sealed class Worker { public required string Name; public required Action Step; 
                     foreach (var thread in also) thread.Join();
                     if (ring != null) WindowsInterop.VirtualFree(ring, 0, WindowsInterop.MemRelease);
                     NativeMemory.Free(slots);
+                    Suspender.End();
                     frozen = Check(workers);
                     if (frozen != "") Diagnose(workers, sampler);
                     recordings++;
@@ -462,7 +526,7 @@ sealed class Worker { public required string Name; public required Action Step; 
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"at the end: {Memory()}");
-        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers{(s_snapshots > 0 ? $", {s_snapshots} threads listed in snapshots" : "")}");
+        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers{(s_snapshots > 0 ? $", {s_snapshots} threads listed in snapshots" : "")}{Suspender.Told}");
         // A look at what is in the native heaps, after the verdict. The walk and the end of a process that stands still
         // are native code (native/heap_walk.c says why): the exit code 3 means that the process was ended.
         if (!OperatingSystem.IsWindows()) return 0;

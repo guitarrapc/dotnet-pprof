@@ -8,3 +8,7 @@ CreateThread
 Sleep
 GetCurrentProcess
 TerminateProcess
+SuspendThread
+ResumeThread
+GetThreadContext
+QueryThreadCycleTime
