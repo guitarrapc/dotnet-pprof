@@ -68,6 +68,8 @@ fi
 os_sampler() { go tool pprof -comments "$1" | grep -q "sampled by the OS (Windows)" || { go tool pprof -comments "$1"; fail "$1 is not from the Windows sampler"; }; }
 windows=""
 case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
+own_sampler=""
+if [ -n "$windows" ]; then own_sampler=Windows; elif [ "$(uname -s)" = Darwin ]; then own_sampler=macOS; fi
 if [ -n "$windows" ]; then
   # Into a variable first: grep -q ends at its match, and the pipe would fail with it (pipefail).
   said="$(go tool pprof -comments "$console/out/cpu.pb.gz")"
