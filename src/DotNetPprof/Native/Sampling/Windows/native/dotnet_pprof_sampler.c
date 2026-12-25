@@ -363,4 +363,5 @@ EXPORT u32 dpp_sampler_watch(Sampler *s, u32 milliseconds)
     return 0;
 }
 
-EXPORT u32 dpp_sampler_size(void) { return sizeof(Sampler); }
+// Of Sampler, and of Slot in the upper half: the managed side has both, and checks them.
+EXPORT u32 dpp_sampler_size(void) { return sizeof(Sampler) | sizeof(Slot) << 16; }

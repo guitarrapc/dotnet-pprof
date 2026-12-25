@@ -102,7 +102,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     {
         try
         {
-            if (dpp_sampler_size() != sizeof(NativeSampler)) throw new ProfilerUnavailableException($"{SamplerLibrary}.dll is of another version of DotNetPprof.");
+            if (dpp_sampler_size() != (uint)(sizeof(NativeSampler) | sizeof(NativeSlot) << 16)) throw new ProfilerUnavailableException($"{SamplerLibrary}.dll is of another version of DotNetPprof.");
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
