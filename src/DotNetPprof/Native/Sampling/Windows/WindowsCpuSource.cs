@@ -17,6 +17,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
 {
     private const int MaxThreads = 8192;
     private const int RingBytes = 16 << 20;
+    private static nint s_ring; // the reserved addresses of a buffer that no recording uses now
     private const int MaxStackBytes = 64 << 10;
     private const int MaxFrames = 1024;
     // So many samples of a thread share the CPU time that it used from the first to the last of them, each by the time
@@ -116,7 +117,15 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _process = OpenProcess(ProcessQueryInformation | ProcessVmRead, 0, (uint)Environment.ProcessId);
         _native = (NativeSampler*)NativeMemory.AllocZeroed((nuint)sizeof(NativeSampler));
         _native->Slots = (NativeSlot*)NativeMemory.AllocZeroed(MaxThreads, (nuint)sizeof(NativeSlot));
-        _native->Ring = (byte*)VirtualAlloc(null, RingBytes, MemReserve | MemCommit, PageReadWrite);
+        // The addresses of the buffer are reserved once and kept for the next recording; only its memory comes and goes.
+        // 16 MB of addresses that are taken and given back with every recording move where Windows puts what the app
+        // reserves in between, the code heaps of the runtime among it: in an app that makes and drops code all the time
+        // (dynamic methods, collectible assemblies) the runtime then kept adding to its table of code addresses, which
+        // it never frees, and compiled at half the speed.
+        var kept = (byte*)Interlocked.Exchange(ref s_ring, 0);
+        if (kept == null) kept = (byte*)VirtualAlloc(null, RingBytes, MemReserve, PageReadWrite);
+        _native->Ring = kept == null ? null : (byte*)VirtualAlloc(kept, RingBytes, MemCommit, PageReadWrite);
+        if (_native->Ring == null && kept != null) VirtualFree(kept, 0, MemRelease);
         if (_native->Ring == null) { Dispose(); throw new ProfilerUnavailableException("no memory for the sampler's buffer."); }
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
@@ -463,7 +472,12 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         foreach (var thread in _retiring) CloseHandle(thread.Handle);
         _threads.Clear();
         _retiring.Clear();
-        if (_native->Ring != null) VirtualFree(_native->Ring, 0, MemRelease);
+        if (_native->Ring != null)
+        {
+            // The memory goes back, the addresses stay for the next recording (a second recording at the same time has its own).
+            VirtualFree(_native->Ring, RingBytes, MemDecommit);
+            if (Interlocked.CompareExchange(ref s_ring, (nint)_native->Ring, 0) != 0) VirtualFree(_native->Ring, 0, MemRelease);
+        }
         NativeMemory.Free(_native->Slots);
         NativeMemory.Free(_native);
         _native = null;
