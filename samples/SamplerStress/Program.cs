@@ -375,8 +375,8 @@ sealed class Worker { public required string Name; public required Action Step; 
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
                 if (sampler is "none" or "ring")
                 {
-                    // "ring": no sampler, but 16 MB of memory that come and go with every stretch, as the buffer of the
-                    // sampler did with every recording before it kept its addresses.
+                    // "ring": no sampler, but 16 MB of memory that come and go with every stretch, as the buffer of the sampler
+                    // does with every recording (it was thought to move where the runtime puts its code: it does not).
                     var ring = sampler == "ring" && OperatingSystem.IsWindows() ? WindowsInterop.VirtualAlloc(null, 16 << 20, WindowsInterop.MemReserve | WindowsInterop.MemCommit, WindowsInterop.PageReadWrite) : null;
                     if (recordings % 2 == 1) under.Add(Measure(workers, 2_000)); else Thread.Sleep(300);
                     if (ring != null) WindowsInterop.VirtualFree(ring, 0, WindowsInterop.MemRelease);

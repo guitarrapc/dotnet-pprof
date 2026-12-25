@@ -13,7 +13,7 @@ internal static unsafe partial class WindowsInterop
     public const int PssWalkThreads = 3;
     public const int PssThreadEntrySize = 120, PssThreadEntryThreadId = 20, PssThreadEntryFlags = 104; // PSS_THREAD_ENTRY, 64-bit
     public const uint PssThreadTerminated = 1;
-    public const uint MemCommit = 0x1000, MemReserve = 0x2000, MemDecommit = 0x4000, MemRelease = 0x8000, PageReadWrite = 0x04;
+    public const uint MemCommit = 0x1000, MemReserve = 0x2000, MemRelease = 0x8000, PageReadWrite = 0x04;
 
     [LibraryImport(SamplerLibrary)] public static partial uint dpp_sampler_run(NativeSampler* sampler);
     [LibraryImport(SamplerLibrary)] public static partial uint dpp_sampler_watch(NativeSampler* sampler, uint milliseconds);
