@@ -400,7 +400,7 @@ sealed class Worker { public required string Name; public required Action Step; 
         {
             DotNetPprof.Native.Sampling.Windows.WindowsCpuSource.TestLockLoader = NativeLibrary.GetExport(NativeLibrary.Load("dpp_heap_walk", typeof(Stress).Assembly, null), "dpp_never");
             DotNetPprof.Native.Sampling.Windows.WindowsCpuSource.TestWithout = skipped;
-            Console.WriteLine($"the sampler is without {skipped} (1: stopping threads, 2: opening threads, 4: listing threads more than once, 8: the priority of its threads)");
+            Console.WriteLine($"the sampler is without {skipped} (1: stopping threads, 2: opening threads, 4: listing threads more than once, 8: the priority of its threads, 16: walking the stacks, 32: copying the tables of the modules with every recording)");
         }
         var workers = new List<Worker>();
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
@@ -439,7 +439,7 @@ sealed class Worker { public required string Name; public required Action Step; 
             if (native)
             {
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
-                if (sampler is "none" or "ring" or "pss" or "pss-slow" or "toolhelp" or "next" or "threads" or "memory" or "suspend1" or "suspend2" or "suspend3")
+                if (sampler is "none" or "ring" or "pss" or "pss-slow" or "toolhelp" or "next" or "threads" or "memory" or "arrays" or "suspend1" or "suspend2" or "suspend3")
                 {
                     // No sampler, but one of the things that it does besides stopping threads, for the same stretch:
                     // "ring": 16 MB of memory that come and go, as its buffer does (thought to move where the runtime puts its code: it does not);
@@ -454,6 +454,9 @@ sealed class Worker { public required string Name; public required Action Step; 
                     if (sampler.StartsWith("suspend") && windows) Suspender.Begin(workers, sampler[^1] - '0');
                     var ring = sampler == "ring" && windows ? WindowsInterop.VirtualAlloc(null, 16 << 20, WindowsInterop.MemReserve | WindowsInterop.MemCommit, WindowsInterop.PageReadWrite) : null;
                     var slots = sampler == "memory" ? NativeMemory.AllocZeroed(8192, 48) : null;
+                    // "arrays": a byte[] of the size of the table of functions of every module, as the sampler has for the
+                    // modules that it finds in stacks, anew with every recording.
+                    var arrays = sampler == "arrays" && windows ? Tables() : null;
                     var over = false;
                     var also = new List<Thread>();
                     for (var i = 0; i < (sampler == "threads" ? 3 : sampler is "pss" or "pss-slow" or "toolhelp" or "next" && windows ? 1 : 0); i++)
@@ -472,6 +475,7 @@ sealed class Worker { public required string Name; public required Action Step; 
                     foreach (var thread in also) thread.Join();
                     if (ring != null) WindowsInterop.VirtualFree(ring, 0, WindowsInterop.MemRelease);
                     NativeMemory.Free(slots);
+                    GC.KeepAlive(arrays);
                     Suspender.End();
                     frozen = Check(workers);
                     if (frozen != "") Diagnose(workers, sampler);
@@ -526,7 +530,7 @@ sealed class Worker { public required string Name; public required Action Step; 
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"at the end: {Memory()}");
-        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers{(s_snapshots > 0 ? $", {s_snapshots} threads listed in snapshots" : "")}{Suspender.Told}");
+        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers{(s_snapshots > 0 ? $", {s_snapshots} threads listed in snapshots" : "")}{Suspender.Told}{(s_tableBytes > 0 ? $", arrays of {s_tableBytes / 1024} KB in each stretch" : "")}");
         // A look at what is in the native heaps, after the verdict. The walk and the end of a process that stands still
         // are native code (native/heap_walk.c says why): the exit code 3 means that the process was ended.
         if (!OperatingSystem.IsWindows()) return 0;
@@ -742,6 +746,24 @@ sealed class Worker { public required string Name; public required Action Step; 
     [DllImport("kernel32")] private static extern int Thread32Next(nint snapshot, uint* entry);
     [DllImport("kernel32")] private static extern int CloseHandle(nint handle);
     [DllImport("ntdll")] private static extern int NtGetNextThread(nint process, nint thread, uint access, uint attributes, uint flags, out nint next);
+
+    private static long s_tableBytes;
+
+    /// <summary>An array of the size of the table of functions (the exception directory) of every module of the process.</summary>
+    private static List<byte[]> Tables()
+    {
+        var tables = new List<byte[]>();
+        using var process = Process.GetCurrentProcess();
+        foreach (ProcessModule module in process.Modules)
+        {
+            var from = (byte*)module.BaseAddress;
+            var pe = from + *(int*)(from + 0x3C);
+            var bytes = *(ushort*)(pe + 24) == 0x20B ? *(uint*)(pe + 24 + 112 + 3 * 8 + 4) : 0;
+            if (bytes is > 0 and < 64 << 20) tables.Add(new byte[bytes]);
+        }
+        s_tableBytes = tables.Sum(t => (long)t.Length);
+        return tables;
+    }
 
     /// <summary>Another way to list the threads: the snapshot of the tool help functions, which holds the threads of every process.</summary>
     private static int Toolhelp()

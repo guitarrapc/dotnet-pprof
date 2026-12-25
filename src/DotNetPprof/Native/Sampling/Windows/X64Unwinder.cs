@@ -35,6 +35,8 @@ internal sealed unsafe class X64Unwinder
     private readonly Dictionary<ulong, bool> _afterCall = [];
     private readonly List<Region> _regions = [];
     private readonly Dictionary<(ulong Start, uint Stamp), byte[]> _tables = [];
+    // Only with WindowsCpuSource.TestWithout 32 (SamplerStress): the tables of the modules, kept from one recording to the next.
+    private static readonly Dictionary<(ulong Start, uint Stamp), byte[]> s_testTables = [];
     private readonly byte[] _code = new byte[512];
     private readonly HashSet<ulong> _seen = [];
     private readonly Stack<ulong> _ways = new();
@@ -323,12 +325,15 @@ internal sealed unsafe class X64Unwinder
         ulong size = BinaryPrimitives.ReadUInt32LittleEndian(pe[(24 + 56)..]);
         if (address >= image + size) { _behind = true; _moduleError = $"address {address:x} behind the image of {size:x}"; return null; }
         var stamp = BinaryPrimitives.ReadUInt32LittleEndian(pe[8..]);
-        if (!_tables.TryGetValue((image, stamp), out var table))
+        byte[]? table;
+        lock (s_testTables) if ((WindowsCpuSource.TestWithout & 32) != 0 && s_testTables.TryGetValue((image, stamp), out var kept)) _tables[(image, stamp)] = kept;
+        if (!_tables.TryGetValue((image, stamp), out table))
         {
             uint rva = BinaryPrimitives.ReadUInt32LittleEndian(pe[(24 + 112 + 3 * 8)..]), bytes = BinaryPrimitives.ReadUInt32LittleEndian(pe[(24 + 112 + 3 * 8 + 4)..]);
             table = new byte[bytes is > 0 and < 64 << 20 ? bytes / 12 * 12 : 0];
             if (table.Length > 0 && !TryRead(image + rva, table)) table = [];
             _tables[(image, stamp)] = table;
+            lock (s_testTables) if ((WindowsCpuSource.TestWithout & 32) != 0 && table.Length > 0) s_testTables[(image, stamp)] = table;
         }
         return new Region(image, image + size, true, table);
     }

@@ -19,7 +19,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private const int RingBytes = 16 << 20;
     // Only for SamplerStress, while it is looked into what of the sampler changes how the runtime behaves; 0 otherwise.
     // 1: no thread is stopped (TestLockLoader never gives the lock), 2: no thread is opened, 4: the threads are listed
-    // once only, 8: the sampler's threads have the usual priority.
+    // once only, 8: the sampler's threads have the usual priority, 16: the stacks of the samples are not walked,
+    // 32: the tables of functions of the modules are copied once for the process, not for every recording.
     internal static int TestWithout;
     internal static nint TestLockLoader;
     private const int MaxStackBytes = 64 << 10;
@@ -238,7 +239,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         thread.Looks++;
         RecordHook?.Invoke(record);
         var sp = record->Registers[4];
-        var count = _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out var complete);
+        var complete = true;
+        var count = (TestWithout & 16) != 0 ? 0 : _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out complete);
         record->Registers[4] = sp;
         Walked++;
         if (!complete)
