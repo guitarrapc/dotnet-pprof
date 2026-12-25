@@ -16,7 +16,7 @@ var dir = args.Length > 0 ? args[0] : "out";
 Directory.CreateDirectory(dir);
 string Arg(string name, string fallback) { var i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback; }
 var sampler = Arg("--sampler", "auto") switch { "runtime" => CpuSampler.Runtime, "os" => CpuSampler.Os, _ => CpuSampler.Auto };
-var wanted = Arg("--scenario", "ordinary,parallel,bursts,busy,blocking,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
+var wanted = Arg("--scenario", "ordinary,parallel,bursts,wakes,busy,blocking,interleaved,leaves,pinvoke,oversubscribed,idle").Split(',');
 
 // Before any recording: what one cheap native call costs.
 var tinyNativeUnits = Timed.Calibrate(() => Work.TinyNative(), 2_000_000);
@@ -104,6 +104,17 @@ var scenarios = new Dictionary<string, Action>
             Timed.Run("BurstJson", () => Work.BurstJson(burstCalls[1]));
             Timed.Run("BurstSort", () => Work.BurstSort(burstCalls[0]));
             Timed.Run("BurstHash", () => Work.BurstHash(burstCalls[2]));
+        }
+    }),
+    // A little work after each wait, as a timer or a request starts it: what comes first must not have more than its share.
+    ["wakes"] = () => OnThreads(2, _ =>
+    {
+        for (var end = Stopwatch.GetTimestamp() + 4 * Stopwatch.Frequency; Stopwatch.GetTimestamp() < end;)
+        {
+            Thread.Sleep(5);
+            Timed.Run("BurstHash", () => Work.BurstHash(Math.Max(1, burstCalls[2] / 6)));
+            Timed.Run("BurstSort", () => Work.BurstSort(Math.Max(1, burstCalls[0] / 6)));
+            Timed.Run("BurstJson", () => Work.BurstJson(Math.Max(1, burstCalls[1] / 6)));
         }
     }),
     // Work between native calls that block and are not one of the runtime's own waits, as a synchronous read is:
@@ -233,20 +244,25 @@ static unsafe partial class ThreadCpu
 
     public static long Nanos()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            GetThreadTimes(GetCurrentThread(), out _, out _, out var kernel, out var user);
-            return (kernel + user) * 100;
-        }
+        if (OperatingSystem.IsWindows()) return (long)(Units() * NanosPerCycle.Value);
         long* time = stackalloc long[2];
         clock_gettime(OperatingSystem.IsMacOS() ? 16 : 3, time); // CLOCK_THREAD_CPUTIME_ID
         return time[0] * 1_000_000_000 + time[1];
     }
 
+    // GetThreadTimes goes on in steps of 15.6 ms, and whoever runs at that moment gets the whole step: threads that work
+    // for a few milliseconds at a time were at 0.6 to 1.9 of their cycles there. The cycle counter has one rate; the
+    // fastest of several spins against the clock is the one that nothing interrupted.
+    private static readonly Lazy<double> NanosPerCycle = new(() => Enumerable.Range(0, 10).Min(_ =>
+    {
+        var (units, start) = (Units(), Stopwatch.GetTimestamp());
+        while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < 10) { }
+        return Stopwatch.GetElapsedTime(start).TotalNanoseconds / (Units() - units);
+    }));
+
     [LibraryImport("libc")] private static partial int clock_gettime(int clock, long* time);
     [LibraryImport("kernel32")] private static partial nint GetCurrentThread();
     [LibraryImport("kernel32")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool QueryThreadCycleTime(nint thread, out ulong cycles);
-    [LibraryImport("kernel32")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool GetThreadTimes(nint thread, out long creation, out long exit, out long kernel, out long user);
 }
 
 static partial class Work

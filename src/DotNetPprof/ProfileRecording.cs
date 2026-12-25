@@ -132,12 +132,14 @@ internal sealed class ProfileRecording
         var wantCpu = distinct.Contains(ProfileKind.Cpu);
         if (wantCpu && cpuSampler == CpuSampler.Os && !inProcess)
             throw new NotSupportedException("The OS CPU sampler records the current process only.");
+        // The Windows sampler stops threads of the app, and it is new: it runs only where it is asked for
+        // (CpuSampler.Os). Auto is the runtime's sampler there, and that is no fallback.
+        var onRequest = OperatingSystem.IsWindows();
         string? fallback = null;
-        if (wantCpu && cpuSampler == CpuSampler.Auto)
+        if (wantCpu && cpuSampler == CpuSampler.Auto && !onRequest)
             fallback = !inProcess ? "the OS sampler records the current process only"
-                : !OperatingSystem.IsLinux() ? "the OS sampler is Linux only for now"
-                : null;
-        var osCpu = wantCpu && (cpuSampler == CpuSampler.Os || (cpuSampler == CpuSampler.Auto && fallback is null));
+                : NativeRecording.CpuUnavailable;
+        var osCpu = wantCpu && (cpuSampler == CpuSampler.Os || (cpuSampler == CpuSampler.Auto && fallback is null && !onRequest));
         // The wall profile from the OS too (the runtime's SampleProfiler suspends every thread each millisecond),
         // where perf_event allows the context switches; otherwise from the runtime.
         var osWall = distinct.Contains(ProfileKind.Wall) && inProcess && OperatingSystem.IsLinux();
@@ -158,7 +160,7 @@ internal sealed class ProfileRecording
             else if (parts.Native is not null)
             {
                 try { parts.EventPipe = EventPipeRecording.Start([], pid); }
-                catch (ProfilerUnavailableException e) { parts.LinesMissing = e.Message; }
+                catch (ProfilerUnavailableException e) when (!parts.Native.NamesFromEvents) { parts.LinesMissing = e.Message; }
             }
         }, cpuFallback: fallback, allowCpuFallback: cpuSampler == CpuSampler.Auto);
     }

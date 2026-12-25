@@ -39,3 +39,26 @@ jobs:
       - name: Smoke test
         shell: bash
         run: ./scripts/smoke.sh
+      # The Windows CPU sampler stops threads of the app for microseconds: nothing may freeze, whatever they do.
+      - name: Windows CPU sampler, stacks and stress
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          app=samples/SamplerStress/bin/Release/net10.0/SamplerStress.exe
+          for check in "unwind" "walk 10" "stress 30" "exit 100" "long 40"; do
+            echo "== $check"
+            timeout -k 5 180 $app $check || { echo "::error::SamplerStress $check: exit code $? (124: no answer, 2: frozen, 3: wrong stacks, or handles left open)"; exit 1; }
+          done
+
+  native:
+    # The native part of the Windows CPU sampler in the repository is what its source gives.
+    name: dotnet_pprof_sampler.dll is its source's
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get install -y -q clang-18 lld-18 llvm-18 >/dev/null
+          ./scripts/build-native-windows.sh out
+          sha256sum out/dotnet_pprof_sampler.dll src/DotNetPprof/runtimes/win-x64/native/dotnet_pprof_sampler.dll
+          cmp out/dotnet_pprof_sampler.dll src/DotNetPprof/runtimes/win-x64/native/dotnet_pprof_sampler.dll

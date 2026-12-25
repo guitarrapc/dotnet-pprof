@@ -57,6 +57,24 @@ elif [ "$(uname -s)" = Linux ]; then
   echo "ok: -disasm shows the JIT code of Work.Hash"
 fi
 
+# The Windows sampler needs no rights, but it runs only where it is asked for (CpuSampler.Os).
+os_sampler() { go tool pprof -comments "$1" | grep -q "sampled by the OS (Windows)" || { go tool pprof -comments "$1"; fail "$1 is not from the Windows sampler"; }; }
+windows=""
+case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
+if [ -n "$windows" ]; then
+  # Into a variable first: grep -q ends at its match, and the pipe would fail with it (pipefail).
+  said="$(go tool pprof -comments "$console/out/cpu.pb.gz")"
+  case "$said" in *"is what the .NET runtime's SampleProfiler sampled"*) ;; *) echo "$said"; fail "without CpuSampler.Os the cpu profile is not from the runtime's sampler" ;; esac
+  case "$said" in *"cpu from the .NET runtime's SampleProfiler, because"*) echo "$said"; fail "the runtime's sampler is called a fallback on Windows" ;; esac
+  echo "ok: on Windows the runtime's sampler is the default, and no fallback"
+  rm -rf "$console/out"
+  (cd "$console" && dotnet run -c "$config" --no-build -- --os-sampler)
+  os_sampler "$console/out/cpu.pb.gz"
+  expect "$console/out/cpu.pb.gz" 'Work\.Hash'
+  expect "$console/out/cpu.pb.gz" '\[bcryptPrimitives\.dll\]'
+  echo "ok: the Windows sampler with CpuSampler.Os, with native frames under Work.Hash"
+fi
+
 for exit in --exit --exit-while-stopping; do
   echo "== Console sample with Environment.Exit, $exit (files written on ProcessExit, exit code kept)"
   rm -rf "$console/out"
@@ -481,6 +499,7 @@ dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/out" --nologo -v q
 if (cd "$pkg/out" && find . \( -iname 'msdia140.dll' -o -iname 'KernelTraceControl*.dll' \) ! -path './msdia140.dll') | grep -q .; then
   ls -R "$pkg/out"; fail "the output has TraceEvent's Windows native files"
 fi
+[ -f "$pkg/out/runtimes/win-x64/native/dotnet_pprof_sampler.dll" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the Windows sampler"; }
 echo "ok: the app's own msdia140.dll is kept, TraceEvent's files are not copied"
 dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/keep" -p:DotNetPprofKeepTraceEventNative=true --nologo -v q
 [ -f "$pkg/keep/amd64/msdia140.dll" ] || fail "DotNetPprofKeepTraceEventNative=true does not keep TraceEvent's files"
@@ -490,5 +509,12 @@ echo "ok: DotNetPprofKeepTraceEventNative=true keeps them"
 # each function at its own CPU time, on every OS (one that says Degraded is not held to it).
 CHECK=1 "$root/scripts/sampler-check.sh" runtime ordinary,idle || fail "a cpu profile of the runtime's sampler says Ok and is off"
 echo "ok: an Ok cpu profile of the runtime's sampler has each function at its CPU time"
+
+if [ -n "$windows" ]; then
+  # The Windows sampler, also with functions under a millisecond and with more busy threads than cores. (Not
+  # "interleaved": what its small functions cost is measured alone, and in turn they cost more.)
+  CHECK=1 "$root/scripts/sampler-check.sh" os ordinary,parallel,bursts,busy,blocking,leaves,pinvoke,oversubscribed,idle || fail "a cpu profile of the Windows sampler says Ok and is off"
+  echo "ok: a cpu profile of the Windows sampler has each function at its CPU time"
+fi
 
 echo "All smoke checks passed on $(uname -s) $(uname -m)"

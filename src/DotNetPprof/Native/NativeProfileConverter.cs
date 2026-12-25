@@ -131,9 +131,10 @@ internal static class NativeProfileConverter
         {
             var frame = frames[(address, returnAddress, epoch)];
             SourceLines.Frame source = default;
-            if (lines is not null && frame.Mapping is { } jm)
+            if (lines is not null && frame.Mapping is null) source = lines.Get(address, returnAddress, callee);
+            else if (lines is not null && frame.Mapping is { } jm)
                 source = lines.Get(address, returnAddress, callee,
-                    IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
+                    jm.LoadedImage ? (jm.File, jm.Start, null) : IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
             if (source.InlinedName is null) callee = null;
             var mappingId = frame.Mapping is not { } m ? 0
                 : frame.CodeStart != 0 && saved.TryGetValue((m, frame.CodeStart), out var file) ? file : mappingIds[m];
@@ -160,7 +161,7 @@ internal static class NativeProfileConverter
             {
                 ids[i] = LocationOf(stack[i], i > 0, i > 0 ? frames[(stack[i - 1], i > 1, epoch)].Function : null, epoch);
                 // Not the marker frames ([truncated], [kernel]): they say what is known, or have an issue of their own.
-                if (stack[i] is SampleSet.KernelFrame or SampleSet.TruncatedFrame or SampleSet.UnsampledKernelFrame) continue;
+                if (stack[i] is SampleSet.KernelFrame or SampleSet.TruncatedFrame or SampleSet.UnsampledKernelFrame or SampleSet.WithoutSampleFrame) continue;
                 var frame = frames[(stack[i], i > 0, epoch)];
                 b.Names.Count(!frame.Unnamed ? null : frame.Mapping is null ? "unknown addresses" : frame.Function, count);
             }
@@ -179,23 +180,25 @@ internal static class NativeProfileConverter
         quality.Samples = parts.Sum(p => p.Samples.Samples);
         b.AddComment($"{Prefix}samples={quality.Samples} lost={parts.Sum(p => p.Samples.Lost)} " +
             $"({parts.Max(p => p.Samples.LossRatio):P2} of the records) discarded={parts.Sum(p => p.Samples.Discarded)} throttled={parts.Sum(p => p.Samples.Throttled)}");
+        // The texts below are about perf_event and its settings; the source of another OS puts its own into the notes.
+        var perf = source == ProfileSource.Os && !OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS();
         if (source == ProfileSource.Os)
         {
             quality.LossRatio = parts.Max(p => Math.Max(p.Samples.LossRatio, p.Samples.DiscardedRatio));
-            if (parts.Sum(p => p.Samples.Lost + p.Samples.Discarded) > 0)
+            if (perf && parts.Sum(p => p.Samples.Lost + p.Samples.Discarded) > 0)
                 b.AddIssue(QualityIssueKind.RecordsLost,
                     $"the kernel dropped {parts.Max(p => p.Samples.LossRatio):P2} of the records and {parts.Max(p => p.Samples.DiscardedRatio):P2} of the off-CPU intervals " +
                     "are left out (the reader could not keep up): the values are low by about as much", degrades: true, Prefix);
         }
         // A throttled sampler took no samples for a while, and how many it missed is not known: the values are low.
         // (An event profile is refused for it before it gets here: its counts are the point.)
-        if (source == ProfileSource.Os && parts.Sum(p => p.Samples.Throttled) is var throttled and > 0)
+        if (perf && parts.Sum(p => p.Samples.Throttled) is var throttled and > 0)
             b.AddIssue(QualityIssueKind.Throttled,
                 $"the kernel throttled the sampling {throttled} times (kernel.perf_event_max_sample_rate, {Sampling.Linux.PerfEvents.MaxSampleRate()} here, " +
                 "or the interrupt time limit kernel.perf_cpu_time_max_percent): samples are missing for those stretches and how many is not known, " +
                 "so the values are low. Raise the limit, for example: sudo sysctl kernel.perf_event_max_sample_rate=100000", degrades: true, Prefix);
         // Detail, not values: the flat values stay right, only the outer callers of these stacks are missing.
-        if (parts.Sum(p => p.Samples.Truncated) is var truncated and > 0)
+        if ((perf || source != ProfileSource.Os) && parts.Sum(p => p.Samples.Truncated) is var truncated and > 0)
             b.AddIssue(QualityIssueKind.StacksTruncated, source == ProfileSource.Os
                 ? $"{truncated} of {quality.Samples} stacks deeper than kernel.perf_event_max_stack ({Sampling.Linux.PerfEventSource.StackLimit}) " +
                   "have the root [truncated]: their outer callers are missing. Raise it with: sudo sysctl kernel.perf_event_max_stack=1024"

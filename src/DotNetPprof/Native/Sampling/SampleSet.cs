@@ -34,6 +34,19 @@ internal sealed class SampleSet
     /// <summary>The one frame of the kernel time that could not be sampled (perf_event_paranoid 2): measured, not attributed.</summary>
     public const ulong UnsampledKernelFrame = 0x7FFF_FFFF_FFFF_F010UL;
 
+    /// <summary>The one frame of CPU time that the OS counted for a thread, and that no sample has.</summary>
+    public const ulong WithoutSampleFrame = 0x7FFF_FFFF_FFFF_F030UL;
+
+    /// <summary>What a frame shows that is none of the program's code, or null for an address.</summary>
+    public static string? MarkerName(ulong address) => address switch
+    {
+        KernelFrame => "[kernel]",
+        TruncatedFrame => "[truncated]",
+        UnsampledKernelFrame => "[kernel, not sampled]",
+        WithoutSampleFrame => "[cpu time without a sample]",
+        _ => null,
+    };
+
     public long Samples { get; private set; }
     /// <summary>The records the sampler read (samples, and context switches for the off-CPU sampler).</summary>
     public long Records { get; set; }
@@ -137,14 +150,25 @@ internal sealed class SampleSet
 
 /// <summary>
 /// The OS-specific half of a native CPU profile: it samples the threads of this process and hands back
-/// raw addresses. Linux uses perf_event_open; Windows (ETW or thread suspension) and macOS (Mach thread
-/// state) can implement the same contract later.
+/// raw addresses. Linux uses perf_event_open, Windows suspends the threads that run for a moment.
 /// </summary>
 internal interface ISampleSource : IDisposable
 {
     /// <summary>Starts sampling. Throws <see cref="ProfilerUnavailableException"/> when the OS refuses.</summary>
     void Start();
 
-    /// <summary>Stops sampling and returns everything recorded.</summary>
+    /// <summary>The samples from <paramref name="start"/> on count (a <see cref="System.Diagnostics.Stopwatch"/> timestamp): every part of the recording runs now.</summary>
+    void OpenWindow(long start);
+
+    /// <summary>The samples up to <paramref name="end"/> count; <see cref="Stop"/> follows.</summary>
+    void CloseWindow(long end);
+
+    /// <summary>How the cpu profile was made, for its comments.</summary>
+    string CpuComment { get; }
+
+    /// <summary>
+    /// Stops sampling and returns everything recorded. What the profile's reader should know and only this source can
+    /// say (samples lost, stacks cut, and what to do about it) is in the set's <see cref="SampleSet.Notes"/>.
+    /// </summary>
     SampleSet Stop();
 }

@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
+using DotNetPprof.Native.Sampling.Windows;
 using DotNetPprof.Native.Symbols;
 using DotNetPprof.Proto;
 
@@ -10,7 +11,8 @@ namespace DotNetPprof.Native;
 /// The profiles sampled by the operating system: the CPU profile (on-CPU samples), the block profile (off-CPU
 /// intervals from context switches), and the wall profile (both, preempted intervals included). One recording
 /// shares its samplers between the kinds: the wall profile adds no sampler to the CPU and block ones.
-/// Only the sampler is OS specific (<see cref="ISampleSource"/>); Linux has perf_event today.
+/// Only the sampler (<see cref="ISampleSource"/>) and the symbols (<see cref="ISymbolizer"/>) are OS specific: Linux has
+/// perf_event for all of them, Windows the CPU profile (<see cref="WindowsCpuSource"/>).
 /// </summary>
 internal sealed class NativeRecording
 {
@@ -27,9 +29,9 @@ internal sealed class NativeRecording
         "dotnet-pprof: wall clock from the OS (Linux perf_event): on-CPU samples of the task clock, and every interval a thread was " +
         "off the CPU (blocked or preempted) from context switches. A thread that stays blocked for the whole recording is not seen.";
 
-    private readonly LinuxSymbolizer _symbolizer;
+    private readonly ISymbolizer _symbolizer;
     private readonly bool _codeMap;
-    private PerfEventSource? _cpu;
+    private ISampleSource? _cpu;
     private PerfEventSource? _switches;
     private PerfEventSource? _event;
     private SampleSet? _eventSamples;
@@ -38,7 +40,7 @@ internal sealed class NativeRecording
     private SampleSet? _offCpuSamples;
     private long _copySystemNanos; // inside the window
 
-    private NativeRecording(LinuxSymbolizer symbolizer, bool codeMap)
+    private NativeRecording(ISymbolizer symbolizer, bool codeMap)
     {
         _symbolizer = symbolizer;
         _codeMap = codeMap;
@@ -48,14 +50,33 @@ internal sealed class NativeRecording
     public static NativeRecording Create(bool cpu)
     {
         if (!OperatingSystem.IsLinux())
-            throw new ProfilerUnavailableException(cpu
-                ? "the OS CPU sampler (used under NativeAOT) is available on Linux only for now (perf_event); Windows and macOS are planned."
-                : "the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
+        {
+            if (!cpu) throw new ProfilerUnavailableException("the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
+            if (CpuUnavailable is { } reason) throw new ProfilerUnavailableException(reason + ".");
+            NativeCode.Retain();
+            return new NativeRecording(new WindowsSymbolizer(), codeMap: false);
+        }
         var jit = RuntimeFeature.IsDynamicCodeSupported;
         if (jit) ClrCodeMap.Acquire(); // names of managed code; throws when they cannot be had
         NativeCode.Retain();
         return new NativeRecording(new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null), jit);
     }
+
+    /// <summary>Why this OS has no CPU sampler for this process, or null when it has one (which may still refuse to start).</summary>
+    public static string? CpuUnavailable =>
+        OperatingSystem.IsLinux() ? null
+        : OperatingSystem.IsWindows()
+            ? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64 ? "the OS CPU sampler on Windows is for x64 only for now"
+            : !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on Windows does not work under NativeAOT for now"
+            // It looks which threads are on a CPU: with one core there is none beside it.
+            : Environment.ProcessorCount == 1 ? "the OS CPU sampler on Windows needs more than one core" : null
+        : "the OS CPU sampler is available on Linux and Windows only for now";
+
+    /// <summary>
+    /// The names of .NET methods come from the runtime's events (<see cref="MethodNames"/>), not from a jitdump: a
+    /// recording without them would have no names at all.
+    /// </summary>
+    public bool NamesFromEvents => !_codeMap && RuntimeFeature.IsDynamicCodeSupported;
 
     public bool HasCpu => _cpu is not null;
     public bool HasSwitches => _switches is not null;
@@ -69,7 +90,9 @@ internal sealed class NativeRecording
     /// <summary>Starts the on-CPU sampler. Throws <see cref="ProfilerUnavailableException"/> with the fix when the OS refuses.</summary>
     public void StartCpu()
     {
-        var source = new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true };
+        ISampleSource source = OperatingSystem.IsLinux()
+            ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true }
+            : new WindowsCpuSource((long)Interval.TotalNanoseconds, Snapshot);
         source.Start();
         _cpu = source;
     }
@@ -123,7 +146,7 @@ internal sealed class NativeRecording
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
             _eventSamples = _event?.Stop();
-            if (_cpu is not null && _cpuSamples is not null && !_cpu.KernelSampled) AddUnsampledKernelTime(_cpuSamples);
+            if (_cpu is PerfEventSource { KernelSampled: false } perf && _cpuSamples is not null) AddUnsampledKernelTime(perf, _cpuSamples);
         }
         finally
         {
@@ -137,9 +160,9 @@ internal sealed class NativeRecording
     /// Where the kernel may not be sampled (perf_event_paranoid 2), the time the process spent in it is still part of
     /// its CPU time: one frame with the measured total (getrusage), less what the profiler's own threads spent there.
     /// </summary>
-    private void AddUnsampledKernelTime(SampleSet samples)
+    private void AddUnsampledKernelTime(PerfEventSource cpu, SampleSet samples)
     {
-        var (process, reader) = _cpu!.SystemTime;
+        var (process, reader) = cpu.SystemTime;
         var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0) - (_event?.SystemTime.Reader ?? 0) - _copySystemNanos;
         if (nanos <= 0) return;
         samples.AddMeasured(0, [SampleSet.UnsampledKernelFrame], Math.Max(1, nanos / samples.PeriodNanos), nanos);
@@ -154,13 +177,14 @@ internal sealed class NativeRecording
     public ProfileBuilder Convert(ProfileKind kind, SourceLines? lines, string? codeDirectory = null)
     {
         _symbolizer.CodeDirectory = codeDirectory;
+        if (NamesFromEvents) _symbolizer.Methods = lines?.Methods;
         if (_cpu is not null && _cpuSamples is null && _switches is not null && _offCpuSamples is null)
             throw new InvalidOperationException("Sampling is not stopped.");
         CheckLosses(kind, _cpuSamples, _offCpuSamples, _switches?.AllOffCpu);
         if (kind is ProfileKind.Event) CheckEvent(_eventSamples!, _event!);
         return kind switch
         {
-            ProfileKind.Cpu => NativeProfileConverter.Convert(_cpuSamples!, _symbolizer, lines: lines),
+            ProfileKind.Cpu => NativeProfileConverter.Convert(_cpuSamples!, _symbolizer, comment: _cpu!.CpuComment, lines: lines),
             ProfileKind.Block => NativeProfileConverter.Convert(_offCpuSamples!, _symbolizer, "delay",
                 "dotnet-pprof: off-CPU (block), Linux perf_event context switches: where a thread left the CPU without being preempted, and for how long",
                 countType: "contentions", lines: lines),

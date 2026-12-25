@@ -13,11 +13,15 @@ public static class PprofCollector
     /// once the recording runs. The HTTP endpoints use it to send the response headers early, so that the stop and
     /// the conversion do not count against the client's header timeout (go tool pprof waits 1.5 x seconds + 5 s).
     /// </summary>
-    public static async Task<ProfileBuilder> CollectAsync(ProfileKind kind, TimeSpan duration, Func<Task>? started, CancellationToken cancellationToken = default)
+    public static Task<ProfileBuilder> CollectAsync(ProfileKind kind, TimeSpan duration, Func<Task>? started, CancellationToken cancellationToken = default)
+        => CollectAsync(kind, duration, CpuSampler.Auto, started, cancellationToken);
+
+    /// <summary>The same, with the choice of who takes the samples of a cpu profile (<see cref="CpuSampler.Os"/> turns the Windows sampler on).</summary>
+    public static async Task<ProfileBuilder> CollectAsync(ProfileKind kind, TimeSpan duration, CpuSampler cpuSampler, Func<Task>? started, CancellationToken cancellationToken = default)
     {
         // A request that is already cancelled (the client went away) starts nothing.
         cancellationToken.ThrowIfCancellationRequested();
-        var recording = ProfileRecording.Start([kind]);
+        var recording = ProfileRecording.Start([kind], cpuSampler: cpuSampler);
         try
         {
             if (started is not null) await started().ConfigureAwait(false);
