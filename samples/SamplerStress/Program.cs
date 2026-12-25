@@ -462,12 +462,17 @@ sealed class Worker { public required string Name; public required Action Step; 
             if (!OperatingSystem.IsWindows()) return "";
             double code = 0, data = 0, image = 0, mapped = 0, reserved = 0;
             int codeRegions = 0, dataRegions = 0;
+            var now32 = new HashSet<ulong>();
             MemoryInformation info;
             for (ulong at = 0x10000; WindowsInterop.VirtualQuery((void*)at, &info, (nuint)sizeof(MemoryInformation)) != 0; at = info.Base + info.Size)
             {
                 if (info.State == 0x2000 && info.Type == 0x20000) reserved += info.Size;
                 if (info.State != 0x1000) continue;
                 var executable = (info.Protect & 0xF0) != 0;
+                // Where code is: the runtime keeps a table by address for it, with a node of 2048 bytes for every
+                // 32 MB, 8 GB and 2 TB of addresses that ever held code, and never frees one.
+                if (executable && info.Type != 0x1000000)
+                    for (var a = info.Base; a < info.Base + info.Size; a += 1 << 17) { now32.Add(a >> 25); s_code32.Add(a >> 25); s_code8.Add(a >> 33); s_code2.Add(a >> 41); }
                 if (info.Type == 0x20000 && executable) { code += info.Size; codeRegions++; }
                 else if (info.Type == 0x20000) { data += info.Size; dataRegions++; }
                 else if (info.Type == 0x1000000) { if ((info.Protect & 0xCC) == 0x04 || (info.Protect & 0xCC) == 0x40) image += info.Size; }
@@ -492,6 +497,7 @@ sealed class Worker { public required string Name; public required Action Step; 
             }
             catch (EntryPointNotFoundException) { }
             double mb = 1024 * 1024;
+            heaps += $"; code outside of images is in {now32.Count} areas of 32 MB now, seen so far in {s_code32.Count} of 32 MB, {s_code8.Count} of 8 GB, {s_code2.Count} of 2 TB";
             return heaps.TrimStart(';', ' ') + (heaps.Length > 0 ? "; " : "") + $"pages: private code {code / mb:0.0} MB in {codeRegions}, private data {data / mb:0.0} MB in {dataRegions}, images written to {image / mb:0.0} MB, mapped {mapped / mb:0.0} MB, private reserved {reserved / mb:0} MB; " +
                 $"{System.Runtime.JitInfo.GetCompiledMethodCount()} methods compiled, {System.Runtime.JitInfo.GetCompiledILBytes() / 1024} KB of IL, {AppDomain.CurrentDomain.GetAssemblies().Length} assemblies, {Process.GetCurrentProcess().Threads.Count} threads";
         }
@@ -632,6 +638,7 @@ sealed class Worker { public required string Name; public required Action Step; 
     }
 
     private static Dictionary<uint, long>? s_blocks;
+    private static readonly HashSet<ulong> s_code32 = [], s_code8 = [], s_code2 = [];
     [DllImport("kernel32")] private static extern int ReadProcessMemory(nint process, void* address, void* buffer, nuint size, out nuint read);
     [DllImport("kernel32")] private static extern nint GetCurrentProcess();
     private static Dictionary<ulong, double>? s_first;
