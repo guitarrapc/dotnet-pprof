@@ -46,6 +46,40 @@ EXPORT u32 dpp_heap_walk(u32 *sizes, u64 *addresses, u32 capacity)
     return blocks;
 }
 
+// Who allocates the blocks of one size: the callers of RtlAllocateHeap of ntdll.dll are led here (SamplerStress writes this
+// function into the import tables of the modules), and for a block of that size the return addresses are kept, in a table
+// that the address of the block leads to. A block at the same place in the table replaces the one before it.
+#define TRACE_FRAMES 11
+#define TRACE_BITS 17
+typedef struct { void *block; void *frames[TRACE_FRAMES]; } Trace;
+static Trace traces[1 << TRACE_BITS];
+static void *(WINAPI *allocate)(void *heap, u32 flags, u64 size);
+static u64 traced_size;
+u16 WINAPI RtlCaptureStackBackTrace(u32 skip, u32 count, void **frames, u32 *hash);
+
+EXPORT void *WINAPI dpp_allocate(void *heap, u32 flags, u64 size)
+{
+    void *block = allocate(heap, flags, size);
+    if (size == traced_size && block)
+    {
+        Trace *trace = &traces[((u64)block >> 4) * 0x9E3779B97F4A7C15ull >> (64 - TRACE_BITS)];
+        u32 i;
+        __atomic_store_n(&trace->block, 0, __ATOMIC_RELEASE);
+        i = RtlCaptureStackBackTrace(1, TRACE_FRAMES, trace->frames, 0);
+        for (; i < TRACE_FRAMES; i++) trace->frames[i] = 0;
+        __atomic_store_n(&trace->block, block, __ATOMIC_RELEASE);
+    }
+    return block;
+}
+
+// Before dpp_allocate is written anywhere. Returns the table: 1 << 17 entries of 12 pointers, the block and its 11 callers.
+EXPORT void *dpp_trace(void *rtl_allocate_heap, u64 size)
+{
+    allocate = (void *(WINAPI *)(void *, u32, u64))rtl_allocate_heap;
+    traced_size = size;
+    return traces;
+}
+
 static u32 end_after_milliseconds, end_code;
 
 static u32 WINAPI end(void *argument)

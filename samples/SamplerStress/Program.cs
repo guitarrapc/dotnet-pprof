@@ -251,7 +251,63 @@ static class AsyncWork
 
 static unsafe partial class Stress
 {
-    private sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; public uint Tid; }
+    private /// <summary>
+/// Who allocates the blocks of one size (DPP_TRACE_SIZE, in bytes) in the native heaps: every module's import of
+/// RtlAllocateHeap is led through native/heap_walk.c, which keeps the callers. Only for looking into a leak.
+/// </summary>
+static unsafe class AllocationTrace
+{
+    public static uint Size;
+    private static nint* s_table;
+    [DllImport("dpp_heap_walk")] private static extern nint* dpp_trace(nint allocate, ulong size);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] private static extern nint GetModuleHandleW(string name);
+    [DllImport("kernel32", CharSet = CharSet.Ansi, BestFitMapping = false)] private static extern nint GetProcAddress(nint module, string name);
+    [DllImport("kernel32")] private static extern int VirtualProtect(void* address, nuint size, uint protection, out uint before);
+
+    public static void Begin()
+    {
+        if (!OperatingSystem.IsWindows() || !uint.TryParse(Environment.GetEnvironmentVariable("DPP_TRACE_SIZE"), out var size) || size == 0) return;
+        var walk = NativeLibrary.Load("dpp_heap_walk", typeof(AllocationTrace).Assembly, null);
+        var to = NativeLibrary.GetExport(walk, "dpp_allocate");
+        var allocate = GetProcAddress(GetModuleHandleW("ntdll.dll"), "RtlAllocateHeap");
+        if (allocate == 0) return;
+        s_table = dpp_trace(allocate, size);
+        var written = 0;
+        using var process = Process.GetCurrentProcess();
+        foreach (ProcessModule module in process.Modules)
+        {
+            var from = (byte*)module.BaseAddress;
+            if ((nint)from == walk || module.ModuleName.Equals("ntdll.dll", StringComparison.OrdinalIgnoreCase)) continue;
+            var pe = from + *(int*)(from + 0x3C);
+            if (*(ushort*)(pe + 24) != 0x20B) continue; // PE32+
+            var imports = *(uint*)(pe + 24 + 120);
+            if (imports == 0) continue;
+            // An import descriptor: 20 bytes, the name at 12, the table of addresses at 16; the last one is empty.
+            for (var d = from + imports; *(uint*)(d + 12) != 0; d += 20)
+                for (var slot = (nint*)(from + *(uint*)(d + 16)); *slot != 0; slot++)
+                {
+                    if (*slot != allocate || VirtualProtect(slot, 8, 4, out var before) == 0) continue;
+                    *slot = to;
+                    VirtualProtect(slot, 8, before, out _);
+                    written++;
+                }
+        }
+        Size = size;
+        Console.WriteLine($"allocations of {size} bytes are traced: {written} imports of RtlAllocateHeap lead through the trace");
+    }
+
+    /// <summary>The return addresses kept for the block, innermost first; null when another block took its place in the table.</summary>
+    public static ulong[]? Callers(ulong block)
+    {
+        var entry = s_table + (nint)((block >> 4) * 0x9E3779B97F4A7C15ul >> (64 - 17)) * 12;
+        if ((ulong)entry[0] != block) return null;
+        var callers = new List<ulong>();
+        for (var i = 1; i < 12 && entry[i] != 0; i++) callers.Add((ulong)entry[i]);
+        return callers.ToArray();
+    }
+}
+
+sealed class Worker { public required string Name; public required Action Step; public long Steps; public long LastSteps; public long LastChange; public uint Tid; }
 
     // A worker without a step for 10 s: does it stand still because something left it suspended, and does it go on later?
     private static void Diagnose(List<Worker> workers, string sampler)
@@ -279,6 +335,7 @@ static unsafe partial class Stress
 
     public static int Run(int seconds, bool native, string sampler = "1")
     {
+        AllocationTrace.Begin();
         var workers = new List<Worker>();
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
         var cores = Environment.ProcessorCount;
@@ -511,6 +568,21 @@ static unsafe partial class Stress
             using var process = Process.GetCurrentProcess();
             var modules = new List<(ulong From, ulong To, string Name)>();
             foreach (ProcessModule m in process.Modules) modules.Add(((ulong)m.BaseAddress, (ulong)m.BaseAddress + (ulong)m.ModuleMemorySize, m.ModuleName));
+            if (AllocationTrace.Size != 0)
+            {
+                // Who allocated the blocks of the traced size that are still there, by the callers they share.
+                var stacks = new Dictionary<string, int>();
+                var unknown = 0;
+                for (var i = 0; i < blocks; i++)
+                {
+                    if (seen[i] != AllocationTrace.Size) continue;
+                    if (AllocationTrace.Callers(at[i]) is not { } callers) { unknown++; continue; }
+                    var stack = string.Join(" < ", callers.Select(c => modules.FirstOrDefault(m => c >= m.From && c < m.To) is { Name: { } name } m ? $"{name}+{c - m.From:x}" : $"{c:x}"));
+                    stacks[stack] = stacks.GetValueOrDefault(stack) + 1;
+                }
+                text.Append($"\n  blocks of {AllocationTrace.Size} by who allocated them ({unknown} are not in the table):");
+                foreach (var (stack, count) in stacks.OrderByDescending(x => x.Value).Take(12)) text.Append($"\n  {count} from {stack}");
+            }
             foreach (var g in grown.Take(3))
             {
                 var shown = 0;
