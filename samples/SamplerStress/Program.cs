@@ -384,12 +384,35 @@ static unsafe partial class Stress
         }
 
         // Does memory grow, and whose is it: the GC's, or native memory?
+        // What the private memory is, by the kind of its pages: code that was made at run time, the stacks and heaps
+        // (the GC's among them), the changed pages of images, and what is mapped.
+        static string Regions()
+        {
+            if (!OperatingSystem.IsWindows()) return "";
+            double code = 0, data = 0, image = 0, mapped = 0, reserved = 0;
+            int codeRegions = 0, dataRegions = 0;
+            MemoryInformation info;
+            for (ulong at = 0x10000; WindowsInterop.VirtualQuery((void*)at, &info, (nuint)sizeof(MemoryInformation)) != 0; at = info.Base + info.Size)
+            {
+                if (info.State == 0x2000 && info.Type == 0x20000) reserved += info.Size;
+                if (info.State != 0x1000) continue;
+                var executable = (info.Protect & 0xF0) != 0;
+                if (info.Type == 0x20000 && executable) { code += info.Size; codeRegions++; }
+                else if (info.Type == 0x20000) { data += info.Size; dataRegions++; }
+                else if (info.Type == 0x1000000) { if ((info.Protect & 0xCC) == 0x04 || (info.Protect & 0xCC) == 0x40) image += info.Size; }
+                else mapped += info.Size;
+            }
+            double mb = 1024 * 1024;
+            return $"pages: private code {code / mb:0.0} MB in {codeRegions}, private data {data / mb:0.0} MB in {dataRegions}, images written to {image / mb:0.0} MB, mapped {mapped / mb:0.0} MB, private reserved {reserved / mb:0} MB; " +
+                $"{System.Runtime.JitInfo.GetCompiledMethodCount()} methods compiled, {System.Runtime.JitInfo.GetCompiledILBytes() / 1024} KB of IL, {AppDomain.CurrentDomain.GetAssemblies().Length} assemblies, {Process.GetCurrentProcess().Threads.Count} threads";
+        }
+
         static string Memory()
         {
             using var process = Process.GetCurrentProcess();
             var gc = GC.GetGCMemoryInfo();
             double mb = 1024 * 1024;
-            return $"memory after {Environment.TickCount64 / 1000 % 100000} s: private {process.PrivateMemorySize64 / mb:0.0} MB, of the GC {gc.TotalCommittedBytes / mb:0.0} MB (in use {GC.GetTotalMemory(false) / mb:0.0}), other {(process.PrivateMemorySize64 - gc.TotalCommittedBytes) / mb:0.0} MB, handles {process.HandleCount}";
+            return $"memory after {Environment.TickCount64 / 1000 % 100000} s: private {process.PrivateMemorySize64 / mb:0.0} MB, of the GC {gc.TotalCommittedBytes / mb:0.0} MB (in use {GC.GetTotalMemory(false) / mb:0.0}), other {(process.PrivateMemorySize64 - gc.TotalCommittedBytes) / mb:0.0} MB, handles {process.HandleCount}; {Regions()}";
         }
     }
 
