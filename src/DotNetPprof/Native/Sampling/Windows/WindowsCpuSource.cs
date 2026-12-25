@@ -20,7 +20,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     // Only for SamplerStress, while it is looked into what of the sampler changes how the runtime behaves; 0 otherwise.
     // 1: no thread is stopped (TestLockLoader never gives the lock), 2: no thread is opened, 4: the threads are listed
     // once only, 8: the sampler's threads have the usual priority, 16: the stacks of the samples are not walked,
-    // 32: the tables of functions of the modules are copied once for the process, not for every recording.
+    // 32: the tables of functions of the modules are copied once for the process, not for every recording,
+    // 64: no memory of generated code is read (a walk ends at its first frame in generated code).
     internal static int TestWithout;
     internal static nint TestLockLoader;
     private const int MaxStackBytes = 64 << 10;

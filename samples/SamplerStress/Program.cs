@@ -21,6 +21,13 @@ using DotNetPprof.Native.Sampling.Windows;
 //   SamplerStress long <seconds> [none]  one recording while threads start and end: do handles or memory grow in it?
 //   SamplerStress managed <seconds>  the same with a sampling loop in C#, to see it freeze
 var mode = args.Length > 0 ? args[0] : "stress";
+// An exception that nobody handles ends the process here, with what it was: the runtime would write it to the event log of Windows.
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+{
+    Console.WriteLine($"UNHANDLED: {e.ExceptionObject}");
+    Console.Out.Flush();
+    Process.GetCurrentProcess().Kill();
+};
 var seconds = args.Length > 1 && int.TryParse(args[1], out var number) ? number : 30;
 return mode switch
 {
@@ -400,7 +407,7 @@ sealed class Worker { public required string Name; public required Action Step; 
         {
             DotNetPprof.Native.Sampling.Windows.WindowsCpuSource.TestLockLoader = NativeLibrary.GetExport(NativeLibrary.Load("dpp_heap_walk", typeof(Stress).Assembly, null), "dpp_never");
             DotNetPprof.Native.Sampling.Windows.WindowsCpuSource.TestWithout = skipped;
-            Console.WriteLine($"the sampler is without {skipped} (1: stopping threads, 2: opening threads, 4: listing threads more than once, 8: the priority of its threads, 16: walking the stacks, 32: copying the tables of the modules with every recording)");
+            Console.WriteLine($"the sampler is without {skipped} (1: stopping threads, 2: opening threads, 4: listing threads more than once, 8: the priority of its threads, 16: walking the stacks, 32: copying the tables of the modules with every recording, 64: reading the memory of generated code)");
         }
         var workers = new List<Worker>();
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
@@ -752,18 +759,28 @@ sealed class Worker { public required string Name; public required Action Step; 
     /// <summary>An array of the size of the table of functions (the exception directory) of every module of the process.</summary>
     private static List<byte[]> Tables()
     {
-        var tables = new List<byte[]>();
-        using var process = Process.GetCurrentProcess();
-        foreach (ProcessModule module in process.Modules)
+        // The sizes are read once (the list of the modules can fail while modules come and go, and is work of its own).
+        if (s_tableSizes is null)
         {
-            var from = (byte*)module.BaseAddress;
-            var pe = from + *(int*)(from + 0x3C);
-            var bytes = *(ushort*)(pe + 24) == 0x20B ? *(uint*)(pe + 24 + 112 + 3 * 8 + 4) : 0;
-            if (bytes is > 0 and < 64 << 20) tables.Add(new byte[bytes]);
+            var sizes = new List<int>();
+            try
+            {
+                using var process = Process.GetCurrentProcess();
+                foreach (ProcessModule module in process.Modules)
+                {
+                    var from = (byte*)module.BaseAddress;
+                    var pe = from + *(int*)(from + 0x3C);
+                    var bytes = *(ushort*)(pe + 24) == 0x20B ? *(uint*)(pe + 24 + 112 + 3 * 8 + 4) : 0;
+                    if (bytes is > 0 and < 64 << 20) sizes.Add((int)bytes);
+                }
+            }
+            catch (System.ComponentModel.Win32Exception) { return []; } // the next stretch tries again
+            s_tableSizes = sizes;
+            s_tableBytes = sizes.Sum(x => (long)x);
         }
-        s_tableBytes = tables.Sum(t => (long)t.Length);
-        return tables;
+        return s_tableSizes.Select(size => new byte[size]).ToList();
     }
+    private static List<int>? s_tableSizes;
 
     /// <summary>Another way to list the threads: the snapshot of the tool help functions, which holds the threads of every process.</summary>
     private static int Toolhelp()

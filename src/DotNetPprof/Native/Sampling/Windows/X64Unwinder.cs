@@ -85,7 +85,7 @@ internal sealed unsafe class X64Unwinder
         // A return address can be the first byte after the function (a call that does not return is its last instruction).
         var lookup = leaf ? pc : pc - 1;
         if (RegionOf(lookup) is not { Executable: true } region) return false;
-        if (region.Table is null) return StepGenerated(r, pc, region, leaf);
+        if (region.Table is null) return (WindowsCpuSource.TestWithout & 64) == 0 && StepGenerated(r, pc, region, leaf);
         // A function without a table keeps the stack pointer where it was at the call.
         if (Find(lookup, region) is not { } f) return Pop(r, Rip);
         return StepWith(f, r, leaf);
@@ -547,7 +547,7 @@ internal sealed unsafe class X64Unwinder
         if (address < 0x10000) return false;
         if (_afterCall.TryGetValue(address, out var known)) return known;
         Span<byte> before = stackalloc byte[8];
-        return _afterCall[address] = RegionOf(address - 1) is { Executable: true } && TryRead(address - 8, before) && X64Code.EndsWithCall(before);
+        return _afterCall[address] = RegionOf(address - 1) is { Executable: true } at && ((WindowsCpuSource.TestWithout & 64) == 0 || at.Table is not null) && TryRead(address - 8, before) && X64Code.EndsWithCall(before);
     }
 
     /// <summary>Tests: one frame of any code by the table entry that RtlLookupFunctionEntry gave, as a reference.</summary>
