@@ -100,8 +100,7 @@ internal sealed class NativeRecording
     {
         ISampleSource source = OperatingSystem.IsLinux()
             ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true }
-            // TEMPORARY, for the measurement of other rates: DPP_MAC_PERIOD_US.
-            : OperatingSystem.IsMacOS() ? new MacCpuSource(long.TryParse(Environment.GetEnvironmentVariable("DPP_MAC_PERIOD_US"), out var micros) ? micros * 1000 : (long)Interval.TotalNanoseconds, Snapshot)
+            : OperatingSystem.IsMacOS() ? new MacCpuSource((long)Interval.TotalNanoseconds, Snapshot)
             : new WindowsCpuSource((long)Interval.TotalNanoseconds, Snapshot);
         source.Start();
         _cpu = source;

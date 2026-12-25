@@ -11,7 +11,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using DotNetPprof;
 
-// Modes: none, runtime, os (1000 looks a second), os100 and so on (TEMPORARY: that many looks a second, macOS only).
+// Modes: none, os (the OS sampler), runtime (the runtime's sampler).
 string[] modes = Environment.GetEnvironmentVariable("MODES")?.Split(',') ?? ["none", "os", "runtime"];
 var dir = Directory.CreateTempSubdirectory("impact-").FullName;
 
@@ -26,11 +26,10 @@ switch (args.FirstOrDefault())
 IDisposable? Record(string mode)
 {
     if (mode == "none") return null;
-    Environment.SetEnvironmentVariable("DPP_MAC_PERIOD_US", mode.StartsWith("os") && mode.Length > 2 ? $"{1_000_000 / int.Parse(mode[2..])}" : null);
     return new Recording(Pprof.Start(new()
     {
         Cpu = Path.Combine(dir, $"{mode}-{Guid.NewGuid():N}.cpu.pb.gz"),
-        CpuSampler = mode.StartsWith("os") ? CpuSampler.Os : CpuSampler.Runtime,
+        CpuSampler = mode == "os" ? CpuSampler.Os : CpuSampler.Runtime,
     }));
 }
 
