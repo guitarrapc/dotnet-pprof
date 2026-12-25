@@ -407,7 +407,7 @@ sealed class Worker { public required string Name; public required Action Step; 
         {
             DotNetPprof.Native.Sampling.Windows.WindowsCpuSource.TestLockLoader = NativeLibrary.GetExport(NativeLibrary.Load("dpp_heap_walk", typeof(Stress).Assembly, null), "dpp_never");
             DotNetPprof.Native.Sampling.Windows.WindowsCpuSource.TestWithout = skipped;
-            Console.WriteLine($"the sampler is without {skipped} (1: stopping threads, 2: opening threads, 4: listing threads more than once, 8: the priority of its threads, 16: walking the stacks, 32: copying the tables of the modules with every recording, 64: reading the memory of generated code)");
+            Console.WriteLine($"the sampler is without {skipped} (1: stopping threads, 2: opening threads, 4: listing threads more than once, 8: the priority of its threads, 16: walking the stacks, 32: copying the tables of the modules with every recording, 64: reading the memory of generated code, 128: keeping what the walk of the stacks found)");
         }
         var workers = new List<Worker>();
         void Add(string name, int count, Action step) { for (var i = 0; i < count; i++) workers.Add(new Worker { Name = name, Step = step }); }
@@ -446,7 +446,7 @@ sealed class Worker { public required string Name; public required Action Step; 
             if (native)
             {
                 if (recordings % 2 == 1) rates.Add(Measure(workers, 2_000));
-                if (sampler is "none" or "ring" or "pss" or "pss-slow" or "toolhelp" or "next" or "threads" or "memory" or "arrays" or "suspend1" or "suspend2" or "suspend3")
+                if (sampler is "none" or "ring" or "pss" or "pss-slow" or "toolhelp" or "next" or "threads" or "memory" or "arrays" or "late" or "suspend1" or "suspend2" or "suspend3")
                 {
                     // No sampler, but one of the things that it does besides stopping threads, for the same stretch:
                     // "ring": 16 MB of memory that come and go, as its buffer does (thought to move where the runtime puts its code: it does not);
@@ -464,6 +464,9 @@ sealed class Worker { public required string Name; public required Action Step; 
                     // "arrays": a byte[] of the size of the table of functions of every module, as the sampler has for the
                     // modules that it finds in stacks, anew with every recording.
                     var arrays = sampler == "arrays" && windows ? Tables() : null;
+                    // "late": code of the class library that has not run before runs from the 20th stretch on, often
+                    // enough to be compiled a second time: what the walk of the stacks is to the runtime, without a sampler.
+                    if (sampler == "late" && recordings >= 20) for (var i = 0; i < 40; i++) s_late += Late(recordings * 40 + i);
                     var over = false;
                     var also = new List<Thread>();
                     for (var i = 0; i < (sampler == "threads" ? 3 : sampler is "pss" or "pss-slow" or "toolhelp" or "next" && windows ? 1 : 0); i++)
@@ -537,7 +540,7 @@ sealed class Worker { public required string Name; public required Action Step; 
         Volatile.Write(ref stop, true);
         foreach (var t in threads) if (!t.Join(10_000)) { Console.WriteLine($"FROZEN at the end: {t.Name}"); Environment.Exit(2); }
         Console.WriteLine($"at the end: {Memory()}");
-        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers{(s_snapshots > 0 ? $", {s_snapshots} threads listed in snapshots" : "")}{Suspender.Told}{(s_tableBytes > 0 ? $", arrays of {s_tableBytes / 1024} KB in each stretch" : "")}");
+        Console.WriteLine($"ok: {recordings} recordings, {threads.Length} workers{(s_snapshots > 0 ? $", {s_snapshots} threads listed in snapshots" : "")}{Suspender.Told}{(s_late != 0 ? $", late code ran ({s_late})" : "")}{(s_tableBytes > 0 ? $", arrays of {s_tableBytes / 1024} KB in each stretch" : "")}");
         // A look at what is in the native heaps, after the verdict. The walk and the end of a process that stands still
         // are native code (native/heap_walk.c says why): the exit code 3 means that the process was ended.
         if (!OperatingSystem.IsWindows()) return 0;
@@ -754,7 +757,30 @@ sealed class Worker { public required string Name; public required Action Step; 
     [DllImport("kernel32")] private static extern int CloseHandle(nint handle);
     [DllImport("ntdll")] private static extern int NtGetNextThread(nint process, nint thread, uint access, uint attributes, uint flags, out nint next);
 
-    private static long s_tableBytes;
+    private static long s_tableBytes, s_late;
+
+    /// <summary>Ordinary code of the class library, none of which makes code at run time (no compiled Regex, no serializer, no expression tree).</summary>
+    private static long Late(int i)
+    {
+        long sum = 0;
+        var words = Enumerable.Range(i, 50).Select(x => (x * 2654435761u).ToString("x8", System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        sum += words.OrderByDescending(w => w, StringComparer.Ordinal).GroupBy(w => w[0]).Select(g => g.Count()).Where(c => c > 1).Sum();
+        sum += new System.Text.RegularExpressions.Regex(@"([0-9]+)[a-f]{2,}(?<tail>\d*)$").Matches(string.Join(' ', words)).Count;
+        sum += (long)(System.Numerics.BigInteger.ModPow(i + 12345, 65537, System.Numerics.BigInteger.Pow(2, 127) - 1) % 1000);
+        var xml = new System.Xml.Linq.XElement("r", words.Take(10).Select(w => new System.Xml.Linq.XElement("w", new System.Xml.Linq.XAttribute("v", w))));
+        sum += System.Xml.Linq.XElement.Parse(xml.ToString()).Descendants("w").Count();
+        sum += new Uri($"https://example.com:8443/a/{i}/b?x={words[0]}#f").Segments.Length + System.Net.IPAddress.Parse($"10.{i % 250}.2.3").GetAddressBytes()[1];
+        sum += DateTime.Parse("2026-12-25T10:20:30Z", System.Globalization.CultureInfo.InvariantCulture).AddDays(i).ToString("R", System.Globalization.CultureInfo.GetCultureInfo("fr-FR")).Length;
+        sum += (long)(decimal.Round(1234.5678m * i / 7m, 3) % 10) + string.Format(System.Globalization.CultureInfo.GetCultureInfo("de-DE"), "{0:N2} {1:P1} {2:E3}", i * 1.5, 0.123, 1e9).Length;
+        using (var buffer = new MemoryStream())
+        {
+            using (var deflate = new System.IO.Compression.DeflateStream(buffer, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true)) deflate.Write(System.Text.Encoding.UTF8.GetBytes(string.Concat(words)));
+            sum += buffer.Length;
+        }
+        var set = System.Collections.Immutable.ImmutableSortedDictionary.CreateRange(words.Distinct().Select((w, n) => KeyValuePair.Create(w, n)));
+        sum += set.Remove(words[0]).Count + new System.Collections.Concurrent.ConcurrentDictionary<string, int>(set).Count + string.Join(',', new SortedSet<string>(words).Reverse()).Normalize(System.Text.NormalizationForm.FormKD).Length;
+        return sum;
+    }
 
     /// <summary>An array of the size of the table of functions (the exception directory) of every module of the process.</summary>
     private static List<byte[]> Tables()

@@ -21,7 +21,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     // 1: no thread is stopped (TestLockLoader never gives the lock), 2: no thread is opened, 4: the threads are listed
     // once only, 8: the sampler's threads have the usual priority, 16: the stacks of the samples are not walked,
     // 32: the tables of functions of the modules are copied once for the process, not for every recording,
-    // 64: no memory of generated code is read (a walk ends at its first frame in generated code).
+    // 64: no memory of generated code is read (a walk ends at its first frame in generated code),
+    // 128: the stacks are walked and what the walk found is thrown away.
     internal static int TestWithout;
     internal static nint TestLockLoader;
     private const int MaxStackBytes = 64 << 10;
@@ -242,6 +243,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         var sp = record->Registers[4];
         var complete = true;
         var count = (TestWithout & 16) != 0 ? 0 : _unwinder.Walk(record->Registers, (byte*)(record + 1), (int)record->StackBytes, _frames.AsSpan(0, MaxFrames - 1), out complete);
+        if ((TestWithout & 128) != 0) { count = 0; complete = true; }
         record->Registers[4] = sp;
         Walked++;
         if (!complete)
