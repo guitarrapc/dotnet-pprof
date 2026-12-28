@@ -148,13 +148,9 @@ internal sealed class NativeRecording
             "the frame \"[kernel, not sampled]\" has it. With 1 or lower (or CAP_PERFMON) it is sampled at the stack that entered the kernel.", degrades: false);
     }
 
-    /// <summary>
-    /// The profile of one kind from what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).
-    /// <paramref name="codeDirectory"/>: where to save the code of functions without a file, for <c>-disasm</c>.
-    /// </summary>
-    public ProfileBuilder Convert(ProfileKind kind, SourceLines? lines, string? codeDirectory = null)
+    /// <summary>The profile of one kind from what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).</summary>
+    public ProfileBuilder Convert(ProfileKind kind, SourceLines? lines)
     {
-        _symbolizer.CodeDirectory = codeDirectory;
         if (_cpu is not null && _cpuSamples is null && _switches is not null && _offCpuSamples is null)
             throw new InvalidOperationException("Sampling is not stopped.");
         CheckLosses(kind, _cpuSamples, _offCpuSamples, _switches?.AllOffCpu);

@@ -19,27 +19,19 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
     {
         Load();
         // Registered blocks first: they win over the perf map and the jitdump, and they know reused memory.
-        if (_registered.TryFind(lookup, epoch, out var registered))
+        if (_registered.TryFind(lookup, epoch, out NativeCode.Region registered))
         {
-            // Its code can be saved only while the memory still holds it.
-            var current = _registered.IsCurrent(lookup, registered);
-            frame = new ResolvedFrame(mapping, registered.Name, registered.Name,
-                CodeStart: current ? registered.Start : 0, CodeEnd: current ? registered.End : 0, Replaced: !current);
+            frame = new ResolvedFrame(mapping, registered.Name, registered.Name);
             return true;
         }
 
         frame = default;
-        if (!_methods.TryFind(lookup, out var generatedName, out var generatedStart, out var generatedEnd)) return false;
+        if (!_methods.TryFind(lookup, out var generatedName, out _)) return false;
         frame = ClrNames.TryFormat(generatedName, out var function, out var systemName)
-            ? new ResolvedFrame(mapping, function, systemName, generatedName.EndsWith("[OptimizedTier1OSR]", StringComparison.Ordinal),
-                CodeStart: generatedStart, CodeEnd: generatedEnd)
-            : new ResolvedFrame(mapping, generatedName, generatedName, CodeStart: generatedStart, CodeEnd: generatedEnd);
+            ? new ResolvedFrame(mapping, function, systemName, generatedName.EndsWith("[OptimizedTier1OSR]", StringComparison.Ordinal))
+            : new ResolvedFrame(mapping, generatedName, generatedName);
         return true;
     }
-
-    // Code without a registration (the jitdump, the perf map) is not known to change.
-    public bool StillRegistered(ulong start) =>
-        _registered is null || !_registered.TryFind(start, NativeCode.LatestEpoch, out NativeCode.Region region) || NativeCode.IsLive(region);
 
     /// <summary><see cref="ISymbolizer.CallTarget"/></summary>
     public ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch)

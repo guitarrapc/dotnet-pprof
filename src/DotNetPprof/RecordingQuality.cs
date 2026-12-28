@@ -76,8 +76,7 @@ public enum QualityIssueKind
     ChildProcessesExcluded,
     /// <summary>
     /// The process may not read its own memory (process_vm_readv refused, for example by a seccomp profile): the
-    /// machine code is not saved for <c>-disasm</c> (<see cref="PprofOptions.CodeDirectory"/>), and the callers that
-    /// the frame-pointer walk skips (a call in a function's prologue, a stub) are not put back. The values are right.
+    /// callers that the frame-pointer walk skips (a call in a function's prologue, a stub) are not put back. The values are right.
     /// </summary>
     CodeNotReadable,
     /// <summary>
@@ -97,11 +96,6 @@ public enum QualityIssueKind
     /// Except when the runtime dropped the events that name the methods: different methods are one frame <c>?</c> then.
     /// </summary>
     NamesMissing,
-    /// <summary>
-    /// The machine code of generated functions could not be written to <see cref="PprofOptions.CodeDirectory"/> (a full
-    /// disk, no access): <c>-disasm</c> has no code for them. The values are right.
-    /// </summary>
-    CodeNotSaved,
 }
 
 /// <summary>What a cpu or wall profile from the runtime's SampleProfiler says about itself (<see cref="QualityIssueKind.RuntimeSampler"/>).</summary>

@@ -73,58 +73,7 @@ internal static class NativeProfileConverter
         foreach (var m in symbols.Mappings.Where(m => m != main).OrderBy(m => m.File == main?.File ? 0 : 1).ThenBy(m => m.Start))
             mappingIds[m] = b.AddMapping(m.Start, m.Limit, m.FileOffset, m.File, m.BuildId);
 
-        // Generated code has no file for -disasm to read: save the code of its sampled functions, one ELF file per
-        // mapping, and point a mapping of that range at the file. By function, not by address: reused memory had other
-        // functions there before (their CodeStart is 0), and the file does not have their code.
-        var saved = new Dictionary<(CodeMapping Mapping, ulong CodeStart), ulong>();
-        if (symbols.CodeDirectory is { } codeDirectory)
-        {
-            var candidates = frames.Values.Where(f => f.Mapping is not null && f.CodeStart != 0 && f.CodeEnd > f.CodeStart &&
-                f.CodeEnd - f.CodeStart <= 16 << 20 && f.CodeStart >= f.Mapping.Start && f.CodeEnd <= f.Mapping.Limit).ToList();
-            // Unmapped meanwhile (freed code, maybe other data at the address now): not saved.
-            var refresh = true;
-            candidates = candidates.Where(f =>
-            {
-                var still = symbols.StillMapped(f.Mapping!, f.CodeStart, f.CodeEnd, refresh);
-                refresh = false;
-                return still;
-            }).ToList();
-            try
-            {
-                foreach (var group in candidates.GroupBy(f => f.Mapping!)) Save(group.Key, group);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                // Only -disasm goes without: the values and names need no file.
-                b.AddIssue(QualityIssueKind.CodeNotSaved, $"the machine code of generated functions could not be saved in {codeDirectory} for -disasm: {e.Message}",
-                    degrades: false, Prefix);
-            }
-
-            void Save(CodeMapping mapping, IEnumerable<ResolvedFrame> sampled)
-            {
-                // Named as pprof shows the function, so the -disasm regexp is the one that -list takes.
-                var list = sampled.Select(f => new CodeDump.Function(f.CodeStart, f.CodeEnd, f.Function)).DistinctBy(f => f.Start).OrderBy(f => f.Start).ToList();
-                // Functions far apart go to separate files: the bytes between them would be saved too.
-                var clusters = new List<List<CodeDump.Function>>();
-                foreach (var f in list)
-                {
-                    if (clusters.Count == 0 || f.Start > clusters[^1].Max(c => c.End) + CodeDump.MaxGap) clusters.Add([]);
-                    clusters[^1].Add(f);
-                }
-                foreach (var cluster in clusters)
-                {
-                    if (CodeDump.Write(codeDirectory, LinuxSymbolizer.MappingLabel(mapping.File).Trim('[', ']'), cluster, (mapping.Start, mapping.Limit),
-                            symbols.StillRegistered) is not { } file) continue;
-                    var id = b.AddMapping(file.Start, file.Limit, file.Offset, file.Path, null);
-                    foreach (var f in file.Functions) saved[(mapping, f.Start)] = id;
-                }
-            }
-            if (saved.Count > 0)
-                b.AddComment($"dotnet-pprof native: the code of {saved.Count} generated functions is saved in {Path.GetFullPath(codeDirectory)} for -disasm");
-        }
-
         // Under JIT, JIT code gets its source line from the JIT's events.
-        var replaced = 0;
         var locations = new Dictionary<(ulong Address, bool Return, string Function, ulong Mapping), ulong>();
         ulong LocationOf(ulong address, bool returnAddress, int epoch)
         {
@@ -134,19 +83,10 @@ internal static class NativeProfileConverter
             else if (lines is not null && frame.Mapping is { } jm)
                 source = lines.Get(address, returnAddress,
                     !jm.LoadedImage && IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
-            var mappingId = frame.Mapping is not { } m ? 0
-                : frame.CodeStart != 0 && saved.TryGetValue((m, frame.CodeStart), out var file) ? file : mappingIds[m];
+            var mappingId = frame.Mapping is { } m ? mappingIds[m] : 0;
             if (locations.TryGetValue((address, returnAddress, frame.Function, mappingId), out var id)) return id;
             if (source.File is null && frame.SourceFile is not null) source = new SourceLines.Frame(frame.SourceFile, frame.SourceLine);
-            // pprof -disasm takes the samples of a function by address alone, whatever their name or mapping: the time of
-            // replaced code would show on the instructions of the code there now. So it has no address then.
-            var shown = address;
-            if (frame.Replaced && saved.Count > 0)
-            {
-                shown = 0;
-                replaced++;
-            }
-            id = b.AddressLocation(mappingId, shown, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line);
+            id = b.AddressLocation(mappingId, address, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line);
             locations[(address, returnAddress, frame.Function, mappingId)] = id;
             return id;
         }
@@ -167,9 +107,6 @@ internal static class NativeProfileConverter
             if (state is not null) labels.Add(("thread_state", state, 0));
             b.AddSample(ids, [count, value], labels);
         }
-        if (replaced > 0)
-            b.AddComment($"dotnet-pprof native: {replaced} locations are in generated code whose memory was reused during the recording: they have no address, " +
-                "so that -disasm does not show their time on the code that is there now");
         if (repaired > 0)
             b.AddComment($"dotnet-pprof native: {repaired} stacks fixed where the frame-pointer walk skips or doubles a .NET frame (OSR or frameless methods)");
 
@@ -200,11 +137,11 @@ internal static class NativeProfileConverter
                   "have the root [truncated]: their outer callers are missing. Raise it with: sudo sysctl kernel.perf_event_max_stack=1024"
                 : $"{truncated} of {quality.Samples} stacks deeper than the {ProfileConverter.EventPipeMaxStack} frames the runtime walks have the root [truncated]: their outer callers are missing",
                 degrades: false, Prefix);
-        // Linux reads the code of this process for -disasm and for the callers the frame-pointer walk skips.
+        // Linux reads the code of this process for the callers the frame-pointer walk skips.
         if (OperatingSystem.IsLinux() && Sampling.Linux.LinuxInterop.ReadMemoryErrno is var errno and not 0)
             b.AddIssue(QualityIssueKind.CodeNotReadable,
                 $"this process may not read its own memory (process_vm_readv: {(errno == 1 ? "EPERM" : "errno " + errno)}; a seccomp profile or a sandbox " +
-                "refuses it): no machine code is saved for -disasm, and callers that the frame-pointer walk skips are not put back. " +
+                "refuses it): callers that the frame-pointer walk skips are not put back. " +
                 "Allow process_vm_readv for the app (Docker: a seccomp profile that permits it) to have them", degrades: false, Prefix);
         b.Names.AddTo(b, "they show as their library or memory area, because it has no symbols for them (native libraries: install their debug symbols; " +
             "generated code: name it with NativeCode.Register)", degrades: false, Prefix);

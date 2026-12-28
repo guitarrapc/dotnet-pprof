@@ -258,7 +258,7 @@ On Linux you can also profile a .NET app with `perf`. dotnet-pprof answers the c
 
 - **Generated code** in memfd and anonymous memory is recorded. `NativeCode.Register` (or `/tmp/perf-<pid>.map`) names the blocks; unnamed code keeps its address and the name of its mapping. See [Names for generated code](native.md#names-for-generated-code).
 - **NativeAOT**: the profile is of the AOT build itself, with C#-like names from the ELF symbols and lines from DWARF.
-- **Instructions**: `-addresses` keeps each instruction. With `PprofOptions.CodeDirectory` set, `-disasm` shows JIT code and memfd code too. See [Instruction level](native.md#instruction-level).
+- **Instructions**: `-addresses` keeps each instruction. `-disasm` works for code that is in a file (NativeAOT, native libraries). See [Instruction level](native.md#instruction-level).
 - **Allocations**: under JIT, an allocs profile shows where the C# side allocates (for example the code emitter). `-diff_base` compares two runs.
 
 Use `perf` for what dotnet-pprof does not try to reproduce:

@@ -46,7 +46,6 @@ internal sealed class LinuxSymbolizer : ISymbolizer
             return main;
         }
     }
-    public string? CodeDirectory { get; set; }
     public IEnumerable<string> Notes => _notes;
 
     // The last /proc/self/maps read, to skip the parse when nothing was mapped or unmapped since (the usual case).
@@ -90,46 +89,6 @@ internal sealed class LinuxSymbolizer : ISymbolizer
     }
 
     private readonly Dictionary<(ulong Start, ulong Limit, ulong Offset), CodeMapping> _seenByRange = new();
-
-    /// <summary>
-    /// True when [<paramref name="start"/>, <paramref name="end"/>) of <paramref name="mapping"/> is still mapped
-    /// from the same file at the same offset (the mapping may have been split or merged since: W^X permission
-    /// changes do that). Then its memory still holds what was sampled, unless the app rewrote it in place.
-    /// The memory map is read again when <paramref name="refresh"/> is set.
-    /// </summary>
-    public bool StillMapped(CodeMapping mapping, ulong start, ulong end, bool refresh = false)
-    {
-        if (refresh || _current is null)
-        {
-            var buffer = new byte[64 * 1024];
-            var length = ReadMaps(ref buffer);
-            var current = new List<(ulong Start, ulong Limit, ulong Offset, string File)>();
-            var rest = buffer.AsSpan(0, Math.Max(length, 0));
-            while (!rest.IsEmpty)
-            {
-                var n = rest.IndexOf((byte)'\n');
-                var line = n < 0 ? rest : rest[..n];
-                rest = n < 0 ? default : rest[(n + 1)..];
-                if (TryParseMapsLine(line, out var s, out var l, out var o, out var path))
-                    current.Add((s, l, o, path.IsEmpty ? "[anon]" : System.Text.Encoding.UTF8.GetString(path)));
-            }
-            _current = current;
-        }
-        // The range can span several adjacent entries now: walk them in address order.
-        var at = start;
-        foreach (var (s, l, o, file) in _current.Where(c => c.Limit > start && c.Start < end).OrderBy(c => c.Start))
-        {
-            if (s > at || file != mapping.File) return false;
-            if (file != "[anon]" && o - s != mapping.FileOffset - mapping.Start) return false;
-            at = l;
-            if (at >= end) return true;
-        }
-        return false;
-    }
-
-    private List<(ulong Start, ulong Limit, ulong Offset, string File)>? _current;
-
-    public bool StillRegistered(ulong start) => _generated.StillRegistered(start);
 
     private static bool SamePath(CodeMapping m, ReadOnlySpan<byte> path)
     {

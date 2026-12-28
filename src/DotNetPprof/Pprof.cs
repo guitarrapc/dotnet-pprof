@@ -21,14 +21,6 @@ public sealed class PprofOptions
     /// </summary>
     public CpuSampler CpuSampler { get; init; } = CpuSampler.Auto;
 
-    /// <summary>
-    /// A directory where the OS-sampled profiles (cpu, wall, block) save the machine code of the sampled functions
-    /// that have no file on disk: JIT and ReadyToRun methods, and code registered with <see cref="NativeCode.Register"/>
-    /// (for example in memfd). One small ELF file per memory mapping; the profile points at them, so
-    /// <c>pprof -disasm</c> and <c>weblist</c> show their instructions. Null (the default): nothing is saved.
-    /// </summary>
-    public string? CodeDirectory { get; init; }
-
     internal IEnumerable<(ProfileKind Kind, string Path)> Targets()
     {
         if (Cpu is not null) yield return (ProfileKind.Cpu, Cpu);
@@ -75,11 +67,9 @@ public static class Pprof
 
         // Every option is checked before the recording starts: a bad one must not leave a recording running that no
         // Stop can reach, holding the profiler for the rest of the process (DP-APP-SAFE).
-        var codeDirectory = options.CodeDirectory is { } code ? System.IO.Path.GetFullPath(code) : null;
         var recording = ProfileRecording.Start(targets.Select(t => t.Kind).ToArray(), cpuSampler: options.CpuSampler);
         try
         {
-            recording.CodeDirectory = codeDirectory;
             // Before the session: its wait for a signal comes before the session's own work on ProcessExit.
             TerminationSignals.Watch();
             var session = new PprofSession(recording, targets);

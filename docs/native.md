@@ -21,7 +21,7 @@ The OS sampler also covers what the runtime's sampler cannot:
 
 - **NativeAOT apps.** No EventPipe session and no TraceEvent on this path: the TraceEvent code is trimmed away, so an AOT app publishes without trim or AOT warnings, and the profile shows the AOT-compiled code, not a JIT run of it.
 - **Code generated at run time** (a dynamic recompiler, code in `memfd` or anonymous memory), and **native libraries** (OpenSSL, libc, your own `.so`). The SampleProfiler only sees threads while they run managed code.
-- **Instruction level.** Every frame keeps its address, so `-addresses` and `-disasm` show where in a method the time goes.
+- **Instruction level.** Every frame keeps its address, so `-addresses` shows where in a method the time goes, and `-disasm` too for code that is in a file (NativeAOT, native libraries).
 
 ```csharp
 using DotNetPprof;
@@ -76,6 +76,8 @@ NativeCode.Register(entry, length, $"bb_{guestPc:x}");
 
 - Register a block before it runs. Registrations are kept until `NativeCode.Clear()`, also when no profile runs, so blocks emitted before the profile starts are named too.
 - Code memory can be reused. A registration that overlaps an earlier one replaces it from that moment on: samples taken before keep the earlier name, samples taken after get the new one (each OS sample carries its time). `NativeCode.Clear()` after a flush of the code cache does the same for every block at once. Replaced registrations are kept only while a profile records. A registration costs about 0.5 µs (a lock, an append and a page lookup).
+- Measured on Linux x64 against the CPU clock of the thread, read around the calls, under JIT and NativeAOT. Of 132 values of blocks with at least 0.3 s of CPU time, 125 were within 7 % of the clock and all within 0.89 to 1.15; also where one address held other code at every call (0.05 to 4 ms each), with memory that was unmapped and mapped again, and with three threads doing so at once. Below 0.1 s (100 samples) it was 0.73 to 1.19: the noise of so few samples.
+- Code rewritten in place without a new registration keeps the old name.
 - The perf map has no times: for reused memory its last name wins.
 - `/tmp/perf-<pid>.map` (the perf map format, `START SIZE name` in hex) is read as well. .NET writes one for JIT code with `DOTNET_PerfMapEnabled=1`.
 - Code without a name keeps its address and gets the name of its mapping: `[memfd:<name>]`, `[anon]`. `go tool pprof -addresses` still tells the blocks apart.
@@ -89,37 +91,14 @@ $ go tool pprof -top -addresses cpu.pb.gz
 
 `-disasm` needs the binary with its symbols: publish with `-p:StripSymbols=false` (the default puts them into a separate `.dbg` file, which has no code). The `pprof` binary of github.com/google/pprof (`go install github.com/google/pprof@latest`) showed the annotated instructions with source lines; `go tool pprof` of Go 1.24 printed the routine but no instructions.
 
-### Code without a file: JIT code, memfd
-
-JIT code, ReadyToRun code and code generated into memfd or anonymous memory have no ELF file for `-disasm` to read. With `CodeDirectory` set, the OS-sampled profiles (cpu, wall, block) save the code of their sampled functions, as it is in memory when the profile is written, into small ELF files there (the code at its runtime address and a symbol per function), and the profile's mappings point at them:
-
-```csharp
-using var profile = Pprof.Start(new() { Cpu = "out/cpu.pb.gz", CodeDirectory = "out/code" });
-```
-
-```console
-$ go tool pprof -disasm 'jit_block_hot' out/cpu.pb.gz
-ROUTINE ======================== jit_block_hot
-     400ms      400ms (flat, cum) 20.84% of Total
-         .          . 7fe85ba7a000: PUSHQ BP
-         .          . 7fe85ba7a001: MOVQ SP, BP
-     400ms      400ms 7fe85ba7a004: DECQ DI                                 ;jit_block_hot memfd:sample-jit (deleted)
-         .          . 7fe85ba7a007: JNE 0x7fe85ba7a004
-```
-
-- Only code that is still mapped as it was sampled is saved: a block registered with `NativeCode.Register` and replaced by a later registration, or memory unmapped before the end, is left out (its bytes could be something else by then). Keep generated code mapped until the profile is written, as the NativeAOT sample does.
-- Samples of code that was replaced keep the earlier name, but have no address in a profile with saved code (the profile's comments say how many): pprof assigns samples to instructions by address alone, and would show their time on the code that is there now.
-- Where the code cannot be saved (a full disk, no access to `CodeDirectory`), the profile is written without it and has the issue `CodeNotSaved`.
-- Code the app rewrites in place after it ran is saved as it is at the end.
-- The files are named by mapping, address and a hash of their content, and are never changed: each profile keeps the code it was written with, also when several profiles or recordings share the directory. Files are not deleted; empty the directory when its profiles are not needed any more. Functions far apart go to separate files. The console sample (JIT) saves about 2 MB for 330 functions.
-- `go tool pprof` reads these files (its regexp may not take `$`: use `'Work\.Hash'`, not `'Work\.Hash$'`), and so does github.com/google/pprof (with objdump).
-
 ```console
 $ pprof -disasm 'IsPrime' cpu.pb.gz
          .          .      9f633: idivl	%ecx
      299ms      299ms      9f635: testl	%edx, %edx
       71ms       71ms      9f639: incl	%ecx                               ;NativeAotSample_Work__IsPrime Program.cs:44
 ```
+
+JIT code, ReadyToRun code and code generated into memfd or anonymous memory have no file for `-disasm` to read; `-addresses` works for them.
 
 ## How it works
 
@@ -153,8 +132,9 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 
 ## Limitations
 
-- **Linux** x64 and arm64, and **macOS** arm64 and x64 under JIT for the cpu profile (all run in CI). On Windows cpu and wall come from the runtime's sampler, and so does `wall` on macOS; block, event and `CodeDirectory` are Linux only. The points below are about Linux, except where they name another OS. On arm64 a leaf function that saves no frame record has its return address only in the link register: the sampler records x30 with each sample and puts the caller back when it is not already the next frame.
+- **Linux** x64 and arm64, and **macOS** arm64 and x64 under JIT for the cpu profile (all run in CI). On Windows cpu and wall come from the runtime's sampler, and so does `wall` on macOS; `block` is Linux only. The points below are about Linux, except where they name another OS. On arm64 a leaf function that saves no frame record has its return address only in the link register: the sampler records x30 with each sample and puts the caller back when it is not already the next frame.
 - **Call stacks follow frame pointers.** .NET code (JIT and NativeAOT) keeps them. Code without them loses its callers: a leaf of generated code that does not push `rbp` / `x29` shows its caller's caller, and libraries built with `-fomit-frame-pointer` cut the stack. Make generated blocks keep the frame pointer (`push rbp; mov rbp, rsp` ... `pop rbp; ret`), as the sample does.
+- **JIT code that is thrown away.** The memory of a collected `DynamicMethod` or an unloaded assembly is used again for other methods, and an address gets the last name it had: the time of the earlier method shows under the later one, and the profile does not say so. Measured with 1 ms methods made and collected in a loop: one of two methods had 0.6 of its CPU time, the other 2.6 times its own; without the collection both were right. Methods that stay loaded are not affected, tiered compilation included.
 - **Kernel time.** The cpu profile counts the time a thread spends in the kernel (system calls, page faults). Where the kernel may be sampled (`kernel.perf_event_paranoid` 1 or lower, or `CAP_PERFMON`) it is a `[kernel]` frame on top of the user stack that entered it; the kernel's own functions are not resolved. Where it may not (paranoid 2), the process's kernel time is measured (getrusage, less the profiler's own threads) and shown as one frame, `[kernel, not sampled]`, so the total is still the real CPU time.
 - Threads that exist at start are opened one by one; threads started later inherit the events (one buffer per CPU), so a short-lived thread is sampled too.
 - **Source lines of NativeAOT code** come from the DWARF line table that ILC writes, in the `.dbg` file next to the binary (the default `StripSymbols`) or in the binary itself (`-p:StripSymbols=false`); keep the `.dbg` file with the binary. A prologue gets the method's first line; compiler-generated code without lines (unboxing and P/Invoke stubs, `__managed__Main`) has none. Native libraries get lines too when their debug files are installed (`/usr/lib/debug`). Methods inlined by ILC show as their caller, on the caller's line.

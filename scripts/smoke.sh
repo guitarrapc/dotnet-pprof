@@ -46,17 +46,6 @@ go tool pprof -top "$console/out/cpu.pb.gz" | grep -E ' Work\.Hash$' >/dev/null 
   || { go tool pprof -top "$console/out/cpu.pb.gz" | head -20; fail "Work.Hash has a parameter list in its name"; }
 echo "ok: function names have no parameter list"
 
-# Instructions of JIT code: its code is saved (CodeDirectory) where the OS sampler runs (Linux).
-# Where perf_event_open is refused (perf_event_paranoid above 2, as on the arm64 runners before the
-# sysctl below), the profile comes from the SampleProfiler, which has no instruction addresses.
-if [ "$(uname -s)" = Linux ] && go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler"; then
-  echo "skip: -disasm of JIT code needs the OS sampler (perf_event_paranoid is $(cat /proc/sys/kernel/perf_event_paranoid))"
-elif [ "$(uname -s)" = Linux ]; then
-  go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | grep -Eq '^ +[^ ]+ +[^ ]+ +[0-9a-f]{8,}: ' \
-    || { go tool pprof -disasm 'Work\.Hash' "$console/out/cpu.pb.gz" 2>&1 | head -20; fail "-disasm shows no instructions of the JIT code of Work.Hash"; }
-  echo "ok: -disasm shows the JIT code of Work.Hash"
-fi
-
 # The macOS sampler needs no rights and is the default there.
 if [ "$(uname -s)" = Darwin ]; then
   go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "sampled by the OS (macOS)" ||
@@ -280,11 +269,6 @@ if [ "$(uname -s)" = Linux ]; then
       go tool pprof -peek 'jit_block_hot' "$native" | grep -q 'GeneratedCode.Run' \
         || { go tool pprof -peek 'jit_block_hot' "$native"; fail "jit_block_hot has no C# caller"; }
       echo "ok: jit_block_hot is called from GeneratedCode.Run"
-      # Its instructions, from the code saved for -disasm (x64: dec rdi; jne; arm64: subs x0, x0, #1; b.ne).
-      # The time is on the loop: on the decrement or, by skid, on the branch after it.
-      go tool pprof -disasm 'jit_block_hot' "$native" 2>&1 | grep -Eiq '[0-9.]+m?s +[0-9a-f]+: +(DECQ|JNE|SUBS|BNE)' \
-        || { go tool pprof -disasm 'jit_block_hot' "$native" 2>&1 | head -20; fail "-disasm shows no instructions of jit_block_hot"; }
-      echo "ok: -disasm shows the samples on the loop of jit_block_hot"
     fi
     # Source lines of AOT code, from the DWARF line table in the .dbg file: time on IsPrime's loop.
     loop="$(grep -n 'd \* d <= n' "$root/samples/NativeAotSample/Program.cs" | cut -d: -f1)"

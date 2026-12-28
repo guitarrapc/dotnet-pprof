@@ -29,9 +29,6 @@ internal sealed class ProfileRecording
     private readonly HashSet<ProfileKind> _nativeKinds;
     private readonly EventPipeRecording? _eventPipe;
     private readonly AotWallRecording? _aotWall;
-
-    /// <summary>Where OS-sampled profiles save the machine code of functions without a file (<see cref="PprofOptions.CodeDirectory"/>).</summary>
-    internal string? CodeDirectory { get; set; }
     private readonly string? _cpuFallback;
     private readonly string? _wallFallback;
     private string? _linesMissing;
@@ -334,7 +331,7 @@ internal sealed class ProfileRecording
                     {
                         try
                         {
-                            var profile = _native!.Convert(kind, _eventPipe?.Lines, CodeDirectory);
+                            var profile = _native!.Convert(kind, _eventPipe?.Lines);
                             profile.SetTime(window.StartTime, window.Duration);
                             if (_linesMissing is not null)
                                 profile.AddIssue(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + _linesMissing, degrades: false);
@@ -369,7 +366,7 @@ internal sealed class ProfileRecording
                 {
                     try
                     {
-                        var wall = _aotWall.Convert(window, CodeDirectory);
+                        var wall = _aotWall.Convert(window);
                         wall.SetTime(window.StartTime, window.Duration);
                         if (_wallFallback is not null) wall.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
                         result[ProfileKind.Wall] = wall;
