@@ -134,7 +134,7 @@ internal static class NativeProfileConverter
             if (lines is not null && frame.Mapping is null) source = lines.Get(address, returnAddress, callee);
             else if (lines is not null && frame.Mapping is { } jm)
                 source = lines.Get(address, returnAddress, callee,
-                    jm.LoadedImage ? (jm.File, jm.Start, null) : IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
+                    !jm.LoadedImage && IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
             if (source.InlinedName is null) callee = null;
             var mappingId = frame.Mapping is not { } m ? 0
                 : frame.CodeStart != 0 && saved.TryGetValue((m, frame.CodeStart), out var file) ? file : mappingIds[m];
@@ -181,7 +181,7 @@ internal static class NativeProfileConverter
         b.AddComment($"{Prefix}samples={quality.Samples} lost={parts.Sum(p => p.Samples.Lost)} " +
             $"({parts.Max(p => p.Samples.LossRatio):P2} of the records) discarded={parts.Sum(p => p.Samples.Discarded)} throttled={parts.Sum(p => p.Samples.Throttled)}");
         // The texts below are about perf_event and its settings; the source of another OS puts its own into the notes.
-        var perf = source == ProfileSource.Os && !OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS();
+        var perf = source == ProfileSource.Os && !OperatingSystem.IsMacOS();
         if (source == ProfileSource.Os)
         {
             quality.LossRatio = parts.Max(p => Math.Max(p.Samples.LossRatio, p.Samples.DiscardedRatio));

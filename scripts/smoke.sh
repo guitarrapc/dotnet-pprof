@@ -64,25 +64,6 @@ if [ "$(uname -s)" = Darwin ]; then
   expect "$console/out/cpu.pb.gz" '\[libcorecrypto\.dylib\]'
   echo "ok: the macOS sampler, with native frames under Work.Hash"
 fi
-# The Windows sampler needs no rights, but it runs only where it is asked for (CpuSampler.Os).
-os_sampler() { go tool pprof -comments "$1" | grep -q "sampled by the OS (Windows)" || { go tool pprof -comments "$1"; fail "$1 is not from the Windows sampler"; }; }
-windows=""
-case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
-own_sampler=""
-if [ -n "$windows" ]; then own_sampler=Windows; elif [ "$(uname -s)" = Darwin ]; then own_sampler=macOS; fi
-if [ -n "$windows" ]; then
-  # Into a variable first: grep -q ends at its match, and the pipe would fail with it (pipefail).
-  said="$(go tool pprof -comments "$console/out/cpu.pb.gz")"
-  case "$said" in *"is what the .NET runtime's SampleProfiler sampled"*) ;; *) echo "$said"; fail "without CpuSampler.Os the cpu profile is not from the runtime's sampler" ;; esac
-  case "$said" in *"cpu from the .NET runtime's SampleProfiler, because"*) echo "$said"; fail "the runtime's sampler is called a fallback on Windows" ;; esac
-  echo "ok: on Windows the runtime's sampler is the default, and no fallback"
-  rm -rf "$console/out"
-  (cd "$console" && dotnet run -c "$config" --no-build -- --os-sampler)
-  os_sampler "$console/out/cpu.pb.gz"
-  expect "$console/out/cpu.pb.gz" 'Work\.Hash'
-  expect "$console/out/cpu.pb.gz" '\[bcryptPrimitives\.dll\]'
-  echo "ok: the Windows sampler with CpuSampler.Os, with native frames under Work.Hash"
-fi
 
 for exit in --exit --exit-while-stopping; do
   echo "== Console sample with Environment.Exit, $exit (files written on ProcessExit, exit code kept)"
@@ -508,7 +489,6 @@ dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/out" --nologo -v q
 if (cd "$pkg/out" && find . \( -iname 'msdia140.dll' -o -iname 'KernelTraceControl*.dll' \) ! -path './msdia140.dll') | grep -q .; then
   ls -R "$pkg/out"; fail "the output has TraceEvent's Windows native files"
 fi
-[ -f "$pkg/out/runtimes/win-x64/native/dotnet_pprof_sampler.dll" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the Windows sampler"; }
 for rid in osx-arm64 osx-x64; do
   [ -f "$pkg/out/runtimes/$rid/native/libdotnet_pprof_sampler.dylib" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the macOS sampler ($rid)"; }
 done
@@ -522,15 +502,13 @@ echo "ok: DotNetPprofKeepTraceEventNative=true keeps them"
 CHECK=1 "$root/scripts/sampler-check.sh" runtime ordinary,idle || fail "a cpu profile of the runtime's sampler says Ok and is off"
 echo "ok: an Ok cpu profile of the runtime's sampler has each function at its CPU time"
 
-if [ -n "$own_sampler" ]; then
-  # The Windows and the macOS sampler, also with functions under a millisecond and with more busy threads than cores. (Not
-  # "interleaved": what its small functions cost is measured alone, and in turn they cost more.)
-  # Nor "leaves" on macOS: it is compared with the cost of a call before the recording, and a runner's virtual cores
-  # change their speed by more than the check allows.
-  scenarios=ordinary,parallel,bursts,busy,blocking,pinvoke,oversubscribed,idle
-  [ "$own_sampler" = macOS ] || scenarios="$scenarios,leaves"
-  CHECK=1 "$root/scripts/sampler-check.sh" os "$scenarios" || fail "a cpu profile of the $own_sampler sampler says Ok and is off"
-  echo "ok: a cpu profile of the $own_sampler sampler has each function at its CPU time"
+if [ "$(uname -s)" = Darwin ]; then
+  # The macOS sampler, also with functions under a millisecond and with more busy threads than cores. (Not
+  # "interleaved": what its small functions cost is measured alone, and in turn they cost more. Nor "leaves": it is
+  # compared with the cost of a call before the recording, and a runner's virtual cores change their speed by more
+  # than the check allows.)
+  CHECK=1 "$root/scripts/sampler-check.sh" os ordinary,parallel,bursts,busy,blocking,pinvoke,oversubscribed,idle || fail "a cpu profile of the macOS sampler says Ok and is off"
+  echo "ok: a cpu profile of the macOS sampler has each function at its CPU time"
 fi
 
 echo "All smoke checks passed on $(uname -s) $(uname -m)"
