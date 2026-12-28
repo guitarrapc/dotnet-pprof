@@ -58,7 +58,8 @@ public sealed class JitCodeHistoryTests : IDisposable
         var second = Record(200, 0x10020, 300_000, "second");
         Append(second[..70]);
         history.Update();
-        Append(second[70..], Record(300, 0x10000, 32, "third"), Record(350, 0x10000, 32, "fourth"));
+        Append(second[70..], Record(300, 0x10000, 32, "third"), Record(350, 0x10000, 32, "fourth"),
+            Record(360, 0x90000, 64, "stays")); // written again: the same code
         history.Update();
 
         string? NameAt(ulong address, long time) =>

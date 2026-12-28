@@ -88,7 +88,7 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
             if (reused.Count > 0)
             {
                 dumped.RemoveAll(offset => jitCode.SpanOf(offset) is not null);
-                notes.Add($"{reused.Count} .NET methods shared their memory with an earlier or later one (collected code): each sample has the name from its time");
+                notes.Add($"{reused.Count} .NET methods and stubs shared their memory with an earlier or later one (collected code): each sample has the name from its time");
             }
         }
         _reused = new RegisteredCode(reused);

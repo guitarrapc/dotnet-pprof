@@ -31,7 +31,7 @@ internal sealed class JitCodeHistory : IDisposable
     /// <summary>The epochs [From, Until) in which a method was at its address.</summary>
     public readonly record struct Span(int From, int Until);
 
-    private readonly record struct Method(ulong Start, ulong End, long Key, int From);
+    private readonly record struct Method(ulong Start, ulong End, int Name, long Key, int From);
 
     private readonly Lock _gate = new();
     private readonly SafeFileHandle? _file;
@@ -104,7 +104,7 @@ internal sealed class JitCodeHistory : IDisposable
                             return;
                         }
                         if (JitDump.TryReadMethod(record[..Math.Min(size, record.Length)], out var start, out var bytes))
-                            Add(start, start + bytes, _position + at + RecordHeader, (long)BinaryPrimitives.ReadUInt64LittleEndian(record[8..]));
+                            Add(start, start + bytes, NameHash(record[RecordHeader..]), _position + at + RecordHeader, (long)BinaryPrimitives.ReadUInt64LittleEndian(record[8..]));
                         // Its name goes on after the buffer: read again from the record on.
                         else if (size > record.Length && at > 0) break;
                         at += size; // over the code, also past the buffer
@@ -117,10 +117,14 @@ internal sealed class JitCodeHistory : IDisposable
         }
     }
 
-    private void Add(ulong start, ulong end, long key, long time)
+    private void Add(ulong start, ulong end, int name, long key, long time)
     {
         if (end <= start) return;
         var (first, last) = (start >> PageShift, (end - 1) >> PageShift);
+        // The runtime writes some methods twice (what is there at the start, and as each is prepared): it is the same code.
+        if (_live.TryGetValue(first, out var there))
+            foreach (var m in there)
+                if (m.Start == start && m.End == end && m.Name == name) return;
         var replaced = false;
         for (var page = first; page <= last; page++)
         {
@@ -143,7 +147,7 @@ internal sealed class JitCodeHistory : IDisposable
         for (var page = first; page <= last; page++)
             if (_reused.TryGetValue(page, out var epochs)) from = Math.Max(from, epochs[^1]);
         if (from > 0) _spans[key] = new Span(from, int.MaxValue);
-        var method = new Method(start, end, key, from);
+        var method = new Method(start, end, name, key, from);
         for (var page = first; page <= last; page++)
         {
             if (!_live.TryGetValue(page, out var methods)) _live[page] = methods = [];
@@ -160,6 +164,13 @@ internal sealed class JitCodeHistory : IDisposable
             _live[page].Remove(method);
             Mark(page, epoch);
         }
+    }
+
+    private static int NameHash(ReadOnlySpan<byte> name)
+    {
+        var hash = new HashCode();
+        hash.AddBytes(name[..name.IndexOf((byte)0)]);
+        return hash.ToHashCode();
     }
 
     private void Mark(ulong page, int epoch)
