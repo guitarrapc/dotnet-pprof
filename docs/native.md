@@ -15,13 +15,13 @@ The wall profile comes from the OS where it can: on-CPU samples of the task cloc
 
 The SampleProfiler fallback of an AOT app needs EventPipe in the binary: the DotNetPprof package sets `<EventSourceSupport>true</EventSourceSupport>` for projects with `PublishAot` unless the project sets it. That adds about 2.5 MB to the binary.
 
-The CPU profile comes from the OS wherever it can (`CpuSampler.Auto`, the default) because that is the real CPU time of all code. The runtime's SampleProfiler alone cannot say how much CPU a thread used: it counts a thread as on CPU while it runs managed code, also while it waits for a core or for a signal, and not while it is in native code. So where the OS sampler cannot run, dotnet-pprof reads the CPU time that the OS counted for each thread about every 20 ms (Linux `/proc/<pid>/task/<tid>/schedstat`, Windows `QueryThreadCycleTime`, macOS `proc_pidinfo`) and gives it to the stacks that the runtime sampled of that thread in between: first to the samples in managed code, what is left to the samples outside it (native code under a P/Invoke; the runtime's own waits, such as a thread-pool thread waiting for work, get none), and CPU time of threads that the runtime never samples (its JIT and GC threads) to the frame `[cpu time without a sample]` under `[thread <name>, never sampled]`. The total is the CPU time of the process, without the profiler's own threads and the runtime's sampling threads. What this cannot repair is where the runtime takes its samples: it stops a thread only at certain points of its code (safe points), so a function that runs for less than about a millisecond at a time can lose its time to its caller or to the code next to it, and a short call into native code (P/Invoke) can show many times its real share. Such a profile is `Ok`, which here means: the total and the time of each thread are the OS's, and a function that runs for a long time at a stretch has its time; the share of a function made of short pieces is approximate ([measured](#accuracy)). It says that in its comments (`RuntimeSampler`: `The share of a function is APPROXIMATE: ...`), and the HTTP header and BenchmarkDotNet's list name that note next to the `ok`. It is `Degraded`, with `APPROXIMATE cpu: ...`, when the recording itself shows that it could not be corrected: the CPU time could not be read for more than 5 % of it (an OS without a way that we know, or many threads that live for a few milliseconds); more than 10 % of the CPU time of sampled threads has no sample near it; or the CPU time could be read less than every 40 ms on average (reading it is slow with many threads and on macOS: there work in 1.5 ms pieces between waits was at 0.44 to 0.94 of its CPU time, and a native call that blocks at 13 to 27 % of the profile). Threads that waited for cores are not a degradation of their own: the profile says so in the same comment when more than 10 % of the CPU time was used by threads that got less than half of the time their samples stand for (the runtime then finds a thread where it can stop it more often than where it computes), but how much that is did not tell right profiles from wrong ones when measured. A profile is also `Degraded` for a BenchmarkDotNet benchmark (short functions are what a benchmark is made of), and after a fallback from the OS sampler, with the reason and its fix. `CpuSampler.Runtime` picks the runtime's sampler on purpose; `CpuSampler.Os` fails instead of falling back.
+The CPU profile comes from the OS wherever it can (`CpuSampler.Auto`, the default) because that is the real CPU time of all code. The runtime's SampleProfiler alone cannot say how much CPU a thread used: it counts a thread as on CPU while it runs managed code, also while it waits for a core or for a signal, and not while it is in native code. So where the OS sampler cannot run, dotnet-pprof reads the CPU time that the OS counted for each thread about every 20 ms (Linux `/proc/<pid>/task/<tid>/schedstat`, Windows `QueryThreadCycleTime`, macOS `proc_pidinfo`) and gives it to the stacks that the runtime sampled of that thread in between: first to the samples in managed code, what is left to the samples outside it (native code under a P/Invoke; the runtime's own waits, such as a thread-pool thread waiting for work, get none), and CPU time of threads that the runtime never samples (its JIT and GC threads) to the frame `[cpu time without a sample]` under `[thread <name>, never sampled]`. The total is the CPU time of the process, without the profiler's own threads and the runtime's sampling threads. What this cannot repair is where the runtime takes its samples: it stops a thread only at certain points of its code (safe points), so a function that runs for less than about a millisecond at a time can lose its time to its caller or to the code next to it, and a short call into native code (P/Invoke) can show many times its real share. So every cpu profile of the runtime's sampler is `Degraded`, with `RuntimeSampler`: `APPROXIMATE cpu: ...`. It does not mean that something is wrong with the app or its setup. It means: the total and the time of each thread are right, a function that runs for 300 ms or more at a stretch has its time, and **the order of the functions can be wrong, the top one included** ([measured](#accuracy)). On Windows there is no better sampler in dotnet-pprof: check a hot spot with PerfView or the Visual Studio profiler before acting on it. On Linux and macOS the OS sampler has none of this. The message says more when the recording was worse than that: the CPU time could not be read for more than 5 % of it (an OS without a way that we know, or many threads that live for a few milliseconds); more than 10 % of the CPU time of sampled threads has no sample near it; the CPU time could be read less than every 40 ms on average (reading it is slow with many threads and on macOS); or threads waited for cores for more than 10 % of the CPU time. After a fallback from the OS sampler it also gives the reason and its fix (`SamplerFallback`). `CpuSampler.Runtime` picks the runtime's sampler on purpose; `CpuSampler.Os` fails instead of falling back.
 
 The OS sampler also covers what the runtime's sampler cannot:
 
 - **NativeAOT apps.** No EventPipe session and no TraceEvent on this path: the TraceEvent code is trimmed away, so an AOT app publishes without trim or AOT warnings, and the profile shows the AOT-compiled code, not a JIT run of it.
 - **Code generated at run time** (a dynamic recompiler, code in `memfd` or anonymous memory), and **native libraries** (OpenSSL, libc, your own `.so`). The SampleProfiler only sees threads while they run managed code.
-- **Instruction level.** Every frame keeps its address, so `-addresses` and `-disasm` show where in a method the time goes.
+- **Instruction level.** Every frame keeps its address, so `-addresses` shows where in a method the time goes, and `-disasm` too for code that is in a file (NativeAOT, native libraries).
 
 ```csharp
 using DotNetPprof;
@@ -76,45 +76,12 @@ NativeCode.Register(entry, length, $"bb_{guestPc:x}");
 
 - Register a block before it runs. Registrations are kept until `NativeCode.Clear()`, also when no profile runs, so blocks emitted before the profile starts are named too.
 - Code memory can be reused. A registration that overlaps an earlier one replaces it from that moment on: samples taken before keep the earlier name, samples taken after get the new one (each OS sample carries its time). `NativeCode.Clear()` after a flush of the code cache does the same for every block at once. Replaced registrations are kept only while a profile records. A registration costs about 0.5 µs (a lock, an append and a page lookup).
+- Measured on Linux x64 against the CPU clock of the thread, read around the calls, under JIT and NativeAOT. Of 132 values of blocks with at least 0.3 s of CPU time, 125 were within 7 % of the clock and all within 0.89 to 1.15; also where one address held other code at every call (0.05 to 4 ms each), with memory that was unmapped and mapped again, and with three threads doing so at once. Below 0.1 s (100 samples) it was 0.73 to 1.19: the noise of so few samples.
+- Code rewritten in place without a new registration keeps the old name.
+- macOS: the samples are not told apart by time, so for memory reused during a recording the last name wins there.
 - The perf map has no times: for reused memory its last name wins.
 - `/tmp/perf-<pid>.map` (the perf map format, `START SIZE name` in hex) is read as well. .NET writes one for JIT code with `DOTNET_PerfMapEnabled=1`.
 - Code without a name keeps its address and gets the name of its mapping: `[memfd:<name>]`, `[anon]`. `go tool pprof -addresses` still tells the blocks apart.
-
-## Events: cycles, cache and TLB misses, page faults
-
-`PprofOptions.Event` records where a CPU or kernel event happens instead of where time goes, like `perf record -e`:
-
-```csharp
-using var profile = Pprof.Start(new()
-{
-    Event = new() { Name = "minor-faults", Path = "out/faults.pb.gz" }, // Period = 0: the default for the event
-});
-```
-
-```console
-$ go tool pprof -top out/faults.pb.gz      (samples/ProfileCheck --event minor-faults: 256 MB touched once)
-Type: minor-faults
-      flat  flat%   sum%        cum   cum%
-     65536 99.10% 99.10%      65557 99.14%  Workload.TouchPages
-```
-
-- The names are `perf list`'s: `cycles`, `instructions`, `cache-references`, `cache-misses`, `branch-misses`, `ref-cycles`, cache events (`L1-dcache-load-misses`, `LLC-load-misses`, `dTLB-load-misses`, `iTLB-load-misses`, ...), raw codes (`r01c4`), and the software events `page-faults`, `minor-faults`, `major-faults`, `cpu-migrations`.
-- A sample is taken every `Period` events of a thread and stands for that many, so a function's value is how many of the events happened in it. The defaults give about a sample per millisecond of a busy thread (1,000,003 cycles or instructions, 100,003 cache accesses, 10,007 misses, every fault).
-- Hardware events need a PMU that the kernel exposes (`ls /sys/bus/event_source/devices` shows `cpu`, or `cpu_core` and `cpu_atom` on a hybrid Intel CPU, `armv8_*` on arm64). Many cloud VMs and containers have none: the start is refused with a message that says so. WSL2 has one. On a hybrid CPU each core type's PMU counts on its own cores.
-- If the kernel throttles the sampling (more samples per second than `kernel.perf_event_max_sample_rate`), some samples are missing and the counts would be too low: the profile is refused, with the advice to raise the period. The cpu, wall and block profiles are still written when their sampling is throttled, as `Degraded` with a `Throttled` issue: their values are low for those stretches.
-- Like the cpu profile: user space, and the kernel too where `kernel.perf_event_paranoid` is 1 or lower; every thread; JIT and NativeAOT; names, lines and addresses the same.
-- Checked against the kernel's own count (a counting perf event in each thread): `scripts/check-events.sh`. On WSL2 (AMD Ryzen 9 7950X3D, kernel 6.6, perf_event_max_sample_rate 1750, so the default periods were 13,729,979 cycles, 54,919,909 instructions and 457,667 misses), two runs each under JIT and NativeAOT:
-
-  | event | JIT | NativeAOT |
-  |---|---|---|
-  | cycles | −0.04 … −0.76% | −0.03 … −0.50% |
-  | instructions | −0.36 … −1.58% | −0.81 … −1.20% |
-  | cache-misses | −0.30 … −0.39% | −0.07 … −0.26% |
-  | dTLB-load-misses | −0.63 … −0.92% | −0.23 … −0.59% |
-  | branch-misses | −0.24 … −0.25% | −0.23 … −0.24% |
-  | minor-faults | +0.01% | +0.00% |
-
-  The profile is at most about one period short per thread (the last, partial period has no sample). `LLC-load-misses` does not exist on that CPU: the start is refused.
 
 ## Instruction level
 
@@ -125,37 +92,14 @@ $ go tool pprof -top -addresses cpu.pb.gz
 
 `-disasm` needs the binary with its symbols: publish with `-p:StripSymbols=false` (the default puts them into a separate `.dbg` file, which has no code). The `pprof` binary of github.com/google/pprof (`go install github.com/google/pprof@latest`) showed the annotated instructions with source lines; `go tool pprof` of Go 1.24 printed the routine but no instructions.
 
-### Code without a file: JIT code, memfd
-
-JIT code, ReadyToRun code and code generated into memfd or anonymous memory have no ELF file for `-disasm` to read. With `CodeDirectory` set, the OS-sampled profiles (cpu, wall, block, event) save the code of their sampled functions, as it is in memory when the profile is written, into small ELF files there (the code at its runtime address and a symbol per function), and the profile's mappings point at them:
-
-```csharp
-using var profile = Pprof.Start(new() { Cpu = "out/cpu.pb.gz", CodeDirectory = "out/code" });
-```
-
-```console
-$ go tool pprof -disasm 'jit_block_hot' out/cpu.pb.gz
-ROUTINE ======================== jit_block_hot
-     400ms      400ms (flat, cum) 20.84% of Total
-         .          . 7fe85ba7a000: PUSHQ BP
-         .          . 7fe85ba7a001: MOVQ SP, BP
-     400ms      400ms 7fe85ba7a004: DECQ DI                                 ;jit_block_hot memfd:sample-jit (deleted)
-         .          . 7fe85ba7a007: JNE 0x7fe85ba7a004
-```
-
-- Only code that is still mapped as it was sampled is saved: a block registered with `NativeCode.Register` and replaced by a later registration, or memory unmapped before the end, is left out (its bytes could be something else by then). Keep generated code mapped until the profile is written, as the NativeAOT sample does.
-- Samples of code that was replaced keep the earlier name, but have no address in a profile with saved code (the profile's comments say how many): pprof assigns samples to instructions by address alone, and would show their time on the code that is there now.
-- Where the code cannot be saved (a full disk, no access to `CodeDirectory`), the profile is written without it and has the issue `CodeNotSaved`.
-- Code the app rewrites in place after it ran is saved as it is at the end.
-- The files are named by mapping, address and a hash of their content, and are never changed: each profile keeps the code it was written with, also when several profiles or recordings share the directory. Files are not deleted; empty the directory when its profiles are not needed any more. Functions far apart go to separate files. The console sample (JIT) saves about 2 MB for 330 functions.
-- `go tool pprof` reads these files (its regexp may not take `$`: use `'Work\.Hash'`, not `'Work\.Hash$'`), and so does github.com/google/pprof (with objdump).
-
 ```console
 $ pprof -disasm 'IsPrime' cpu.pb.gz
          .          .      9f633: idivl	%ecx
      299ms      299ms      9f635: testl	%edx, %edx
       71ms       71ms      9f639: incl	%ecx                               ;NativeAotSample_Work__IsPrime Program.cs:44
 ```
+
+JIT code, ReadyToRun code and code generated into memfd or anonymous memory have no file for `-disasm` to read; `-addresses` works for them.
 
 ## How it works
 
@@ -189,8 +133,9 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 
 ## Limitations
 
-- **Linux** x64 and arm64, and **macOS** arm64 and x64 under JIT for the cpu profile (all run in CI). On Windows cpu and wall come from the runtime's sampler, and so does `wall` on macOS; block, event and `CodeDirectory` are Linux only. The points below are about Linux, except where they name another OS. On arm64 a leaf function that saves no frame record has its return address only in the link register: the sampler records x30 with each sample and puts the caller back when it is not already the next frame.
+- **Linux** x64 and arm64, and **macOS** arm64 and x64 under JIT for the cpu profile (all run in CI). On Windows cpu and wall come from the runtime's sampler, and so does `wall` on macOS; `block` is Linux only. The points below are about Linux, except where they name another OS. On arm64 a leaf function that saves no frame record has its return address only in the link register: the sampler records x30 with each sample and puts the caller back when it is not already the next frame.
 - **Call stacks follow frame pointers.** .NET code (JIT and NativeAOT) keeps them. Code without them loses its callers: a leaf of generated code that does not push `rbp` / `x29` shows its caller's caller, and libraries built with `-fomit-frame-pointer` cut the stack. Make generated blocks keep the frame pointer (`push rbp; mov rbp, rsp` ... `pop rbp; ret`), as the sample does.
+- **JIT code that is thrown away.** The memory of a collected `DynamicMethod` or an unloaded assembly is used again for other methods, and an address gets the last name it had: the time of the earlier method shows under the later one, and the profile does not say so. Measured with 1 ms methods made and collected in a loop: one of two methods had 0.6 of its CPU time, the other 2.6 times its own; without the collection both were right. Methods that stay loaded are not affected, tiered compilation included.
 - **Kernel time.** The cpu profile counts the time a thread spends in the kernel (system calls, page faults). Where the kernel may be sampled (`kernel.perf_event_paranoid` 1 or lower, or `CAP_PERFMON`) it is a `[kernel]` frame on top of the user stack that entered it; the kernel's own functions are not resolved. Where it may not (paranoid 2), the process's kernel time is measured (getrusage, less the profiler's own threads) and shown as one frame, `[kernel, not sampled]`, so the total is still the real CPU time.
 - Threads that exist at start are opened one by one; threads started later inherit the events (one buffer per CPU), so a short-lived thread is sampled too.
 - **Source lines of NativeAOT code** come from the DWARF line table that ILC writes, in the `.dbg` file next to the binary (the default `StripSymbols`) or in the binary itself (`-p:StripSymbols=false`); keep the `.dbg` file with the binary. A prologue gets the method's first line; compiler-generated code without lines (unboxing and P/Invoke stubs, `__managed__Main`) has none. Native libraries get lines too when their debug files are installed (`/usr/lib/debug`). Methods inlined by ILC show as their caller, on the caller's line.
@@ -199,7 +144,7 @@ User-space sampling of your own process is allowed with `kernel.perf_event_paran
 - Under JIT, a frame-pointer walk skips a caller in two cases: a method the JIT compiled without a frame (optimized code may omit it), and an OSR method (a long loop moved to optimized code while it runs), which saves the frame pointer of its tier-0 version's caller. The call instruction before each return address tells which method was called there; when that is not the frame below it, the hidden method is put back (x64: `call rel32`, `call [rip+cell]`; arm64: `bl`, and `blr` after the target was loaded with movz/movk, adrp/add or ldr; the profile's comments count them). Calls through a register (virtual, interface, delegate) cannot be read this way.
 - The runtime's own native code (`libcoreclr.so`, `libclrjit.so`) is stripped: it shows as `[libcoreclr.so]`.
 - The SampleProfiler wall profile (the fallback) under NativeAOT counts every thread the runtime knows, also the diagnostics socket loop; the profiler's own readers are left out. The AOT SampleProfiler does not say whether a thread was running, so there is no runtime-sampled cpu profile under AOT; the OS sampler gives it.
-- One ring buffer per CPU (128 KB for cpu and event, 1 MB for context switches) and one file descriptor per thread and CPU, per sampler (cpu, event, and context switches for block and wall). Where the locked-memory limit (`kernel.perf_event_mlock_kb`, `RLIMIT_MEMLOCK`) refuses 1 MB, the context-switch buffer is halved, down to 256 KB, and the profile says so (`BufferReduced`). The start is refused (`ProfilerUnavailableException`, with the numbers) when those descriptors would leave less than a quarter of `ulimit -n` (at least 256) free for the app; under JIT the cpu profile then comes from the runtime's sampler and says why. Raise the limit (`ulimit -n`, systemd `LimitNOFILE`, `docker --ulimit nofile`) for many threads on many CPUs.
+- One ring buffer per CPU (128 KB for cpu, 1 MB for context switches) and one file descriptor per thread and CPU, per sampler (cpu, and context switches for block and wall). Where the locked-memory limit (`kernel.perf_event_mlock_kb`, `RLIMIT_MEMLOCK`) refuses 1 MB, the context-switch buffer is halved, down to 256 KB, and the profile says so (`BufferReduced`). The start is refused (`ProfilerUnavailableException`, with the numbers) when those descriptors would leave less than a quarter of `ulimit -n` (at least 256) free for the app; under JIT the cpu profile then comes from the runtime's sampler and says why. Raise the limit (`ulimit -n`, systemd `LimitNOFILE`, `docker --ulimit nofile`) for many threads on many CPUs.
 - **Lost records.** The reader drains the buffers every 10 ms, and as soon as one is half full. When the kernel still drops records (a buffer full), the off-CPU intervals in flight are left out rather than stretched over the gap, and the comments give the share lost. A profile that lost more than 1% of its records, or of its off-CPU intervals (for block the blocked ones, for wall every off-CPU one, preempted included: each profile by its own), is not written: its output's `Error` is a `ProfileDataLostException` with the numbers, also as data in `Quality` (the other profiles of the recording are written; the endpoints answer with an error status and the reason). Below 1%, the profile is written and its `Quality` is `Degraded` (`RecordsLost`). That happens with hundreds of thousands of context switches per second, for the block and wall profiles. The overhead is measured with `benchmarks/` (see its README): about 1% (JIT) and 2.6% (NativeAOT) for cpu, wall and block together on a busy 4-core machine, and about 50 KB/s allocated while recording.
 
 ## Accuracy
@@ -219,14 +164,15 @@ What the cpu profile of the runtime's sampler (with the OS's CPU time per thread
 | one thread, 8 functions of 0.2 to 0.4 s each | 1.00 | 0.96 to 1.02 | 0.95 to 1.02 |
 | as many busy threads as cores, functions of 0.3 to 0.5 s | 0.94 to 1.01 | 0.94 to 1.14 | 0.99 to 1.01 |
 | one busy thread among waiting ones | 1.00, the waiting ones 0 | 0.98 to 1.02, the waiting ones 0 | 1.00, the waiting ones 0 |
-| 1.5 ms pieces between waits of 20 ms | 0.93 to 1.01 | 0.64 to 1.10 | 0.87 to 0.98 (on a GitHub runner, which reads the CPU time only every 50 to 60 ms: 0.44 to 0.94, `Degraded`) |
+| 1.5 ms pieces between waits of 20 ms | 0.93 to 1.01 | 0.64 to 1.10 | 0.87 to 0.98 (on a GitHub runner, which reads the CPU time only every 50 to 60 ms: 0.44 to 0.94) |
 | a web API under light load, 1 to 2 ms per function | | 0.56 to 1.08 | |
 | async methods of 0.6 to 1.7 ms on the thread pool | | 0.30 to 1.32 | |
 | three times as many busy threads as cores, 1.5 ms pieces | 0.73 to 1.01 | 0.74 to 3.14 | 0.87 to 1.18 |
+| an ordinary method of four steps, 70 µs a call: the step with 54 % of the CPU time | 1 % of the profile; the top entry was `DateTime.UtcNow` of the loop around it, with 56 to 60 % | | |
 | two functions of 0.2 and 0.6 ms called in turn | 0.20 and 0.98 | 0.06 and 0.97 | 0.00 and 1.13 to 1.20 |
 | a native call that blocks for 3 ms between work (CPU time: under 1 %) | 2 % of the profile | 2 to 5 % | 8 to 13 % (runner: 13 to 27 %) |
 
-The first three rows are what `Ok` stands for, and `scripts/smoke.sh` fails on every OS when a profile that says `Ok` has one of those functions outside 0.75 to 1.3. The rows below them are why the profile says that the share of a function is approximate. The OS sampler on Linux has the same workloads within 3 %.
+The first three rows are what the profile says is right, and `scripts/smoke.sh` fails on every OS when one of those functions is outside 0.75 to 1.3. The rows below them are why every such profile is `Degraded`. The OS sampler on Linux has the same workloads within 3 %.
 
 The OS sampler on macOS, measured the same way (`scripts/sampler-check.sh os`, six recordings) on GitHub's runners, which are virtual machines with 3 (Apple silicon) and 4 (Intel) cores. A look at the threads costs far more on the Intel ones: the sampler looked every 3 to 19 ms there, so that nearly every profile is `Degraded`, and single recordings scatter:
 

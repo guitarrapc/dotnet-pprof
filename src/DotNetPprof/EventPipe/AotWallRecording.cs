@@ -115,10 +115,9 @@ internal sealed class AotWallRecording
     /// The wall profile of what <see cref="StopRecording"/> recorded, inside <paramref name="window"/>: the session
     /// takes a while to end, and its samples after the stop was asked for are left out.
     /// </summary>
-    public ProfileBuilder Convert(RecordingWindow window, string? codeDirectory = null)
+    public ProfileBuilder Convert(RecordingWindow window)
     {
         using var trace = _trace;
-        _symbolizer.CodeDirectory = codeDirectory;
         var stacks = new StackSet();
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack)>>();
         var reader = new NettraceReader { Window = window };

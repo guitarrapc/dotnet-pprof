@@ -15,20 +15,21 @@ using BenchmarkDotNet.Validators;
 namespace DotNetPprof.BenchmarkDotNet;
 
 /// <summary>
-/// The BenchmarkDotNet counterpart of <c>go test -bench . -cpuprofile cpu.out -memprofile mem.out</c>:
+/// The BenchmarkDotNet counterpart of <c>go test -bench . -memprofile mem.out -mutexprofile mutex.out</c>:
 /// writes one pprof file per benchmark and profile kind into the artifacts folder.
 /// <code>
-/// [PprofDiagnoser]                                   // cpu
-/// [PprofDiagnoser(Allocs = true, Mutex = true)]      // cpu + allocs + mutex
+/// [PprofDiagnoser]                    // allocs
+/// [PprofDiagnoser(Mutex = true)]      // allocs + mutex
 /// public class MyBenchmarks { ... }
 /// </code>
+/// There is no cpu profile: a benchmark runs in another process, where only the runtime's sampler can look, and that
+/// one misplaces the time of short functions, which is what a benchmark is made of.
 /// </summary>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Assembly)]
 public sealed class PprofDiagnoserAttribute : Attribute, IConfigSource
 {
-    public bool Cpu { get; init; } = true;
     public bool Wall { get; init; }
-    public bool Allocs { get; init; }
+    public bool Allocs { get; init; } = true;
     public bool Mutex { get; init; }
 
     public IConfig Config => ManualConfig.CreateEmpty().AddDiagnoser(new PprofDiagnoser(Kinds()));
@@ -36,7 +37,6 @@ public sealed class PprofDiagnoserAttribute : Attribute, IConfigSource
     private ProfileKind[] Kinds()
     {
         var kinds = new List<ProfileKind>();
-        if (Cpu) kinds.Add(ProfileKind.Cpu);
         if (Wall) kinds.Add(ProfileKind.Wall);
         if (Allocs) kinds.Add(ProfileKind.Allocs);
         if (Mutex) kinds.Add(ProfileKind.Mutex);
@@ -46,7 +46,11 @@ public sealed class PprofDiagnoserAttribute : Attribute, IConfigSource
 
 public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDiagnoser
 {
-    private readonly ProfileKind[] _kinds = kinds.Count == 0 ? [ProfileKind.Cpu] : kinds.Distinct().ToArray();
+    private readonly ProfileKind[] _kinds = kinds.Count == 0 ? [ProfileKind.Allocs]
+        : kinds.Contains(ProfileKind.Cpu) ? throw new ArgumentException(
+            "There is no cpu profile of a benchmark: only the .NET runtime's sampler can record its process, and that one misplaces the time of short functions. " +
+            "Run the same code in a loop in an app of its own, between Pprof.Start and Stop.", nameof(kinds))
+        : kinds.Distinct().ToArray();
     private readonly List<(string Benchmark, ProfileKind Kind, string Path, RecordingQuality? Quality)> _written = [];
     private readonly List<string> _errors = [];
     // What degrades the profiles, and the profiles each message is about: the same one for every benchmark is said once.
@@ -71,9 +75,8 @@ public sealed class PprofDiagnoser(IReadOnlyCollection<ProfileKind> kinds) : IDi
             case HostSignal.BeforeActualRun:
                 try
                 {
-                    // The benchmark runs in another process, which the OS sampler cannot record: the runtime's sampler.
-                    // Its cpu and wall profiles are degraded (RuntimeSampler), and the list of the run says so.
-                    _recording = ProfileRecording.Start(_kinds, parameters.Process.Id, cpuSampler: CpuSampler.Runtime);
+                    // The benchmark runs in another process. Its wall profile is degraded (RuntimeSampler), and the list of the run says so.
+                    _recording = ProfileRecording.Start(_kinds, parameters.Process.Id);
                     _recording.Benchmark = true;
                 }
                 catch (Exception e)

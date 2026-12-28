@@ -12,7 +12,7 @@ Apply only the principles relevant to the change.
 
 dotnet-pprof is a library for in-process profiling of .NET apps. It writes profiles in the pprof format (`profile.proto`). You can open them with `go tool pprof` just like Go profiles. Features such as `top`, `list`, flame graphs, and `-diff_base` work as usual. The goal is to simplify profiling by letting users start recording with one line of C# under both JIT and NativeAOT.
 
-It records `cpu`, `wall`, `block` (off-CPU), `allocs`, `mutex`, `heap`, and perf events.
+It records `cpu`, `wall`, `block` (off-CPU), `allocs`, `mutex`, and `heap`.
 
 ## Principles
 
@@ -22,7 +22,7 @@ Users can start profiling with one line of C# and open the result with `go tool 
 
 Follow Go's pprof API conventions so users familiar with Go's tools can use dotnet-pprof without learning new conventions. Write only standard `profile.proto` files that `go tool pprof` and `github.com/google/pprof` can read directly. Never require a custom viewer or a conversion step.
 
-Add an option only when no single default works. Examples include the output directory and the perf event to record. Name options after what users want to see.
+Add an option only when no single default works. An example is the output path of a profile. Name options after what users want to see.
 
 ### 2. Use the same API under JIT and NativeAOT (DP-SAME-API)
 
@@ -36,7 +36,7 @@ Projects with `PublishAot=true` behave like NativeAOT even under `dotnet run`. P
 
 Users can trust a profile only if its values are accurate. Never use an inaccurate profile, however easy it is to collect.
 
-Profile values must match independent references. Use the kernel's per-thread CPU times, elapsed time from a clock, and counts from perf events in counting mode. Verify the match through direct measurement. Reasoning alone is insufficient. Prefer the OS sampler.
+Profile values must match independent references. Use the kernel's per-thread CPU times, and elapsed time from a clock. Verify the match through direct measurement. Reasoning alone is insufficient. Prefer the OS sampler.
 
 For timing data, prefer the OS over the runtime. Any loss of accuracy is a regression, even if profiling becomes faster or easier.
 
@@ -44,7 +44,7 @@ For timing data, prefer the OS over the runtime. Any loss of accuracy is a regre
 
 If dotnet-pprof cannot produce accurate data, it rejects the request or fails the recording. It explains why and how to resolve the problem. It never writes a profile that looks accurate but contains incorrect values.
 
-When a source cannot measure something, dotnet-pprof takes it from one that can (the runtime's sampler knows where a thread was, the OS how much CPU it used) and says in the profile's comments what is still not exact. A profile is marked degraded for what was measured in that recording, such as CPU time that could not be read, or only seldom (`APPROXIMATE cpu: ...`), or for a fallback that the user can undo, with the reason; not for the OS it ran on. If dotnet-pprof cannot attribute a known portion of a value, it preserves that portion in a separate frame. Frames such as `[kernel, not sampled]` and `[truncated]` keep totals accurate.
+When a source cannot measure something, dotnet-pprof takes it from one that can (the runtime's sampler knows where a thread was, the OS how much CPU it used) and says in the profile's comments what is still not exact. A profile is marked degraded when a reader could draw a wrong conclusion from it: something could not be measured in that recording, a better source was refused (with the reason and the fix), or its source can put the functions in the wrong order, as the runtime's sampler does (`APPROXIMATE cpu: ...`). That holds also where the user can do nothing about it, such as on Windows; the message then says so, says which values are right, and names a tool that can answer. If dotnet-pprof cannot attribute a known portion of a value, it preserves that portion in a separate frame. Frames such as `[kernel, not sampled]` and `[truncated]` keep totals accurate.
 
 ### 5. Keep overhead low (DP-LOW-OVERHEAD)
 
@@ -79,7 +79,7 @@ Verify resource limits before using resources such as file descriptors and ring 
 
 dotnet-pprofは.NETアプリをプロセス内でプロファイルし、pprof形式（profile.proto）で書き出すライブラリです。Goのプロファイルと同じように`go tool pprof`で開けます。`top`、`list`、フレームグラフ、`-diff_base`がそのまま使えます。JITでもNativeAOTでもC#コード1行で記録を始められるようにし、プロファイリングの難易度を下げることを目指します。
 
-cpu、wall、block（オフCPU）、allocs、mutex、heap、perfイベントを記録します。
+cpu、wall、block（オフCPU）、allocs、mutex、heapを記録します。
 
 ## 原則
 
@@ -89,7 +89,7 @@ C#の1行でプロファイルを始め、結果を`go tool pprof`で開けま�
 
 GoのpprofのAPIの形に合わせ、Goのツールを知っている人が新しく覚えることなく使えるようにします。`go tool pprof`とgithub.com/google/pprofがそのまま読める標準のprofile.protoだけを書き出します。独自のビューアや変換の手順を必要にしません。
 
-オプションは、既定では決められないこと（ファイルの書き出し先、記録するperfイベントなど）に限ります。名前は利用者が何を見たいかから付けます。
+オプションは、既定では決められないこと（ファイルの書き出し先など）に限ります。名前は利用者が何を見たいかから付けます。
 
 ### 2. JITとNativeAOTで同じAPI（DP-SAME-API）
 
@@ -103,7 +103,7 @@ GoのpprofのAPIの形に合わせ、Goのツールを知っている人が新�
 
 正しい値を出すことでのみ信頼は得られます。手軽に取れても値が間違っているプロファイルは用いません。
 
-値は独立した基準と一致しなければなりません。基準は、カーネルが報告するスレッドごとのCPU時間、時計の経過時間、カウンティングモードのperfイベントの数です。推論ではなく実測で確かめます。OSのサンプラーを優先します。
+値は独立した基準と一致しなければなりません。基準は、カーネルが報告するスレッドごとのCPU時間と、時計の経過時間です。推論ではなく実測で確かめます。OSのサンプラーを優先します。
 
 時間の参照元は、ランタイムよりOSを優先します。値の正確さを下げる変更は、プロファイルが速く、手軽になるとしても退行です。
 
@@ -111,7 +111,7 @@ GoのpprofのAPIの形に合わせ、Goのツールを知っている人が新�
 
 正しいデータを出せないとき、dotnet-pprofは理由と対処を示して拒否するか失敗します。正しく見えて正しくないプロファイルは書きません。
 
-ある出どころで測れないものは、測れる出どころから取ります（スレッドがどこにいたかは .NET ランタイムのサンプラー、CPU をどれだけ使ったかは OS）。それでも正確でない点はプロファイルのコメントに書きます。劣化の印は、その記録で実際に測れなかったもの（CPU 時間が読めなかった、まばらにしか読めなかった、など。`APPROXIMATE cpu: ...`）と、利用者が解消できるフォールバック（理由つき）に付け、動かした OS だけを理由には付けません。値の一部が、量はわかるが割り当て先がわからないときは、捨てずに独立したフレームとして示し（`[kernel, not sampled]`、`[truncated]`）、合計を正しく保ちます。
+ある出どころで測れないものは、測れる出どころから取ります（スレッドがどこにいたかは .NET ランタイムのサンプラー、CPU をどれだけ使ったかは OS）。それでも正確でない点はプロファイルのコメントに書きます。劣化の印は、読んだ人が誤った結論を出しうるときに付けます。その記録で測れなかったものがあるとき、より良い出どころを拒否されたとき（理由と対処つき）、ランタイムのサンプラーのように、出どころが関数の順位を取り違えうるとき（`APPROXIMATE cpu: ...`）です。Windows のように利用者が解消できない場合も同じで、メッセージに、解消できないこと、正しい値はどれか、代わりに使える道具を書きます。値の一部が、量はわかるが割り当て先がわからないときは、捨てずに独立したフレームとして示し（`[kernel, not sampled]`、`[truncated]`）、合計を正しく保ちます。
 
 ### 5. オーバーヘッドを低く保つ（DP-LOW-OVERHEAD）
 

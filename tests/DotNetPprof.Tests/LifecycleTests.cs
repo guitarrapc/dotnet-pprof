@@ -357,7 +357,7 @@ public sealed class AbortTests : IDisposable
     [Fact]
     public void BadOptionLeavesNoRecordingRunning()
     {
-        Assert.Throws<ArgumentException>(() => Pprof.Start(new() { Wall = Path.Combine(_dir, "wall.pb.gz"), CodeDirectory = "" }));
+        Assert.Throws<ArgumentException>(() => Pprof.Start(new() { Wall = Path.Combine(_dir, "wall.pb.gz"), Allocs = "" }));
         Assert.Null(Pprof.Stop()); // nothing to stop: no recording was started
 
         var next = Path.Combine(_dir, "next.pb.gz");

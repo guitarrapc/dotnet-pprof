@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Compares the cpu profile of samples/SamplerCheck with the CPU time the OS counted for each function.
 #   scripts/sampler-check.sh [runtime|auto|os] [scenario,...]
-# CHECK=1: fail when a profile that says Ok has a function of 100 ms or more (or 300 samples of the macOS sampler) outside 0.75 to 1.3 of its CPU time
-#          (an Ok must mean that, and ordinary and parallel always with "os"; scenarios made of functions under a millisecond are not for this).
+# CHECK=1: fail when a profile that says Ok, or that its total and thread times are right, has a function of 100 ms or more (or 300 samples of the macOS sampler) outside 0.75 to 1.3 of its CPU time
+#          (that is what they say of long functions, and ordinary and parallel always with "os"; scenarios made of functions under a millisecond are not for this).
 # KEEP=1:  leave the profiles in the temporary directory and print it.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -12,7 +12,7 @@ dotnet build "$root/samples/SamplerCheck" -c Release --nologo -v q -o "$out/bin"
 dotnet "$out/bin/SamplerCheck.dll" "$out" --sampler "$sampler" ${2:+--scenario "$2"} | tee "$out/said.txt" | cut -c1-110
 bad=0
 # Long functions have to be right with the OS sampler whatever the profile says of itself.
-means_it() { grep -q "^$1: Ok" "$out/said.txt" || [[ "$sampler $1" =~ ^os\ (ordinary|parallel)$ ]]; }
+means_it() { grep -Eq "^$1: (Ok|.*RuntimeSampler: APPROXIMATE cpu: the functions can be in the wrong order)" "$out/said.txt" || [[ "$sampler $1" =~ ^os\ (ordinary|parallel)$ ]]; }
 for expected in "$out"/*.expected.txt; do
   name="$(basename "$expected" .expected.txt)"
   profile="$out/$name.cpu.pb.gz"

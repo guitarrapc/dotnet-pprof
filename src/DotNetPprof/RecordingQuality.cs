@@ -34,11 +34,10 @@ public enum QualityIssueKind
     SamplerFallback,
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
-    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows, a BenchmarkDotNet benchmark; the wall profile on macOS).
-    /// The share of a function is approximate where code runs for a few milliseconds or less at a time. With
-    /// <see cref="QualityIssue.Degrades"/> the share of any function, the top entry included, can be far from the
-    /// time it used: the CPU time that the OS counted for each thread could not be read for the recording, or it is a
-    /// benchmark's. Without, the amounts of a cpu profile are the OS's CPU time.
+    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows; the wall profile on macOS and of a BenchmarkDotNet benchmark).
+    /// It can give the time of code that runs for a few milliseconds or less at a time to other code. A cpu profile is
+    /// always degraded for it: its total and the time of each thread are the OS's CPU time (where the message does not
+    /// say otherwise), but its functions can be in the wrong order, the top one included.
     /// </summary>
     RuntimeSampler,
     /// <summary>
@@ -48,7 +47,6 @@ public enum QualityIssueKind
     RecordsLost,
     /// <summary>
     /// The kernel throttled the sampling (kernel.perf_event_max_sample_rate): samples are missing, and how many is not known.
-    /// An event profile is refused for it (its counts would be too low); the others are degraded.
     /// On macOS: the sampler looked at the threads only every 3 ms or less often, to keep its own cost low.
     /// </summary>
     Throttled,
@@ -78,8 +76,7 @@ public enum QualityIssueKind
     ChildProcessesExcluded,
     /// <summary>
     /// The process may not read its own memory (process_vm_readv refused, for example by a seccomp profile): the
-    /// machine code is not saved for <c>-disasm</c> (<see cref="PprofOptions.CodeDirectory"/>), and the callers that
-    /// the frame-pointer walk skips (a call in a function's prologue, a stub) are not put back. The values are right.
+    /// callers that the frame-pointer walk skips (a call in a function's prologue, a stub) are not put back. The values are right.
     /// </summary>
     CodeNotReadable,
     /// <summary>
@@ -99,11 +96,6 @@ public enum QualityIssueKind
     /// Except when the runtime dropped the events that name the methods: different methods are one frame <c>?</c> then.
     /// </summary>
     NamesMissing,
-    /// <summary>
-    /// The machine code of generated functions could not be written to <see cref="PprofOptions.CodeDirectory"/> (a full
-    /// disk, no access): <c>-disasm</c> has no code for them. The values are right.
-    /// </summary>
-    CodeNotSaved,
 }
 
 /// <summary>What a cpu or wall profile from the runtime's SampleProfiler says about itself (<see cref="QualityIssueKind.RuntimeSampler"/>).</summary>
@@ -111,25 +103,29 @@ internal static class RuntimeSamplerNote
 {
     // What cannot be corrected, on every OS (measured, .NET 10, profile over the function's own CPU time):
     // - functions that run for 300 ms or more at a time: 0.94 to 1.09 (Linux, Windows; one thread or as many as cores).
+    // - an ordinary method of four steps, 70 us a call: the step with 54 % of the time had 1 %, and DateTime.UtcNow,
+    //   which the loop around it calls, was the top entry with 56 to 60 % (Linux).
     // - work in pieces of 1.5 ms between waits: 0.64 to 1.10; a web API, 1 to 2 ms per function: 0.56 to 1.08;
     //   async methods of 0.6 to 1.7 ms on the thread pool: 0.30 to 1.32 (Windows, desktop PC).
-    // - of two functions of 0.2 and 0.6 ms called in turn, the first had 0 to 6 % of its CPU time; a P/Invoke of
-    //   0.03 % of a benchmark's time showed as 7 %.
+    // - of two functions of 0.2 and 0.6 ms called in turn, the first had 0 to 6 % of its CPU time.
     // - more busy threads than cores, pieces of 1.5 ms: 0.25 to 1.67.
     private const string ShortCode =
         "The share of a function is APPROXIMATE: the runtime stops a thread only at certain points of its code (safe points), so the time of code that runs for a few milliseconds or less " +
-        "at a time can be at the code next to it or at its caller. Measured: a function that runs for 300 ms or more at a time has 0.94 to 1.09 of its CPU time, " +
-        "work in pieces of 1 to 2 ms 0.3 to 1.3, a function under a millisecond can have none, and a short call into native code (P/Invoke) many times its share. " +
-        "Time such code itself before acting on it (or use the OS sampler: Linux with perf_event allowed, or macOS, in the process itself)";
+        "at a time can be at other code. Measured: a function that runs for 300 ms or more at a time has 0.94 to 1.09 of its CPU time, " +
+        "work in pieces of 1 to 2 ms 0.3 to 1.3, and a step of 40 us with 54 % of the CPU time had 1 %. ";
 
+    // What the reader can do. On Windows there is nothing to fix, and the message says so.
+    private static readonly string Advice = OperatingSystem.IsWindows()
+        ? "Nothing is wrong with the app or its setup: dotnet-pprof has no better sampler on Windows. Check a hot spot with PerfView or the Visual Studio profiler before acting on it"
+        : "Time such code itself before acting on it, or use the OS sampler (CpuSampler.Auto: Linux with perf_event allowed, or macOS)";
+
+    /// <summary>How the message of <see cref="AddCorrected"/> begins. scripts/sampler-check.sh looks for it.</summary>
     private const string Corrected =
-        "cpu: the total and the time of each thread are the CPU time that the OS counted; which function a thread was in is what the .NET runtime's SampleProfiler sampled. " + ShortCode;
+        "APPROXIMATE cpu: the functions can be in the wrong order, the top one included. The total and the time of each thread are right (the CPU time that the OS counted); " +
+        "which function a thread was in is what the .NET runtime's SampleProfiler sampled. ";
 
-    // Not a degradation of its own: how much of the CPU time was used that way did not tell right values from wrong
-    // ones (as many busy threads as logical cores: 15 to 20 % and right; a loaded web API: 12 to 14 % and off).
     private const string Contested =
-        " In this recording the threads waited for cores while they used {0:0} % of the CPU time: the runtime then finds a thread where it can be stopped more often than where it computes, " +
-        "and work in pieces of 1 to 2 ms was at 0.25 to 1.67 of its CPU time when measured.";
+        " In this recording the threads waited for cores while they used {0:0} % of the CPU time: work in pieces of 1 to 2 ms was at 0.25 to 1.67 of its CPU time when measured in that state.";
 
     // What was measured without the OS's CPU time (.NET 10): the idle finalizer thread (0 ms of CPU) as the top entry,
     // and three times as many busy threads as cores as 1.9 (Windows) to 3.5 (macOS, Linux) times the CPU time used.
@@ -147,11 +143,11 @@ internal static class RuntimeSamplerNote
         "wall: sampled by the .NET runtime's SampleProfiler. " + ShortCode;
 
     private const string Benchmark =
-        "APPROXIMATE for a benchmark: its functions are short, and that is what the .NET runtime's SampleProfiler places badly. " + ShortCode;
+        "APPROXIMATE wall for a benchmark: its functions are short, and that is what the .NET runtime's SampleProfiler places badly. " + ShortCode;
 
-    /// <summary>A cpu profile whose amounts are the OS's CPU time: only the limit of the sampler is left to say.</summary>
+    /// <summary>A cpu profile whose amounts are the OS's CPU time. Its functions can still be in the wrong order, so it is degraded.</summary>
     public static void AddCorrected(Proto.ProfileBuilder profile) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected, degrades: false);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + ShortCode + Advice, degrades: true);
 
     /// <summary>A cpu profile whose amounts are the sampler's own count: the OS's CPU time per thread could not be read.</summary>
     public static void AddUncorrected(Proto.ProfileBuilder profile) =>
@@ -175,24 +171,22 @@ internal static class RuntimeSamplerNote
     /// it says so, with what was measured in that state.
     /// </summary>
     public static void AddContested(Proto.ProfileBuilder profile, double share) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + string.Format(CultureInfo.InvariantCulture, Contested, share * 100), degrades: false);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + ShortCode + Advice + "." + string.Format(CultureInfo.InvariantCulture, Contested, share * 100), degrades: true);
 
     /// <summary>The CPU time of the threads was read too seldom to follow threads that work in short pieces.</summary>
     public static void AddSparse(Proto.ProfileBuilder profile, double everyMs) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Sparse, everyMs, EventPipe.ThreadCpuLog.IntervalMs), degrades: true);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Sparse, everyMs, EventPipe.ThreadCpuLog.IntervalMs) + Advice, degrades: true);
 
     private static void Degrade(Proto.ProfileBuilder profile, string reason) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, reason), degrades: true);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, reason) + Advice, degrades: true);
 
     public static void AddWall(Proto.ProfileBuilder profile) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Wall, degrades: false);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Wall + Advice, degrades: false);
 
-    /// <summary>A cpu or wall profile of a benchmark: degraded whatever else it says, and said once.</summary>
+    /// <summary>The wall profile of a benchmark: degraded, because a benchmark is made of short functions.</summary>
     public static void AddBenchmark(Proto.ProfileBuilder profile)
     {
-        var said = profile.Quality?.Issues.Where(i => i.Kind == QualityIssueKind.RuntimeSampler).ToList() ?? [];
-        if (said.Any(i => i.Degrades)) return;
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Benchmark, degrades: true);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Benchmark + "Time a hot spot in a benchmark of its own before acting on it", degrades: true);
     }
 }
 
@@ -262,7 +256,7 @@ public sealed class RecordingQuality
         if (!_issues.Exists(i => i.Kind == issue.Kind && i.Message == issue.Message)) _issues.Add(issue);
     }
 
-    /// <summary>One short line for a list of profiles (BenchmarkDotNet): <c>ok, os, 1937 samples, 2.4 s</c>, <c>ok, note RuntimeSampler, ...</c> when an issue says what the values do not cover, or <c>DEGRADED (...)</c>, with the loss where it is measured.</summary>
+    /// <summary>One short line for a list of profiles (BenchmarkDotNet): <c>ok, os, 1937 samples, 2.4 s</c>, <c>ok, note NamesMissing, ...</c> when an issue says what the values do not cover, or <c>DEGRADED (...)</c>, with the loss where it is measured.</summary>
     internal string Summary() =>
         (Level == QualityLevel.Degraded
             ? "DEGRADED (" + string.Join(", ", _issues.Where(i => i.Degrades).Select(i => i.Kind).Distinct()) + ")"

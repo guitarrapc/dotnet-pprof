@@ -187,7 +187,7 @@ internal static class ProfileConverter
         else if (cpu.Ticks.Count > 1 && Stopwatch.GetElapsedTime(cpu.Ticks[0], cpu.Ticks[^1]).TotalMilliseconds / (cpu.Ticks.Count - 1) is var every && every > SparseLimit * EventPipe.ThreadCpuLog.IntervalMs)
             RuntimeSamplerNote.AddSparse(b, every);
         else if (total > 0 && contested > ContestedLimit * total)
-            RuntimeSamplerNote.AddContested(b, contested / total); // said, and not a degradation of its own
+            RuntimeSamplerNote.AddContested(b, contested / total);
         else
             RuntimeSamplerNote.AddCorrected(b);
         return b;
@@ -374,7 +374,6 @@ internal static class ProfileConverter
         if (leaf is not null) ids.Add(b.Location(leaf));
         var atLeaf = true;
         var first = sampledIP;
-        string? callee = null; // the frame called by this one, to tell inlined methods (see CallSites)
         var frames = 0;
         for (var frame = callStack; frame is not null; frame = frame.Caller, first = false)
         {
@@ -398,10 +397,8 @@ internal static class ProfileConverter
             b.Names.Count(unnamed ? name : null);
 
             var shortName = ShortName(name);
-            var f = lines.Get(address, caller: !first, callee);
-            ids.Add(b.Location(shortName, f.File ?? module, f.Line, systemName: name,
-                inlined: f.InlinedName is null ? null : (f.InlinedName, f.InlinedFile ?? "")));
-            callee = shortName;
+            var f = lines.Get(address, caller: !first);
+            ids.Add(b.Location(shortName, f.File ?? module, f.Line, systemName: name));
         }
         if (ids.Count == (leaf is null ? 0 : 1)) return [];
         // EventPipe walks at most 100 frames: a stack that long was cut, and its root is not the real one.

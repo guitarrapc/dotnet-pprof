@@ -50,7 +50,7 @@ $ go tool pprof -top -hide='^(Microsoft|System\.Threading)\.' cpu.pb.gz
 
 | File | Sample types | Meaning |
 | --- | --- | --- |
-| `cpu` (`/profile`) | `samples`, `cpu` | Linux and macOS: every thread's CPU time, sampled every 1 ms (Linux) or looked at about every 1 ms (macOS), native code and the kernel (Linux: `[kernel]`; macOS: at the function that entered it) included. Elsewhere, where perf_event is refused and for BenchmarkDotNet: the runtime's sampler for the stacks, the OS's CPU time per thread for the amounts. Totals, the time per thread and functions that run for a long time at a stretch are right; the share of code that runs for a few milliseconds or less at a time is approximate (0.3 to 1.3 measured), and a function under a millisecond or a short P/Invoke can be far off: confirm such a hot spot with a timer before changing code for it. Comments that say APPROXIMATE (always for a benchmark; also when the threads' CPU time could not be read, or only seldom) mean the whole profile is to be confirmed that way. `[cpu time without a sample]` is CPU time of threads the runtime did not sample (its JIT and GC threads), or on macOS of threads that ended before a sample. |
+| `cpu` (`/profile`) | `samples`, `cpu` | Linux and macOS: every thread's CPU time, sampled every 1 ms (Linux) or looked at about every 1 ms (macOS), native code and the kernel (Linux: `[kernel]`; macOS: at the function that entered it) included. On Windows and where perf_event is refused: the runtime's sampler for the stacks, the OS's CPU time per thread for the amounts. The total, the time per thread and functions that run for 300 ms or more at a stretch are right; **the functions can be in the wrong order, the top one included**. The comments say `APPROXIMATE cpu` then: do not change code for a hot spot of such a profile before a timer or another profiler confirms it. `[cpu time without a sample]` is CPU time of threads the runtime did not sample (its JIT and GC threads), or on macOS of threads that ended before a sample. |
 | `wall` | `samples`, `wall` | Elapsed time of the threads, running or waiting. Linux: from the OS, native threads too. Elsewhere managed threads only. |
 | `allocs` | `alloc_objects`, `alloc_space` | About one sample per 100 KB allocated during the recording. Where garbage comes from. |
 | `heap` | `inuse_space` (default), `inuse_objects`, `alloc_*` | Allocations of the recording **still alive after a full GC at its end**, with where they were allocated. Not the whole heap (unlike Go): what grows during the window. Record long enough for the leak to show (30 s). |
@@ -59,8 +59,7 @@ $ go tool pprof -top -hide='^(Microsoft|System\.Threading)\.' cpu.pb.gz
 
 ## 3. Things that look wrong but are not
 
-- **`(inline)` after a name**: the JIT inlined that method into its caller. dotnet-pprof infers it from the caller's IL. Its time and callees are right, but it has no line numbers, so `-list` shows only its total; look at the caller's line that calls it, or add `[MethodImpl(MethodImplOptions.NoInlining)]` to the method while you investigate.
-- **A method you expected is missing**: it was inlined somewhere dotnet-pprof cannot infer (framework code, or a generated method such as `dynamicClass.lambda_method7` for a minimal API handler). Its time is in the caller. Look there with `-peek`.
+- **A method you expected is missing**: the JIT inlined it into its caller, and the runtime does not report that. Its time is in the caller: look there with `-peek`, or `-list` the caller. Add `[MethodImpl(MethodImplOptions.NoInlining)]` to the method while you investigate to see it on its own.
 - **`?` or `Module!?`**: code without a name (native code, stubs). Usually small.
 - **`-list` prints no lines for a function, but it has time**: no PDB next to the DLL, or the time is in code the JIT did not map to a line (prolog, epilog, inlined code). The function's total is still right.
 - **`-list` says `could not find file`**: the profile has absolute paths from the machine that recorded it. Add `-source_path=<your checkout> -trim_path=<path prefix in the profile>`.
@@ -90,5 +89,5 @@ This app has dotnet-pprof (`Pprof.Start` / `app.MapPprof()`). To find a slow or 
 2. `go tool pprof -top -nodecount=15 before.pb.gz`, then `-peek '<Type\.Method>'` and `-list '<Type\.Method>'`
    to find the line. In web apps add `-focus='^<MyNamespace>\.'`.
 3. Fix that line only. Record again and compare (`-diff_base=before.pb.gz after.pb.gz` for a fixed workload).
-4. `(inline)` frames have no lines: read the caller's line instead. Details: docs/agents.md of dotnet-pprof.
+4. A method that is missing was inlined by the JIT: its time is in its caller. Details: docs/agents.md of dotnet-pprof.
 ```

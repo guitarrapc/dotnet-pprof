@@ -12,8 +12,6 @@ using var profile = Pprof.Start(new()
     Cpu = "out/cpu.pb.gz",
     Allocs = "out/allocs.pb.gz",
     Mutex = "out/mutex.pb.gz",
-    // JIT code has no file: save it, so pprof -disasm can show its instructions (Linux).
-    CodeDirectory = "out/code",
 });
 
 Console.WriteLine($"hash rounds: {Work.Hash(1500)}");

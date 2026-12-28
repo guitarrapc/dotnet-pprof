@@ -16,10 +16,9 @@ internal sealed class MacSymbolizer : ISymbolizer
 
     public MacSymbolizer(string? jitDumpPath, string? perfMapPath = null) => _generated = new GeneratedCode(perfMapPath, jitDumpPath, _notes);
 
-    public string? CodeDirectory { get; set; }
     public IReadOnlyCollection<CodeMapping> Mappings => _images.Values;
     public CodeMapping? MainMapping => ImageAt((ulong)MacInterop._dyld_get_image_header(0));
-    public IEnumerable<string> Notes => CodeDirectory is null ? _notes : [.. _notes, "the code of generated functions (CodeDirectory) is saved on Linux only"];
+    public IEnumerable<string> Notes => _notes;
 
     // The loader is asked when an address is looked up. Libraries are not unloaded on macOS as a rule; the frames of
     // one that was have no name.
@@ -29,8 +28,7 @@ internal sealed class MacSymbolizer : ISymbolizer
     {
         if (SampleSet.MarkerName(address) is { } marker) return new ResolvedFrame(null, marker, marker);
         var lookup = returnAddress && address > 0 ? address - 1 : address;
-        // Without the bounds of its code: they are for CodeDirectory.
-        if (_generated.TryResolve(lookup, epoch, null, out var generated)) return generated with { CodeStart = 0, CodeEnd = 0 };
+        if (_generated.TryResolve(lookup, epoch, null, out var generated)) return generated;
         if (ImageAt(lookup) is not { } image) return new ResolvedFrame(null, "[generated code]", "[generated code]", Unnamed: true);
         var label = $"[{Path.GetFileName(image.File)}]";
         return new ResolvedFrame(image, label, label, Unnamed: true);
@@ -64,8 +62,4 @@ internal sealed class MacSymbolizer : ISymbolizer
     }
 
     public ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch) => _generated.CallTarget(returnAddress, epoch);
-
-    public bool StillMapped(CodeMapping mapping, ulong start, ulong end, bool refresh = false) => false;
-
-    public bool StillRegistered(ulong start) => _generated.StillRegistered(start);
 }

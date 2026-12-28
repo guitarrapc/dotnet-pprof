@@ -33,8 +33,6 @@ internal sealed class NativeRecording
     private readonly bool _codeMap;
     private ISampleSource? _cpu;
     private PerfEventSource? _switches;
-    private PerfEventSource? _event;
-    private SampleSet? _eventSamples;
     private bool _wall;
     private SampleSet? _cpuSamples;
     private SampleSet? _offCpuSamples;
@@ -100,16 +98,6 @@ internal sealed class NativeRecording
         _wall = wall;
     }
 
-    /// <summary>Starts sampling a CPU or kernel event (<see cref="PprofOptions.Event"/>).</summary>
-    public void StartEvent(PerfEventSpec perfEvent)
-    {
-        var source = new PerfEventSource(0, BufferPages, Snapshot, PerfMode.Cpu, perfEvent: perfEvent) { WaitForWindow = true };
-        source.Start();
-        _event = source;
-    }
-
-    public bool HasEvent => _event is not null;
-
     /// <summary>Whether this recording makes the wall profile (both samplers run, with the preempted intervals).</summary>
     public bool HasWall => _wall && _cpu is not null;
 
@@ -122,7 +110,6 @@ internal sealed class NativeRecording
         _copySystemNanos = -ProfilerThreads.CopySystemNanos;
         _cpu?.OpenWindow(start);
         _switches?.OpenWindow(start);
-        _event?.OpenWindow(start);
     }
 
     /// <summary>
@@ -135,18 +122,15 @@ internal sealed class NativeRecording
         {
             _cpu?.CloseWindow(end);
             _switches?.CloseWindow(end);
-            _event?.CloseWindow(end);
             _copySystemNanos += ProfilerThreads.CopySystemNanos;
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
-            _eventSamples = _event?.Stop();
             if (_cpu is PerfEventSource { KernelSampled: false } perf && _cpuSamples is not null) AddUnsampledKernelTime(perf, _cpuSamples);
         }
         finally
         {
             _cpu?.Dispose();
             _switches?.Dispose();
-            _event?.Dispose();
         }
     }
 
@@ -157,34 +141,25 @@ internal sealed class NativeRecording
     private void AddUnsampledKernelTime(PerfEventSource cpu, SampleSet samples)
     {
         var (process, reader) = cpu.SystemTime;
-        var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0) - (_event?.SystemTime.Reader ?? 0) - _copySystemNanos;
+        var nanos = process - reader - (_switches?.SystemTime.Reader ?? 0) - _copySystemNanos;
         if (nanos <= 0) return;
         samples.AddMeasured(0, [SampleSet.UnsampledKernelFrame], Math.Max(1, nanos / samples.PeriodNanos), nanos);
         samples.Note(QualityIssueKind.KernelNotSampled, $"{nanos / 1_000_000} ms in the kernel measured, not sampled (kernel.perf_event_paranoid is above 1): " +
             "the frame \"[kernel, not sampled]\" has it. With 1 or lower (or CAP_PERFMON) it is sampled at the stack that entered the kernel.", degrades: false);
     }
 
-    /// <summary>
-    /// The profile of one kind from what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).
-    /// <paramref name="codeDirectory"/>: where to save the code of functions without a file, for <c>-disasm</c>.
-    /// </summary>
-    public ProfileBuilder Convert(ProfileKind kind, SourceLines? lines, string? codeDirectory = null)
+    /// <summary>The profile of one kind from what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).</summary>
+    public ProfileBuilder Convert(ProfileKind kind, SourceLines? lines)
     {
-        _symbolizer.CodeDirectory = codeDirectory;
         if (_cpu is not null && _cpuSamples is null && _switches is not null && _offCpuSamples is null)
             throw new InvalidOperationException("Sampling is not stopped.");
         CheckLosses(kind, _cpuSamples, _offCpuSamples, _switches?.AllOffCpu);
-        if (kind is ProfileKind.Event) CheckEvent(_eventSamples!, _event!);
         return kind switch
         {
             ProfileKind.Cpu => NativeProfileConverter.Convert(_cpuSamples!, _symbolizer, comment: _cpu!.CpuComment, lines: lines),
             ProfileKind.Block => NativeProfileConverter.Convert(_offCpuSamples!, _symbolizer, "delay",
                 "dotnet-pprof: off-CPU (block), Linux perf_event context switches: where a thread left the CPU without being preempted, and for how long",
                 countType: "contentions", lines: lines),
-            ProfileKind.Event => NativeProfileConverter.Convert(_eventSamples!, _symbolizer, _event!.Event!.Name,
-                $"dotnet-pprof: perf event {_event.Event.Name}, sampled by the OS (Linux perf_event): a sample every {_event.Event.Period} of them in a thread, " +
-                (_event.KernelSampled ? "user space and kernel" : "user space only (kernel.perf_event_paranoid is above 1)") + "; stacks by frame pointers",
-                valueUnit: "count", lines: lines),
             ProfileKind.Wall => NativeProfileConverter.Convert(
                 [(_cpuSamples!, "running"), (_switches!.AllOffCpu!, "off-cpu")], _symbolizer, "wall", OsWallComment, lines: lines),
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
@@ -218,21 +193,6 @@ internal sealed class NativeRecording
         throw new ProfileDataLostException(message, Refused(set, QualityIssueKind.RecordsLost, message));
     }
 
-    /// <summary>
-    /// A throttled event lost samples for a while (the kernel's perf_event_max_sample_rate), and how many is not
-    /// known: its counts would be too low, so the profile is refused, with the fix.
-    /// </summary>
-    private static void CheckEvent(SampleSet set, PerfEventSource source)
-    {
-        CheckLoss(ProfileKind.Event, set, "event samples");
-        if (set.Throttled == 0) return;
-        var message =
-            $"the {source.Event!.Name} profile is not written: the kernel throttled the sampling {set.Throttled} times (more samples per second than " +
-            $"kernel.perf_event_max_sample_rate, {Sampling.Linux.PerfEvents.MaxSampleRate()} here, allows), so its counts would be too low. " +
-            $"Sample less often: a period above {source.Event.Period} (EventProfile.Period), for example {source.Event.Period * 10 + 1}.";
-        throw new ProfileDataLostException(message, Refused(set, QualityIssueKind.Throttled, message));
-    }
-
     /// <summary>The quality of a refused profile: what was recorded, and the reason (its duration is set by the recording).</summary>
     private static RecordingQuality Refused(SampleSet set, QualityIssueKind kind, string message)
     {
@@ -254,7 +214,6 @@ internal sealed class NativeRecording
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _cpu?.Dispose();
         _switches?.Dispose();
-        _event?.Dispose();
         if (_codeMap) ClrCodeMap.Release();
         NativeCode.Release();
     }
