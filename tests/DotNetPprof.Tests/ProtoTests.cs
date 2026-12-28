@@ -63,7 +63,7 @@ public class ProtoTests
     {
         var b = new ProfileBuilder().AddSampleType("samples", "count").AddSampleType("cpu", "nanoseconds");
         var leaf = b.Location("App.Leaf", "/src/App.cs", 42, systemName: "App.Leaf(int32)");
-        var root = b.Location("App.Main", "/src/App.cs", 7, inlined: ("App.Inlined", "/src/Lib.cs"));
+        var root = b.Location("App.Main", "/src/App.cs", 7);
         b.AddSample([leaf, root], [3, 3_000_000], [("thread", null, 12), ("thread_name", "worker", 0)]);
         // The same stack and labels again: merged into one sample.
         b.AddSample([leaf, root], [2, 2_000_000], [("thread", null, 12), ("thread_name", "worker", 0)]);
@@ -90,13 +90,9 @@ public class ProtoTests
         Assert.Equal("App.Leaf(int32)", Str(p, functions[leafLine.FunctionId].SystemName));
         Assert.Equal("/src/App.cs", Str(p, functions[leafLine.FunctionId].Filename));
 
-        // An inlined method is the first line of its location (pprof: the innermost first), without a line number.
-        var rootLines = locations[root].Line;
-        Assert.Equal(2, rootLines.Count);
-        Assert.Equal("App.Inlined", Str(p, functions[rootLines[0].FunctionId].Name));
-        Assert.Equal(0, rootLines[0].Line_);
-        Assert.Equal("App.Main", Str(p, functions[rootLines[1].FunctionId].Name));
-        Assert.Equal(7, rootLines[1].Line_);
+        var rootLine = locations[root].Line.Single();
+        Assert.Equal("App.Main", Str(p, functions[rootLine.FunctionId].Name));
+        Assert.Equal(7, rootLine.Line_);
 
         // Ids are unique and every reference resolves.
         Assert.Equal(p.Location.Count, locations.Count);

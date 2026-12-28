@@ -17,10 +17,9 @@ internal sealed class SourceLines
     private readonly List<(ulong Start, ulong End, int[] Native, int[] IL)> _code = [];
     // The method of each code block, for addresses that come without a TraceEvent method (the OS sampler).
     private readonly List<(ulong Start, ulong End, int Token, string Module)> _methods = [];
-    private readonly Dictionary<(ulong, bool, string?), Frame> _addressCache = new();
+    private readonly Dictionary<(ulong, bool), Frame> _addressCache = new();
 
-    private readonly Dictionary<(CodeAddressIndex, bool, string?), Frame> _cache = new();
-    private readonly CallSites _callSites = new();
+    private readonly Dictionary<(CodeAddressIndex, bool), Frame> _cache = new();
     private readonly Dictionary<string, MetadataReaderProvider?> _pdbs = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -81,24 +80,23 @@ internal sealed class SourceLines
 
 
 
-    /// <summary>Source position of a frame, and the method the JIT inlined at it, if one can be told.</summary>
-    public readonly record struct Frame(string? File, long Line, string? InlinedName = null, string? InlinedFile = null);
+    /// <summary>Source position of a frame.</summary>
+    public readonly record struct Frame(string? File, long Line);
 
     /// <param name="address">The code address of the frame.</param>
     /// <param name="caller">
     /// The address is a return address (a caller frame): it points after the call, so it is looked up
     /// in the statement before it, the one that made the call.
     /// </param>
-    /// <param name="callee">Name of the frame this one called (closer to the leaf), null at the leaf.</param>
-    public Frame Get(TraceCodeAddress address, bool caller, string? callee = null)
+    public Frame Get(TraceCodeAddress address, bool caller)
     {
-        var key = (address.CodeAddressIndex, caller, callee);
+        var key = (address.CodeAddressIndex, caller);
         if (_cache.TryGetValue(key, out var hit)) return hit;
 
         var result = new Frame(null, 0);
         try
         {
-            result = Lookup(address, caller, callee);
+            result = Lookup(address, caller);
         }
         catch (Exception)
         {
@@ -116,9 +114,9 @@ internal sealed class SourceLines
     /// <paramref name="mapping"/> is the file mapping the address is in: precompiled (ReadyToRun) code has no IL
     /// map in the trace, so its map is read from the image.
     /// </summary>
-    public Frame Get(ulong address, bool caller, string? callee = null, (string File, ulong Start, ulong FileOffset)? mapping = null)
+    public Frame Get(ulong address, bool caller, (string File, ulong Start, ulong FileOffset)? mapping = null)
     {
-        var key = (address, caller, callee);
+        var key = (address, caller);
         if (_addressCache.TryGetValue(key, out var hit)) return hit;
         var result = new Frame(null, 0);
         try
@@ -135,7 +133,7 @@ internal sealed class SourceLines
             {
                 var m = _methods[found];
                 if (mapping is { } file) AddReadyToRunMap(m.Start, m.End, file);
-                result = Lookup(m.Token, m.Module, address, caller, callee);
+                result = Lookup(m.Token, m.Module, address, caller);
             }
         }
         catch (Exception) { }
@@ -170,10 +168,10 @@ internal sealed class SourceLines
         return false;
     }
 
-    private Frame Lookup(TraceCodeAddress address, bool caller, string? callee) =>
-        Lookup(address.Method?.MethodToken ?? 0, address.ModuleFile?.FilePath, address.Address, caller, callee);
+    private Frame Lookup(TraceCodeAddress address, bool caller) =>
+        Lookup(address.Method?.MethodToken ?? 0, address.ModuleFile?.FilePath, address.Address, caller);
 
-    private Frame Lookup(int token, string? module, ulong address, bool caller, string? callee)
+    private Frame Lookup(int token, string? module, ulong address, bool caller)
     {
         if ((token >> 24) != 0x06 || string.IsNullOrEmpty(module)) return new(null, 0);
 
@@ -183,9 +181,8 @@ internal sealed class SourceLines
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xFFFFFF);
         var info = reader.GetMethodDebugInformation(handle);
         var ilOffset = ILOffset(address, caller);
-        var points = info.GetSequencePoints().ToList();
         SequencePoint? first = null, best = null;
-        foreach (var sp in points)
+        foreach (var sp in info.GetSequencePoints())
         {
             if (sp.IsHidden) continue;
             first ??= sp;
@@ -195,16 +192,7 @@ internal sealed class SourceLines
         // still give the method's file, so that its samples stay in the same function as the others.
         if ((best ?? first) is not { } point) return new(null, 0);
         var file = reader.GetString(reader.GetDocument(point.Document).Name);
-        if (best is not { } statement) return new(file, 0);
-
-        // The statement's IL runs to the next sequence point, hidden ones included.
-        var statementEnd = points.Select(sp => sp.Offset).Where(o => o > statement.Offset).DefaultIfEmpty(int.MaxValue).Min();
-        if (_callSites.Inlined(module, token, statement.Offset, statementEnd, callee) is not var (name, inlined))
-            return new(file, statement.StartLine);
-        var inlinedFile = reader.GetMethodDebugInformation(MetadataTokens.MethodDefinitionHandle(inlined & 0xFFFFFF))
-            .GetSequencePoints().Where(sp => !sp.IsHidden).Select(sp => reader.GetString(reader.GetDocument(sp.Document).Name))
-            .FirstOrDefault() ?? file;
-        return new(file, statement.StartLine, name, inlinedFile);
+        return new(file, best?.StartLine ?? 0);
     }
 
     /// <summary>
@@ -224,6 +212,9 @@ internal sealed class SourceLines
             else
             {
                 var offset = (int)(address - c.Start);
+                // No call returns to the byte after a method's first: the native converter put this caller back, which the
+                // frame-pointer walk had skipped, and which of its statements made the call is not known.
+                if (caller && offset == 0) return -1;
                 var i = Array.BinarySearch(c.Native, offset);
                 if (i < 0) i = ~i - 1;
                 // Special offsets: -1 no mapping, -2 prolog, -3 epilog. Use the IL before them; optimized code

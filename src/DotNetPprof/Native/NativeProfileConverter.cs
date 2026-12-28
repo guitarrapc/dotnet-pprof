@@ -123,22 +123,20 @@ internal static class NativeProfileConverter
                 b.AddComment($"dotnet-pprof native: the code of {saved.Count} generated functions is saved in {Path.GetFullPath(codeDirectory)} for -disasm");
         }
 
-        // Under JIT, JIT code gets its source line (and a method the JIT inlined there) from the JIT's events.
-        // The inlined method depends on the frame below, so such locations are per (address, callee).
+        // Under JIT, JIT code gets its source line from the JIT's events.
         var replaced = 0;
-        var locations = new Dictionary<(ulong Address, bool Return, string? Callee, string Function, ulong Mapping), ulong>();
-        ulong LocationOf(ulong address, bool returnAddress, string? callee, int epoch)
+        var locations = new Dictionary<(ulong Address, bool Return, string Function, ulong Mapping), ulong>();
+        ulong LocationOf(ulong address, bool returnAddress, int epoch)
         {
             var frame = frames[(address, returnAddress, epoch)];
             SourceLines.Frame source = default;
-            if (lines is not null && frame.Mapping is null) source = lines.Get(address, returnAddress, callee);
+            if (lines is not null && frame.Mapping is null) source = lines.Get(address, returnAddress);
             else if (lines is not null && frame.Mapping is { } jm)
-                source = lines.Get(address, returnAddress, callee,
+                source = lines.Get(address, returnAddress,
                     !jm.LoadedImage && IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
-            if (source.InlinedName is null) callee = null;
             var mappingId = frame.Mapping is not { } m ? 0
                 : frame.CodeStart != 0 && saved.TryGetValue((m, frame.CodeStart), out var file) ? file : mappingIds[m];
-            if (locations.TryGetValue((address, returnAddress, callee, frame.Function, mappingId), out var id)) return id;
+            if (locations.TryGetValue((address, returnAddress, frame.Function, mappingId), out var id)) return id;
             if (source.File is null && frame.SourceFile is not null) source = new SourceLines.Frame(frame.SourceFile, frame.SourceLine);
             // pprof -disasm takes the samples of a function by address alone, whatever their name or mapping: the time of
             // replaced code would show on the instructions of the code there now. So it has no address then.
@@ -148,9 +146,8 @@ internal static class NativeProfileConverter
                 shown = 0;
                 replaced++;
             }
-            id = b.AddressLocation(mappingId, shown, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line,
-                source.InlinedName is { } inlined ? (inlined, source.InlinedFile ?? "") : null);
-            locations[(address, returnAddress, callee, frame.Function, mappingId)] = id;
+            id = b.AddressLocation(mappingId, shown, frame.Function, frame.SystemName, source.File ?? frame.Mapping?.File ?? "", source.Line);
+            locations[(address, returnAddress, frame.Function, mappingId)] = id;
             return id;
         }
 
@@ -159,7 +156,7 @@ internal static class NativeProfileConverter
             var ids = new ulong[stack.Length];
             for (var i = 0; i < stack.Length; i++)
             {
-                ids[i] = LocationOf(stack[i], i > 0, i > 0 ? frames[(stack[i - 1], i > 1, epoch)].Function : null, epoch);
+                ids[i] = LocationOf(stack[i], i > 0, epoch);
                 // Not the marker frames ([truncated], [kernel]): they say what is known, or have an issue of their own.
                 if (stack[i] is SampleSet.KernelFrame or SampleSet.TruncatedFrame or SampleSet.UnsampledKernelFrame or SampleSet.WithoutSampleFrame) continue;
                 var frame = frames[(stack[i], i > 0, epoch)];

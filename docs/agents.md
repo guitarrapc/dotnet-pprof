@@ -59,8 +59,7 @@ $ go tool pprof -top -hide='^(Microsoft|System\.Threading)\.' cpu.pb.gz
 
 ## 3. Things that look wrong but are not
 
-- **`(inline)` after a name**: the JIT inlined that method into its caller. dotnet-pprof infers it from the caller's IL. Its time and callees are right, but it has no line numbers, so `-list` shows only its total; look at the caller's line that calls it, or add `[MethodImpl(MethodImplOptions.NoInlining)]` to the method while you investigate.
-- **A method you expected is missing**: it was inlined somewhere dotnet-pprof cannot infer (framework code, or a generated method such as `dynamicClass.lambda_method7` for a minimal API handler). Its time is in the caller. Look there with `-peek`.
+- **A method you expected is missing**: the JIT inlined it into its caller, and the runtime does not report that. Its time is in the caller: look there with `-peek`, or `-list` the caller. Add `[MethodImpl(MethodImplOptions.NoInlining)]` to the method while you investigate to see it on its own.
 - **`?` or `Module!?`**: code without a name (native code, stubs). Usually small.
 - **`-list` prints no lines for a function, but it has time**: no PDB next to the DLL, or the time is in code the JIT did not map to a line (prolog, epilog, inlined code). The function's total is still right.
 - **`-list` says `could not find file`**: the profile has absolute paths from the machine that recorded it. Add `-source_path=<your checkout> -trim_path=<path prefix in the profile>`.
@@ -90,5 +89,5 @@ This app has dotnet-pprof (`Pprof.Start` / `app.MapPprof()`). To find a slow or 
 2. `go tool pprof -top -nodecount=15 before.pb.gz`, then `-peek '<Type\.Method>'` and `-list '<Type\.Method>'`
    to find the line. In web apps add `-focus='^<MyNamespace>\.'`.
 3. Fix that line only. Record again and compare (`-diff_base=before.pb.gz after.pb.gz` for a fixed workload).
-4. `(inline)` frames have no lines: read the caller's line instead. Details: docs/agents.md of dotnet-pprof.
+4. A method that is missing was inlined by the JIT: its time is in its caller. Details: docs/agents.md of dotnet-pprof.
 ```

@@ -141,7 +141,7 @@ Showing top 6 nodes out of 44
 | `/debug/pprof/heap` | Live heap: allocations of the recording still alive at its end, after a full GC | 30 |
 | `/debug/pprof/block` | Off-CPU: where threads block and for how long (Linux, see [native.md](native.md#block-off-cpu-profile)) | 10 |
 
-> The web sample above runs with `dotnet run` (Debug). In Release builds, small methods such as `Workloads.HashLoop` can be inlined. The runtime does not report that in its stacks as Go's does, so dotnet-pprof infers the inlined method from the call site and marks it `(inline)`, without line numbers. Where it cannot, the time goes to the caller (here a `dynamicClass.lambda_method`). See [Known limitations](reference.md#known-limitations).
+> The web sample above runs with `dotnet run` (Debug). In Release builds, small methods such as `Workloads.HashLoop` can be inlined. The runtime does not report that in its stacks as Go's does, so an inlined method has no frame and its time is in its caller (here a `dynamicClass.lambda_method`). See [Known limitations](reference.md#known-limitations).
 
 ## 3. Analyze in the terminal: top, peek, list
 

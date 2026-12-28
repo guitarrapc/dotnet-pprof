@@ -21,9 +21,8 @@ public sealed class ProfileBuilder
     private readonly List<(ulong Id, long Name, long SystemName, long File)> _functions = [];
 
     // one location per function and line (no addresses: the runtime gives us resolved names)
-    private readonly Dictionary<(ulong FunctionId, long Line, ulong InlinedFunctionId), ulong> _locationByFunction = new();
-    private int _inlinedLocations;
-    private readonly List<(ulong Id, ulong FunctionId, long Line, ulong InlinedFunctionId, ulong MappingId, ulong Address)> _locations = [];
+    private readonly Dictionary<(ulong FunctionId, long Line), ulong> _locationByFunction = new();
+    private readonly List<(ulong Id, ulong FunctionId, long Line, ulong MappingId, ulong Address)> _locations = [];
 
     // Mappings of native code (the OS sampler). Without any, one "[dotnet]" mapping holds every location.
     private readonly List<(ulong Id, ulong Start, ulong Limit, ulong Offset, long File, long BuildId)> _mappings = [];
@@ -98,19 +97,14 @@ public sealed class ProfileBuilder
     /// <param name="fileName">Source file of the frame, empty if unknown.</param>
     /// <param name="line">Source line of the frame, 0 if unknown.</param>
     /// <param name="systemName">The full name, e.g. with the parameter types. The first one seen is kept.</param>
-    /// <param name="inlined">A method inlined at this frame: pprof shows it as a frame of its own, without a line.</param>
-    public ulong Location(string functionName, string fileName = "", long line = 0, string? systemName = null,
-        (string Name, string File)? inlined = null)
+    public ulong Location(string functionName, string fileName = "", long line = 0, string? systemName = null)
     {
         var fid = Function(functionName, fileName, systemName);
-        var inlinedFid = inlined is { } i ? Function(i.Name, i.File, null) : 0;
-        if (!_locationByFunction.TryGetValue((fid, line, inlinedFid), out var lid))
+        if (!_locationByFunction.TryGetValue((fid, line), out var lid))
         {
             lid = (ulong)_locations.Count + 1;
-            _locationByFunction[(fid, line, inlinedFid)] = lid;
-            _locations.Add((lid, fid, line, inlinedFid, 1, 0));
-            if (inlinedFid != 0 && _inlinedLocations++ == 0)
-                AddComment("dotnet-pprof: some frames are methods the JIT inlined, told from the IL of the call site; they have no line numbers");
+            _locationByFunction[(fid, line)] = lid;
+            _locations.Add((lid, fid, line, 1, 0));
         }
         return lid;
     }
@@ -128,12 +122,11 @@ public sealed class ProfileBuilder
     /// -addresses and -disasm work. The caller deduplicates addresses. A mapping id of 0 means "unknown".
     /// </summary>
     internal ulong AddressLocation(ulong mappingId, ulong address, string functionName, string systemName, string fileName,
-        long line = 0, (string Name, string File)? inlined = null)
+        long line = 0)
     {
         var fid = Function(functionName, fileName, systemName);
-        var inlinedFid = inlined is { } i ? Function(i.Name, i.File, null) : 0;
         var lid = (ulong)_locations.Count + 1;
-        _locations.Add((lid, fid, line, inlinedFid, mappingId, address));
+        _locations.Add((lid, fid, line, mappingId, address));
         return lid;
     }
 
@@ -244,19 +237,12 @@ public sealed class ProfileBuilder
             w.EndMessage(m);
         }
 
-        foreach (var (id, fid, line, inlinedFid, mappingId, address) in _locations)
+        foreach (var (id, fid, line, mappingId, address) in _locations)
         {
             var m = w.BeginMessage(4);
             w.UInt64(1, id);
             w.UInt64(2, mappingId);
             w.UInt64(3, address);
-            // Inlined functions come first, the function they were inlined into last.
-            if (inlinedFid != 0)
-            {
-                var inl = w.BeginMessage(4);
-                w.UInt64(1, inlinedFid);
-                w.EndMessage(inl);
-            }
             var l = w.BeginMessage(4);
             w.UInt64(1, fid);
             if (line != 0) w.Int64(2, line);
