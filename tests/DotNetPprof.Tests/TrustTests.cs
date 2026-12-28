@@ -172,10 +172,10 @@ public sealed class KnownWorkloadTests : IDisposable
     {
         Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
         PprofSession session;
-        try { session = Pprof.Start(new() { Cpu = At("cpu"), CpuSampler = CpuSampler.Os, Block = At("block"), Event = new() { Name = "page-faults", Path = At("faults") } }); }
+        try { session = Pprof.Start(new() { Cpu = At("cpu"), CpuSampler = CpuSampler.Os, Block = At("block") }); }
         catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); return; }
         // Context switches give the reader of the switches work, which the cpu sampler (started before it) would see;
-        // the reader of the faults waits every 10 ms, which the switch sampler would see.
+        // the reader of the cpu samples waits every 10 ms, which the switch sampler would see.
         using (var ping = new SemaphoreSlim(0))
         using (var pong = new SemaphoreSlim(0))
         {
@@ -238,23 +238,23 @@ public sealed class OutputOwnershipTests : IDisposable
     public void BenchmarkKeepsTheProfilesThatWereMade()
     {
         string At(ProfileKind kind) => Path.Combine(_dir, $"Bench.{kind.ToString().ToLowerInvariant()}.pb.gz");
-        foreach (var kind in new[] { ProfileKind.Cpu, ProfileKind.Allocs, ProfileKind.Mutex }) File.WriteAllText(At(kind), "an earlier run");
+        foreach (var kind in new[] { ProfileKind.Wall, ProfileKind.Allocs, ProfileKind.Mutex }) File.WriteAllText(At(kind), "an earlier run");
         ProfileFile.WriteHook = path => { if (path == At(ProfileKind.Mutex)) throw new IOException("disk full (test)"); };
 
-        var diagnoser = new PprofDiagnoser([ProfileKind.Cpu, ProfileKind.Allocs, ProfileKind.Mutex]);
+        var diagnoser = new PprofDiagnoser([ProfileKind.Wall, ProfileKind.Allocs, ProfileKind.Mutex]);
         ProfileBuilder Profile() => new ProfileBuilder().AddSampleType("samples", "count");
         diagnoser.Save("Bench", _dir, "Bench",
-            new Dictionary<ProfileKind, ProfileBuilder> { [ProfileKind.Mutex] = Profile(), [ProfileKind.Cpu] = Profile() },
+            new Dictionary<ProfileKind, ProfileBuilder> { [ProfileKind.Mutex] = Profile(), [ProfileKind.Wall] = Profile() },
             new Dictionary<ProfileKind, Exception> { [ProfileKind.Allocs] = new InvalidOperationException("allocs conversion failed (test)") });
 
-        Assert.Equal([At(ProfileKind.Cpu)], Directory.EnumerateFiles(_dir)); // whole, and no file of the earlier run or cut one
-        Assert.Single(KnownWorkloadTests.Read(At(ProfileKind.Cpu)).SampleType);
+        Assert.Equal([At(ProfileKind.Wall)], Directory.EnumerateFiles(_dir)); // whole, and no file of the earlier run or cut one
+        Assert.Single(KnownWorkloadTests.Read(At(ProfileKind.Wall)).SampleType);
         var log = new AccumulationLogger();
         diagnoser.DisplayResults(log);
         var text = log.GetLog();
         Assert.Contains("no allocs profile: allocs conversion failed (test)", text);
         Assert.Contains("could not write the mutex profile", text);
-        Assert.Contains("Bench: cpu [", text);
+        Assert.Contains("Bench: wall [", text);
     }
 }
 

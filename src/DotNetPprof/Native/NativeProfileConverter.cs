@@ -15,15 +15,15 @@ internal static class NativeProfileConverter
     public const string OsCpuComment = "dotnet-pprof: on-CPU, sampled by the OS (Linux perf_event task clock, user space and, where allowed, the kernel; stacks by frame pointers)";
 
     public static ProfileBuilder Convert(SampleSet samples, ISymbolizer symbols, string valueType = "cpu", string comment = OsCpuComment,
-        string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds", ProfileSource source = ProfileSource.Os) =>
-        Convert([(samples, null)], symbols, valueType, comment, countType, lines, valueUnit, source);
+        string countType = "samples", SourceLines? lines = null, ProfileSource source = ProfileSource.Os) =>
+        Convert([(samples, null)], symbols, valueType, comment, countType, lines, source);
 
     /// <summary>
     /// One profile of several sample sets, for example the on-CPU and off-CPU halves of the wall profile.
     /// A set with a state gets the label <c>thread_state</c> on its samples. The period is the first set's.
     /// </summary>
     public static ProfileBuilder Convert(IReadOnlyList<(SampleSet Samples, string? State)> parts, ISymbolizer symbols, string valueType,
-        string comment, string countType = "samples", SourceLines? lines = null, string valueUnit = "nanoseconds",
+        string comment, string countType = "samples", SourceLines? lines = null,
         ProfileSource source = ProfileSource.Os)
     {
         const string Prefix = "dotnet-pprof native: ";
@@ -31,8 +31,8 @@ internal static class NativeProfileConverter
         var b = new ProfileBuilder()
             .WithQuality(source)
             .AddSampleType(countType, "count")
-            .AddSampleType(valueType, valueUnit)
-            .SetPeriod(valueType, valueUnit, samples.PeriodNanos)
+            .AddSampleType(valueType, "nanoseconds")
+            .SetPeriod(valueType, "nanoseconds", samples.PeriodNanos)
             .AddComment(comment);
 
         // Resolve first, so the symbolizer knows every mapping before the locations point to them.
@@ -188,7 +188,6 @@ internal static class NativeProfileConverter
                     "are left out (the reader could not keep up): the values are low by about as much", degrades: true, Prefix);
         }
         // A throttled sampler took no samples for a while, and how many it missed is not known: the values are low.
-        // (An event profile is refused for it before it gets here: its counts are the point.)
         if (perf && parts.Sum(p => p.Samples.Throttled) is var throttled and > 0)
             b.AddIssue(QualityIssueKind.Throttled,
                 $"the kernel throttled the sampling {throttled} times (kernel.perf_event_max_sample_rate, {Sampling.Linux.PerfEvents.MaxSampleRate()} here, " +

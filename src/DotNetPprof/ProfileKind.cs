@@ -28,12 +28,6 @@ public enum ProfileKind
     /// works the same under JIT and NativeAOT. Needs kernel.perf_event_paranoid 1 or lower (or CAP_PERFMON).
     /// </summary>
     Block,
-    /// <summary>
-    /// A CPU or kernel event (<see cref="PprofOptions.Event"/>): cycles, instructions, cache or TLB misses, page faults.
-    /// Sampled by the OS (Linux perf_event) every so many occurrences in a thread, at the stack where they happen.
-    /// Hardware events need a PMU, which many VMs do not expose.
-    /// </summary>
-    Event,
 }
 
 /// <summary>Who takes the samples of the CPU profile.</summary>
@@ -47,8 +41,8 @@ public enum CpuSampler
     Auto,
     /// <summary>
     /// The .NET runtime's SampleProfiler (EventPipe) for where each thread was, with source lines, and the CPU time
-    /// that the OS counted for the thread for how much it used. Totals and functions that run for milliseconds are
-    /// right; the share of a function is approximate where code runs for a few milliseconds or less at a time, and native code has
+    /// that the OS counted for the thread for how much it used. The total and the time of each thread are right, but the
+    /// functions can be in the wrong order, so the profile is degraded; native code has
     /// no frames of its own (<see cref="QualityIssueKind.RuntimeSampler"/>). JIT only.
     /// </summary>
     Runtime,

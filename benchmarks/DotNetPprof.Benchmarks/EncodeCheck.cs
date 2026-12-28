@@ -13,8 +13,8 @@ internal static class EncodeCheck
         for (var i = 0; i < 3000; i++)
         {
             locations.Add(i % 3 == 0
-                ? b.AddressLocation(map, 0x400000 + (ulong)i * 16, $"Fn{i % 700}", $"Ns.Type::Fn{i % 700}(int32)", "file.cs", i % 50, i % 7 == 0 ? ($"Inl{i}", "inl.cs") : null)
-                : b.Location($"M{i % 900}", i % 2 == 0 ? "a.cs" : "", i % 40, i % 5 == 0 ? null : $"Sys{i}", i % 11 == 0 ? ($"I{i % 13}", "") : null));
+                ? b.AddressLocation(map, 0x400000 + (ulong)i * 16, $"Fn{i % 700}", $"Ns.Type::Fn{i % 700}(int32)", "file.cs", i % 50)
+                : b.Location($"M{i % 900}", i % 2 == 0 ? "a.cs" : "", i % 40, i % 5 == 0 ? null : $"Sys{i}"));
         }
         for (var i = 0; i < 20000; i++)
         {

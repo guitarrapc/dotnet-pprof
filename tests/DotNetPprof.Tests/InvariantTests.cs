@@ -266,7 +266,7 @@ public sealed class OutputInvariantTests : IDisposable
         {
             // BenchmarkDotNet makes the cases anew for each run.
             var run = BenchmarkConverter.TypeToBenchmarks(type, ManualConfig.CreateEmpty());
-            var diagnoser = new PprofDiagnoser([ProfileKind.Cpu]);
+            var diagnoser = new PprofDiagnoser([ProfileKind.Allocs]);
             Assert.Empty(diagnoser.Validate(new ValidationParameters(run.BenchmarksCases, run.Config)));
             return [.. run.BenchmarksCases.Select(diagnoser.FileName)];
         }

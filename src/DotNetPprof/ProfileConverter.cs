@@ -187,7 +187,7 @@ internal static class ProfileConverter
         else if (cpu.Ticks.Count > 1 && Stopwatch.GetElapsedTime(cpu.Ticks[0], cpu.Ticks[^1]).TotalMilliseconds / (cpu.Ticks.Count - 1) is var every && every > SparseLimit * EventPipe.ThreadCpuLog.IntervalMs)
             RuntimeSamplerNote.AddSparse(b, every);
         else if (total > 0 && contested > ContestedLimit * total)
-            RuntimeSamplerNote.AddContested(b, contested / total); // said, and not a degradation of its own
+            RuntimeSamplerNote.AddContested(b, contested / total);
         else
             RuntimeSamplerNote.AddCorrected(b);
         return b;

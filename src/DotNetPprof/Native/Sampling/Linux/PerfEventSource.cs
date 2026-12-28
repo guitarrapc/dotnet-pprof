@@ -116,13 +116,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <param name="mode">CPU samples, or off-CPU (context switch) samples.</param>
     /// <param name="withPreempted">OffCpu: also record every off-CPU interval, preempted ones included, in <see cref="AllOffCpu"/>.</param>
     /// <param name="minDataPages">Where the locked-memory limit refuses <paramref name="dataPages"/>, the buffers are halved down to this.</param>
-    /// <param name="perfEvent">Cpu: sample this event (cycles, cache misses...) instead of the task clock; each sample stands for its period.</param>
     public PerfEventSource(long periodNanos, int dataPages, Action? onRescan, PerfMode mode = PerfMode.Cpu, bool withPreempted = false,
-        PerfEventSpec? perfEvent = null, int? minDataPages = null)
+        int? minDataPages = null)
     {
-        if (perfEvent is not null && mode != PerfMode.Cpu) throw new ArgumentException("An event is sampled like the task clock (PerfMode.Cpu).", nameof(perfEvent));
-        _event = perfEvent;
-        if (perfEvent is not null && perfEvent.NeedsPmu) _hybrid = PerfEvents.HybridPmuTypes();
         if (withPreempted && mode == PerfMode.OffCpu)
         {
             _offAll = new();
@@ -136,14 +132,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         _dataPages = dataPages;
         _minDataPages = Math.Min(dataPages, minDataPages ?? dataPages);
         _onRescan = onRescan;
-        _set = new SampleSet { PeriodNanos = perfEvent?.Period ?? (mode == PerfMode.Cpu ? periodNanos : 1) };
+        _set = new SampleSet { PeriodNanos = mode == PerfMode.Cpu ? periodNanos : 1 };
     }
-
-    private readonly PerfEventSpec? _event;
-
-    /// <summary>The event sampled instead of the task clock, if any.</summary>
-    public PerfEventSpec? Event => _event;
-    private readonly Dictionary<int, uint>? _hybrid; // the PMU type of each CPU on a hybrid CPU
 
     public void Start()
     {
@@ -401,22 +391,10 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         *(uint*)(attr + 4) = PERF_ATTR_SIZE_VER5;  // size
         if (_mode == PerfMode.Cpu)
         {
-            if (_event is { } e)
-            {
-                // An event of the thread (cycles, cache misses, page faults...): a sample every period of them.
-                // On a hybrid CPU a hardware event names the PMU of the core type the CPU has.
-                *(uint*)(attr + 0) = e.Type == PerfEventSpec.Raw && _hybrid?.TryGetValue(cpu, out var rawPmu) == true ? rawPmu : e.Type;
-                *(ulong*)(attr + 8) = e.Type is PerfEventSpec.Hardware or PerfEventSpec.HardwareCache && _hybrid?.TryGetValue(cpu, out var pmu) == true
-                    ? e.Config | (ulong)pmu << 32 : e.Config;
-                *(ulong*)(attr + 16) = (ulong)e.Period;
-            }
-            else
-            {
-                // The task clock counts the CPU time of this thread only. It is a software event, so it also works
-                // in VMs and containers without a hardware PMU, and its period is in nanoseconds.
-                *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
-                *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
-            }
+            // The task clock counts the CPU time of this thread only. It is a software event, so it also works
+            // in VMs and containers without a hardware PMU, and its period is in nanoseconds.
+            *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
+            *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
             // The time tells which registration named reused code memory when the sample was taken (NativeCode).
             *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
             // With the kernel where allowed (perf_event_paranoid 1, CAP_PERFMON): time in system calls and page faults
@@ -470,12 +448,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             KernelSampled = false;
             return OpenEvent(tid, cpu, throwOnRefusal);
         }
-        var error = _event is { } refused && errno is ENOENT or ENODEV or EOPNOTSUPP or EINVAL
-            ? new ProfilerUnavailableException(refused.NeedsPmu && !PerfEvents.HasPmu()
-                ? $"perf event \"{refused.Name}\": this machine has no hardware PMU that the kernel exposes (errno {errno}); many VMs and containers have none. " +
-                  "Software events (page-faults, minor-faults, major-faults, cpu-migrations) work without one."
-                : $"perf event \"{refused.Name}\" is not supported on this CPU (errno {errno}). See perf list for the events it has.")
-            : Refusal(errno, _mode);
+        var error = Refusal(errno, _mode);
         if (throwOnRefusal) throw error;
         _set.Note(QualityIssueKind.ThreadsNotSampled, $"thread {tid} not sampled: {error.Message}", degrades: true);
         return -1;

@@ -3,11 +3,11 @@ using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Running;
 using DotNetPprof.BenchmarkDotNet;
 
-// Go:   go test -bench . -cpuprofile cpu.out -memprofile mem.out
+// Go:   go test -bench . -memprofile mem.out
 // .NET: dotnet run -c Release -- --filter *   (profiles go to BenchmarkDotNet.Artifacts/pprof/)
 BenchmarkSwitcher.FromAssembly(typeof(StringBuild).Assembly).Run(args);
 
-[PprofDiagnoser(Allocs = true)]
+[PprofDiagnoser]
 [MemoryDiagnoser]
 [ShortRunJob]
 public class StringBuild

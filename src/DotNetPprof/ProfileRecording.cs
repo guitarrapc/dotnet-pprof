@@ -41,7 +41,7 @@ internal sealed class ProfileRecording
     private int _stopped;
 
     /// <summary>
-    /// The recording is of a BenchmarkDotNet benchmark: its cpu and wall profiles are degraded whatever was measured,
+    /// The recording is of a BenchmarkDotNet benchmark: its wall profile is degraded whatever was measured,
     /// because a benchmark is made of the short functions that the runtime's sampler places badly.
     /// </summary>
     public bool Benchmark { get; set; }
@@ -90,8 +90,7 @@ internal sealed class ProfileRecording
     /// process BenchmarkDotNet starts for a benchmark). For the current process only one recording runs
     /// at a time: a second start throws <see cref="ProfilerBusyException"/>.
     /// </summary>
-    public static ProfileRecording Start(IReadOnlyCollection<ProfileKind> kinds, int? processId = null, CpuSampler cpuSampler = CpuSampler.Auto,
-        Native.Sampling.Linux.PerfEventSpec? perfEvent = null)
+    public static ProfileRecording Start(IReadOnlyCollection<ProfileKind> kinds, int? processId = null, CpuSampler cpuSampler = CpuSampler.Auto)
     {
         if (kinds.Count == 0) throw new ArgumentException("At least one profile kind is required.", nameof(kinds));
         var pid = processId ?? Environment.ProcessId;
@@ -100,12 +99,6 @@ internal sealed class ProfileRecording
         var block = distinct.Contains(ProfileKind.Block);
         if (block && !inProcess)
             throw new NotSupportedException("The block profile samples the current process only.");
-        if (distinct.Contains(ProfileKind.Event) != (perfEvent is not null))
-            throw new ArgumentException("The event profile needs its event (PprofOptions.Event).", nameof(kinds));
-        if (perfEvent is not null && !inProcess)
-            throw new NotSupportedException("The event profile samples the current process only.");
-        if (perfEvent is not null && !OperatingSystem.IsLinux())
-            throw new ProfilerUnavailableException("the event profile (perf events) is available on Linux only for now.");
 
         // A feature switch: NativeAOT compiles only this branch, so TraceEvent is trimmed away.
         if (!RuntimeFeature.IsDynamicCodeSupported)
@@ -121,7 +114,7 @@ internal sealed class ProfileRecording
             if (!inProcess)
                 throw new NotSupportedException("Under NativeAOT only the current process can be recorded.");
             var wall = distinct.Contains(ProfileKind.Wall);
-            return StartGated(inProcess, distinct.Contains(ProfileKind.Cpu), block, wall, perfEvent, parts =>
+            return StartGated(inProcess, distinct.Contains(ProfileKind.Cpu), block, wall, parts =>
             {
                 if (wall && !parts.NativeKinds.Contains(ProfileKind.Wall)) parts.AotWall = AotWallRecording.Start();
             });
@@ -140,9 +133,9 @@ internal sealed class ProfileRecording
         // The wall profile from the OS too (the runtime's SampleProfiler suspends every thread each millisecond),
         // where perf_event allows the context switches; otherwise from the runtime.
         var osWall = distinct.Contains(ProfileKind.Wall) && inProcess && OperatingSystem.IsLinux();
-        return StartGated(inProcess, osCpu, block, osWall, perfEvent, parts =>
+        return StartGated(inProcess, osCpu, block, osWall, parts =>
         {
-            var eventPipeKinds = distinct.Where(k => !parts.NativeKinds.Contains(k) && k is not (ProfileKind.Block or ProfileKind.Event)).ToArray();
+            var eventPipeKinds = distinct.Where(k => !parts.NativeKinds.Contains(k) && k is not ProfileKind.Block).ToArray();
             // OS-sampled profiles under JIT take their source lines from the JIT's events: a session runs for them
             // too (with no kinds of its own if need be). Without it the profiles are still right, without lines.
             if (eventPipeKinds.Length > 0)
@@ -162,7 +155,7 @@ internal sealed class ProfileRecording
         }, cpuFallback: fallback, allowCpuFallback: cpuSampler == CpuSampler.Auto);
     }
 
-    private static ProfileRecording StartGated(bool inProcess, bool osCpu, bool block, bool osWall, Native.Sampling.Linux.PerfEventSpec? perfEvent,
+    private static ProfileRecording StartGated(bool inProcess, bool osCpu, bool block, bool osWall,
         Action<Parts> startRuntimePart,
         string? cpuFallback = null, bool allowCpuFallback = false)
     {
@@ -172,12 +165,12 @@ internal sealed class ProfileRecording
         try
         {
             parts.CpuFallback = cpuFallback;
-            if (osCpu || block || osWall || perfEvent is not null)
+            if (osCpu || block || osWall)
             {
                 // Under NativeAOT the wall profile can come from the runtime instead: a missing OS is no error for it.
                 NativeRecording native;
                 try { native = NativeRecording.Create(cpu: osCpu); }
-                catch (ProfilerUnavailableException e) when (!block && perfEvent is null && (!osCpu || allowCpuFallback))
+                catch (ProfilerUnavailableException e) when (!block && (!osCpu || allowCpuFallback))
                 {
                     if (osCpu) parts.CpuFallback = e.Message;
                     if (osWall) parts.WallFallback = e.Message;
@@ -214,11 +207,6 @@ internal sealed class ProfileRecording
                             // Context switches need kernel.perf_event_paranoid 1 or lower: the wall profile comes from the runtime then.
                             parts.WallFallback = e.Message;
                         }
-                    }
-                    if (perfEvent is not null)
-                    {
-                        native.StartEvent(perfEvent);
-                        parts.NativeKinds.Add(ProfileKind.Event);
                     }
                     if (parts.NativeKinds.Count == 0)
                     {
@@ -364,14 +352,13 @@ internal sealed class ProfileRecording
             }
             foreach (var (kind, profile) in eventPipeProfiles)
             {
-                // Not what was asked for, and it can be had: so degraded also where the OS's CPU time makes the amounts
-                // right (RuntimeSampler says what is left). A profile that could only come from this sampler is not.
+                // The better profile can be had: this says why it was not, and the fix.
                 if (kind == ProfileKind.Cpu && _cpuFallback is not null)
                     profile.AddIssue(QualityIssueKind.SamplerFallback, "cpu from the .NET runtime's SampleProfiler, because " + _cpuFallback.TrimEnd('.') +
                         ". Native code has no frames of its own in it, and short functions can be misplaced.", degrades: true);
                 if (kind == ProfileKind.Wall && _wallFallback is not null)
                     profile.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
-                if (Benchmark && (kind is ProfileKind.Cpu or ProfileKind.Wall)) RuntimeSamplerNote.AddBenchmark(profile);
+                if (Benchmark && kind == ProfileKind.Wall) RuntimeSamplerNote.AddBenchmark(profile);
                 result[kind] = profile;
             }
             if (_aotWall is not null)

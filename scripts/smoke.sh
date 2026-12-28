@@ -497,10 +497,10 @@ dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/keep" -p:DotNetPprofKee
 [ -f "$pkg/keep/amd64/msdia140.dll" ] || fail "DotNetPprofKeepTraceEventNative=true does not keep TraceEvent's files"
 echo "ok: DotNetPprofKeepTraceEventNative=true keeps them"
 
-# The cpu profile of the runtime's sampler, with the CPU time the OS counted per thread: a profile that says Ok has
-# each function at its own CPU time, on every OS (one that says Degraded is not held to it).
-CHECK=1 "$root/scripts/sampler-check.sh" runtime ordinary,idle || fail "a cpu profile of the runtime's sampler says Ok and is off"
-echo "ok: an Ok cpu profile of the runtime's sampler has each function at its CPU time"
+# The cpu profile of the runtime's sampler, with the CPU time the OS counted per thread: it is always Degraded, for
+# short functions. Long ones have their own CPU time on every OS, unless that time could not be read well enough.
+CHECK=1 "$root/scripts/sampler-check.sh" runtime ordinary,idle || fail "a cpu profile of the runtime's sampler is off for long functions"
+echo "ok: a cpu profile of the runtime's sampler has each long function at its CPU time"
 
 if [ "$(uname -s)" = Darwin ]; then
   # The macOS sampler, also with functions under a millisecond and with more busy threads than cores. (Not
