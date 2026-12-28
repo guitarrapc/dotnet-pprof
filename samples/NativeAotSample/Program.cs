@@ -34,8 +34,9 @@ Console.WriteLine($"lock count: {Work.Contend(4, 300)}");
 Console.WriteLine("workers: done");
 if (code is not null)
 {
-    // One block is registered and gets its name; the other one stays "[memfd:sample-jit]" with its address.
-    NativeCode.Register(code.Named, GeneratedCode.BlockSize, "jit_block_hot");
+    // One block gets its name from the perf map; the other one stays "[memfd:sample-jit]" with its address.
+    // Read when the profile is written, so the file has to stay until then.
+    File.WriteAllText($"/tmp/perf-{Environment.ProcessId}.map", $"{code.Named:x} {GeneratedCode.BlockSize:x} jit_block_hot\n");
     code.Run(code.Named, milliseconds: 400);
     code.Run(code.Unnamed, milliseconds: 200);
     Console.WriteLine("generated code: ran two memfd blocks");
@@ -161,6 +162,7 @@ sealed unsafe partial class GeneratedCode : IDisposable
         Munmap(_rw, Size);
         Munmap(_rx, Size);
         Close(_fd);
+        File.Delete($"/tmp/perf-{Environment.ProcessId}.map");
     }
 
     [LibraryImport("libc", EntryPoint = "memfd_create", StringMarshalling = StringMarshalling.Utf8)]

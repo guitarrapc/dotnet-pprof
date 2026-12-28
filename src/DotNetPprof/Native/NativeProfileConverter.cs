@@ -36,18 +36,18 @@ internal static class NativeProfileConverter
             .AddComment(comment);
 
         // Resolve first, so the symbolizer knows every mapping before the locations point to them.
-        // Per epoch: reused code memory has another name in each (NativeCode).
-        var frames = new Dictionary<(ulong Address, bool Return, long Epoch), ResolvedFrame>();
-        ResolvedFrame FrameAt(ulong address, bool returnAddress, long epoch)
+        // Per epoch: reused code memory has another name in each (JitCodeHistory).
+        var frames = new Dictionary<(ulong Address, bool Return, int Epoch), ResolvedFrame>();
+        ResolvedFrame FrameAt(ulong address, bool returnAddress, int epoch)
         {
             var key = (address, returnAddress, epoch);
             if (!frames.TryGetValue(key, out var frame)) frames[key] = frame = symbols.Resolve(address, returnAddress, epoch);
             return frame;
         }
-        var stacks = new List<(int Tid, long Epoch, ulong[] Stack, long Count, long Value, string? State)>();
+        var stacks = new List<(int Tid, int Epoch, ulong[] Stack, long Count, long Value, string? State)>();
         var repaired = 0;
         var targets = new Dictionary<(ulong, long), ulong?>();
-        ulong? CallTargetAt(ulong returnAddress, long epoch)
+        ulong? CallTargetAt(ulong returnAddress, int epoch)
         {
             if (!targets.TryGetValue((returnAddress, epoch), out var target)) targets[(returnAddress, epoch)] = target = symbols.CallTarget(returnAddress, epoch);
             return target;
@@ -75,7 +75,7 @@ internal static class NativeProfileConverter
 
         // Under JIT, JIT code gets its source line from the JIT's events.
         var locations = new Dictionary<(ulong Address, bool Return, string Function, ulong Mapping), ulong>();
-        ulong LocationOf(ulong address, bool returnAddress, long epoch)
+        ulong LocationOf(ulong address, bool returnAddress, int epoch)
         {
             var frame = frames[(address, returnAddress, epoch)];
             SourceLines.Frame source = default;
@@ -145,7 +145,7 @@ internal static class NativeProfileConverter
                 "refuses it): callers that the frame-pointer walk skips are not put back. " +
                 "Allow process_vm_readv for the app (Docker: a seccomp profile that permits it) to have them", degrades: false, Prefix);
         b.Names.AddTo(b, "they show as their library or memory area, because it has no symbols for them (native libraries: install their debug symbols; " +
-            "generated code: name it with NativeCode.Register)", degrades: false, Prefix);
+            "generated code: write its names to /tmp/perf-<pid>.map)", degrades: false, Prefix);
         foreach (var note in symbols.Notes) b.AddComment(Prefix + note);
         foreach (var note in Summarize(parts.SelectMany(p => p.Samples.Notes))) b.AddIssue(note, Prefix);
         return b;

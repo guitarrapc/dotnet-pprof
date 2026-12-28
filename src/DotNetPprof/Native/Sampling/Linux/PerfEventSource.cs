@@ -85,9 +85,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private readonly long _periodNanos;
     private readonly PerfMode _mode;
     // OffCpu: the stack of the switch-out of each thread, until it runs again.
-    private readonly Dictionary<int, (ulong Time, ulong[] Stack, long Epoch)> _offCpu = new();
+    private readonly Dictionary<int, (ulong Time, ulong[] Stack, int Epoch)> _offCpu = new();
     // OffCpu: the same, preempted switches included, for the wall profile's off-CPU part (null when not asked).
-    private readonly Dictionary<int, (ulong Time, ulong[] Stack, long Epoch)>? _offAll;
+    private readonly Dictionary<int, (ulong Time, ulong[] Stack, int Epoch)>? _offAll;
     private readonly SampleSet? _offAllSet;
     private int _dataPages; // halved down to _minDataPages when the locked-memory limit refuses a buffer
     private readonly int _minDataPages;
@@ -175,7 +175,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private bool InWindow(ulong time) => time >= Volatile.Read(ref _from) && time <= Volatile.Read(ref _to);
 
     /// <summary>Adds the part of an off-CPU interval that is inside the window, if any is.</summary>
-    private void AddInterval(SampleSet set, int tid, (ulong Time, ulong[] Stack, long Epoch) off, ulong end)
+    private void AddInterval(SampleSet set, int tid, (ulong Time, ulong[] Stack, int Epoch) off, ulong end)
     {
         var from = Math.Max(off.Time, Volatile.Read(ref _from));
         end = Math.Min(end, Volatile.Read(ref _to));
@@ -396,7 +396,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // in VMs and containers without a hardware PMU, and its period is in nanoseconds.
             *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
             *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
-            // The time tells which registration named reused code memory when the sample was taken (NativeCode).
+            // The time tells which method was in reused code memory when the sample was taken (JitCodeHistory).
             *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
             // With the kernel where allowed (perf_event_paranoid 1, CAP_PERFMON): time in system calls and page faults
             // counts, at the user stack that entered the kernel. Otherwise user space only, which perf_event_paranoid 2
@@ -527,11 +527,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private void Drain(RingBuffer buffer)
     {
         _clock = buffer.Clock;
-        buffer.Read(_onRecord ??= OnRecord, _onHead ??= () =>
-        {
-            NativeCode.EpochStarts(_epochStarts);
-            JitCode?.Update();
-        });
+        buffer.Read(_onRecord ??= OnRecord, _onHead ??= () => JitCode?.Update());
         _clock.Published = (ulong)System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
@@ -585,14 +581,12 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         return LinuxInterop.Read(fd, values, 16) == 16 ? (long)values[1] : 0;
     }
 
-    private readonly List<long> _epochStarts = [];
-
     /// <summary>The methods that take memory of earlier ones (JIT).</summary>
     public JitCodeHistory? JitCode { get; init; }
 
-    /// <summary>The <see cref="CodeEpoch"/> of a stack at its time (CLOCK_MONOTONIC, the clock of Stopwatch on Linux).</summary>
-    private long Epoch(ulong time, ReadOnlySpan<ulong> stack) =>
-        CodeEpoch.Of(NativeCode.EpochAt(_epochStarts, (long)time), JitCode?.EpochOf((long)time, stack) ?? 0);
+    /// <summary>The epoch (<see cref="JitCodeHistory"/>) of a stack at its time (CLOCK_MONOTONIC, the clock of Stopwatch on Linux).</summary>
+    private int Epoch(ulong time, ReadOnlySpan<ulong> stack) =>
+        JitCode?.EpochOf((long)time, stack) ?? 0;
 
     private void OnRecord(uint type, ushort misc, ReadOnlySpan<byte> record)
     {
@@ -883,7 +877,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private readonly HashSet<int> _unknownOffAll = [];
 
     /// <summary>Leaves out the intervals of the threads off the CPU at a loss, and counts the ones that can be of the recording.</summary>
-    private void Discard(SampleSet set, Dictionary<int, (ulong Time, ulong[] Stack, long Epoch)> off, HashSet<int> unknown, ulong lost)
+    private void Discard(SampleSet set, Dictionary<int, (ulong Time, ulong[] Stack, int Epoch)> off, HashSet<int> unknown, ulong lost)
     {
         var beforeWindow = lost < Volatile.Read(ref _from);
         foreach (var (tid, interval) in off)

@@ -37,17 +37,17 @@ internal interface ISymbolizer
 
     /// <summary>
     /// Resolves an address. A return address (not the leaf) is looked up one byte earlier, inside the call.
-    /// <paramref name="epoch"/>: when the sample was taken, for code memory that was reused (<see cref="NativeCode"/>).
+    /// <paramref name="epoch"/>: when the sample was taken, for code memory that was reused (<see cref="JitCodeHistory"/>).
     /// </summary>
-    ResolvedFrame Resolve(ulong address, bool returnAddress, long epoch = CodeEpoch.Latest);
+    ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = JitCodeHistory.LatestEpoch);
 
     /// <summary>
     /// The start of the method that the call just before <paramref name="returnAddress"/> calls, if the call
     /// can be read and its target is a known generated method (the jitdump, the perf map). Used to bring back
     /// the frames a frame-pointer walk skips in .NET JIT code. Null also when the code there was replaced since
-    /// <paramref name="epoch"/> (<see cref="NativeCode"/>).
+    /// <paramref name="epoch"/> (<see cref="JitCodeHistory"/>).
     /// </summary>
-    ulong? CallTarget(ulong returnAddress, long epoch = CodeEpoch.Latest);
+    ulong? CallTarget(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch);
 
     /// <summary>The executable of the process, also when no frame is in it; null when it is not known.</summary>
     CodeMapping? MainMapping { get; }

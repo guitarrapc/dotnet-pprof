@@ -3,7 +3,6 @@ namespace DotNetPprof.Native.Symbols;
 /// <summary>
 /// Resolves addresses of this process on Linux, in this order:
 /// <list type="number">
-/// <item>blocks registered with <see cref="NativeCode.Register"/> (a JIT of the app, memfd code);</item>
 /// <item>the .NET runtime's jitdump under JIT (JIT and ReadyToRun methods, see <see cref="ClrCodeMap"/>);</item>
 /// <item><c>/tmp/perf-&lt;pid&gt;.map</c> (written by other code generators, or by .NET with DOTNET_PerfMapEnabled=1);</item>
 /// <item>the ELF symbols of the mapped file, or of its separate debug file (NativeAOT's <c>.dbg</c>).</item>
@@ -149,7 +148,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
             System.Buffers.Text.Utf8Parser.TryParse(text, out value, out var consumed, 'x') && consumed == text.Length;
     }
 
-    public ResolvedFrame Resolve(ulong address, bool returnAddress, long epoch = CodeEpoch.Latest)
+    public ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = JitCodeHistory.LatestEpoch)
     {
         if (Sampling.SampleSet.MarkerName(address) is { } marker) return new ResolvedFrame(null, marker, marker);
         var lookup = returnAddress && address > 0 ? address - 1 : address;
@@ -179,7 +178,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         return new ResolvedFrame(mapping, label, label, Unnamed: true);
     }
 
-    public ulong? CallTarget(ulong returnAddress, long epoch = CodeEpoch.Latest) => _generated.CallTarget(returnAddress, epoch);
+    public ulong? CallTarget(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch) => _generated.CallTarget(returnAddress, epoch);
 
     private CodeMapping? FindMapping(ulong address)
     {

@@ -84,7 +84,7 @@ public class SampleSetTests
         Assert.Equal(5, set.Samples);
         var stacks = set.Stacks.OrderBy(s => s.Tid).ThenBy(s => s.Epoch).ThenBy(s => s.Stack.Length).ToList();
         Assert.Equal(4, stacks.Count);
-        Assert.Contains(stacks, s => s is { Tid: 1, Epoch: CodeEpoch.Latest, Count: 2, Value: 2000 } && s.Stack.Length == 3);
+        Assert.Contains(stacks, s => s is { Tid: 1, Epoch: JitCodeHistory.LatestEpoch, Count: 2, Value: 2000 } && s.Stack.Length == 3);
         Assert.Contains(stacks, s => s is { Tid: 1, Epoch: 4, Count: 1, Value: 1000 });
         Assert.Contains(stacks, s => s is { Tid: 2, Count: 1 });
         Assert.Contains(stacks, s => s is { Tid: 1, Count: 1, Value: 500 } && s.Stack.Length == 2);

@@ -82,9 +82,9 @@ internal sealed class SampleSet
     /// <summary>
     /// Every distinct stack of a thread with its count and its summed value (the period times the count, or what
     /// <see cref="Add(int, ReadOnlySpan{ulong}, long, int)"/> gave). The epoch tells which names of generated code
-    /// were valid when the samples were taken (<see cref="CodeEpoch"/>).
+    /// were valid when the samples were taken (<see cref="JitCodeHistory"/>).
     /// </summary>
-    public IEnumerable<(int Tid, long Epoch, ulong[] Stack, long Count, long Value)> Stacks =>
+    public IEnumerable<(int Tid, int Epoch, ulong[] Stack, long Count, long Value)> Stacks =>
         _counts.Select(kv => (kv.Key.Tid, kv.Key.Epoch, kv.Key.Stack, kv.Value.Count, kv.Value.Value));
 
     public IReadOnlyDictionary<int, string> ThreadNames => _threadNames;
@@ -93,7 +93,7 @@ internal sealed class SampleSet
     public void Add(int tid, ReadOnlySpan<ulong> stack) => Add(tid, stack, PeriodNanos);
 
     /// <summary>Adds one sample with its own value, for example the time a thread was blocked.</summary>
-    public void Add(int tid, ReadOnlySpan<ulong> stack, long value, long epoch = CodeEpoch.Latest)
+    public void Add(int tid, ReadOnlySpan<ulong> stack, long value, int epoch = JitCodeHistory.LatestEpoch)
     {
         // The sampler calls this for every sample (1000 per second and thread): a stack seen before costs
         // one hash and one compare, and no allocation. Only a new stack is copied.
@@ -107,24 +107,24 @@ internal sealed class SampleSet
     public void AddMeasured(int tid, ReadOnlySpan<ulong> stack, long count, long value)
     {
         Samples += count;
-        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, CodeEpoch.Latest, stack), out _);
+        ref var entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_lookup, new StackProbe(tid, JitCodeHistory.LatestEpoch, stack), out _);
         entry = (entry.Count + count, entry.Value + value);
     }
 
     public void NameThread(int tid, string name) => _threadNames[tid] = name;
 
-    private readonly struct StackKey(int tid, long epoch, ulong[] stack)
+    private readonly struct StackKey(int tid, int epoch, ulong[] stack)
     {
         public int Tid { get; } = tid;
-        public long Epoch { get; } = epoch;
+        public int Epoch { get; } = epoch;
         public ulong[] Stack { get; } = stack;
     }
 
     /// <summary>A stack being looked up, not copied yet.</summary>
-    private readonly ref struct StackProbe(int tid, long epoch, ReadOnlySpan<ulong> stack)
+    private readonly ref struct StackProbe(int tid, int epoch, ReadOnlySpan<ulong> stack)
     {
         public readonly int Tid = tid;
-        public readonly long Epoch = epoch;
+        public readonly int Epoch = epoch;
         public readonly ReadOnlySpan<ulong> Stack = stack;
     }
 

@@ -490,15 +490,17 @@ public sealed class WindowInvariantTests : IDisposable
     }
 }
 
-/// <summary>Process-wide state (the registered code, the managed heap): one test at a time, apart from the others.</summary>
-[Collection(nameof(NativeCodeState))]
+[CollectionDefinition(nameof(SharedState), DisableParallelization = true)]
+public class SharedState;
+
+/// <summary>Process-wide state (the managed heap): one test at a time, apart from the others.</summary>
+[Collection(nameof(SharedState))]
 public sealed unsafe class SharedStateInvariantTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("dotnet-pprof-shared-").FullName;
 
     public void Dispose()
     {
-        NativeCode.Clear();
         Directory.Delete(_dir, recursive: true);
     }
 
@@ -530,7 +532,7 @@ public sealed unsafe class SharedStateInvariantTests : IDisposable
     private const int Page = 4096;
 
     /// <summary>Executable memory of <paramref name="pages"/> pages, each filled with its own byte.</summary>
-    private static ulong Executable(int pages)
+    internal static ulong Executable(int pages)
     {
         Assert.SkipUnless(OperatingSystem.IsLinux(), "reads memory with process_vm_readv (Linux)");
         Assert.SkipWhen(LinuxInterop.ReadMemoryErrno != 0, "process_vm_readv is refused here");
@@ -539,29 +541,5 @@ public sealed unsafe class SharedStateInvariantTests : IDisposable
         Assert.SkipWhen(memory == (byte*)-1, "writable and executable memory is refused here");
         for (var i = 0; i < pages; i++) new Span<byte>(memory + i * Page, Page).Fill((byte)(0x50 + i));
         return (ulong)memory;
-    }
-
-    [Fact]
-    public void CallsInReplacedCodeSayNothingAboutOlderStacks()
-    {
-        Assert.SkipUnless(System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64, "the test code is x86-64");
-        var code = Executable(1);
-        NativeCode.Clear();
-        NativeCode.Retain();
-        try
-        {
-            NativeCode.Register((nint)(code + 0x200), 64, "callee");
-            NativeCode.Register((nint)code, 64, "old");
-            var call = (byte*)code + 0x10; // call +0x200, in the code that comes later
-            call[0] = 0xE8;
-            *(int*)(call + 1) = 0x200 - 0x15;
-            NativeCode.Register((nint)code, 64, "new");
-            var symbols = new LinuxSymbolizer(perfMapPath: "/nonexistent/perf.map");
-            symbols.Snapshot();
-            symbols.Resolve(code, false);
-            Assert.Equal(code + 0x200, symbols.CallTarget(code + 0x15, 1));
-            Assert.Null(symbols.CallTarget(code + 0x15, 0));
-        }
-        finally { NativeCode.Release(); }
     }
 }
