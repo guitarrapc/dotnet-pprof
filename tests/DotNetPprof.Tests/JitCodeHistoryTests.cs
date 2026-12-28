@@ -59,7 +59,8 @@ public sealed class JitCodeHistoryTests : IDisposable
         Append(second[..70]);
         history.Update();
         Append(second[70..], Record(300, 0x10000, 32, "third"), Record(350, 0x10000, 32, "fourth"),
-            Record(360, 0x90000, 64, "stays")); // written again: the same code
+            Record(360, 0x90000, 64, "stays"), // written again: the same code
+            Record(370, 0x59800, 64, "neighbour")); // on the last page of "second", in memory that no other had
         history.Update();
 
         string? NameAt(ulong address, long time) =>
@@ -71,6 +72,13 @@ public sealed class JitCodeHistoryTests : IDisposable
         Assert.Equal("fourth", NameAt(0x10000, 350));
         Assert.Equal("second", NameAt(0x10030, 400));
         Assert.Equal("stays", NameAt(0x90000, 400));
+
+        // Only a method whose own memory was reused counts as reused (it has no line numbers).
+        bool Reused(ulong address, long time) =>
+            generated.TryResolve(address, CodeEpoch.Of(0, history.EpochOf(time, [address])), null, out var f) && f.Reused;
+        Assert.Equal("neighbour", NameAt(0x59800, 400));
+        Assert.False(Reused(0x59800, 400));
+        Assert.True(Reused(0x10000, 350));
 
         // Of a stack in no reused memory there is one epoch, whatever happens elsewhere; a caller counts as the leaf does.
         Assert.Equal(0, history.EpochOf(400, [0x90000, 0x90010]));
@@ -108,11 +116,13 @@ public sealed class JitCodeHistoryTests : IDisposable
     {
         var path = Path.Combine(_dir, "cpu.pb.gz");
         double longer = 0, shorter = 0;
+        // The shares are of random samples: a slow virtual Mac looks at a thread every 7 ms only, and needs more time for as many.
+        var length = OperatingSystem.IsMacOS() ? 8000 : 1500;
         PprofOutput output;
         using (var session = Pprof.Start(new() { Cpu = path }))
         {
             var clock = Stopwatch.StartNew();
-            for (var n = 1; clock.ElapsedMilliseconds < 1500; n++)
+            for (var n = 1; clock.ElapsedMilliseconds < length; n++)
             {
                 longer += Run("Longer", OpCodes.Add, 4_000_000);
                 shorter += Run("Shorter", OpCodes.Xor, 1_000_000);
@@ -132,6 +142,7 @@ public sealed class JitCodeHistoryTests : IDisposable
         // By their share, which other processes on the machine do not change. By the last name of each address it was 2 to 3 times as much.
         var expected = shorter / (longer + shorter);
         var actual = Of("Shorter") / (Of("Longer") + Of("Shorter"));
-        Assert.InRange(actual / expected, 0.7, 1.3);
+        var samples = p.Sample.Sum(s => s.Value[0]);
+        Assert.True(actual / expected is > 0.7 and < 1.3, $"{actual / expected:0.00} times its share of {expected:0.000}, {samples} samples; {output.Quality}");
     }
 }

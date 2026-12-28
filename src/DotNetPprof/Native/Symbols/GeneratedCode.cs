@@ -87,19 +87,6 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
                     reused.Add(new NativeCode.Region(dumped.Starts[i], dumped.Starts[i] + dumped.Sizes[i], dumped.Name(i), span.From, span.Until));
             if (reused.Count > 0)
             {
-                // TEMPORARY: what shares memory on macOS?
-                var pairs = reused.OrderBy(r => r.Start).ThenBy(r => r.From).ToList();
-                var kinds = new Dictionary<string, int>();
-                foreach (var r in reused.Where(r => r.Name.Contains("Hash") && r.Name.Contains("Work")))
-                    foreach (var o in reused.Where(o => o.Start < r.End && r.Start < o.End)) notes.Add($"DIAG hash {r.Name} {r.Start:x}+{r.End - r.Start} [{r.From},{r.Until}) with {o.Name} {o.Start:x}+{o.End - o.Start} [{o.From},{o.Until})");
-                for (var i = 0; i + 1 < pairs.Count; i++)
-                    if (pairs[i + 1].Start < pairs[i].End)
-                    {
-                        var k = $"sameStart={pairs[i].Start == pairs[i + 1].Start} sameSize={pairs[i].End - pairs[i].Start == pairs[i + 1].End - pairs[i + 1].Start} sameName={pairs[i].Name == pairs[i + 1].Name}";
-                        kinds[k] = kinds.GetValueOrDefault(k) + 1;
-                        if (kinds[k] <= 6) notes.Add($"DIAG {k}: {pairs[i]} | {pairs[i + 1]}");
-                    }
-                foreach (var (k, n) in kinds) notes.Add($"DIAG {n} x {k}");
                 dumped.RemoveAll(offset => jitCode.SpanOf(offset) is not null);
                 notes.Add($"{reused.Count} .NET methods and stubs shared their memory with an earlier or later one (collected code): each sample has the name from its time");
             }

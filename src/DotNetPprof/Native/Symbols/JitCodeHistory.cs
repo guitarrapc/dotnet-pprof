@@ -42,6 +42,7 @@ internal sealed class JitCodeHistory : IDisposable
 
     private readonly List<long> _epochStarts = [];
     private readonly Dictionary<ulong, List<Method>> _live = [];     // by page
+    private readonly Dictionary<ulong, List<(ulong Start, ulong End, int Until)>> _replaced = []; // by page: the memory of the replaced methods
     private readonly Dictionary<ulong, List<int>> _reused = [];      // by page: the epochs that began with a change on it
     private readonly Dictionary<long, Span> _spans = [];             // of the methods in memory that was used again
 
@@ -143,9 +144,15 @@ internal sealed class JitCodeHistory : IDisposable
             }
         }
         // Also a method that takes only what is left of the memory of one replaced before: it was not there in the epochs of that one.
+        // A method in memory that no other had is there in all epochs, also next to reused memory.
         var from = 0;
         for (var page = first; page <= last; page++)
-            if (_reused.TryGetValue(page, out var epochs)) from = Math.Max(from, epochs[^1]);
+        {
+            if (!_replaced.TryGetValue(page, out var before)) continue;
+            foreach (var old in before)
+                if (old.Start < end && start < old.End) from = Math.Max(from, old.Until);
+            before.RemoveAll(old => start <= old.Start && old.End <= end); // this method stands for them from now on
+        }
         if (from > 0) _spans[key] = new Span(from, int.MaxValue);
         var method = new Method(start, end, name, key, from);
         for (var page = first; page <= last; page++)
@@ -162,6 +169,8 @@ internal sealed class JitCodeHistory : IDisposable
         for (var page = method.Start >> PageShift; page <= (method.End - 1) >> PageShift; page++)
         {
             _live[page].Remove(method);
+            if (!_replaced.TryGetValue(page, out var replaced)) _replaced[page] = replaced = [];
+            replaced.Add((method.Start, method.End, epoch));
             Mark(page, epoch);
         }
     }

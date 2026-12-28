@@ -32,7 +32,6 @@ expect "$console/out/cpu.pb.gz" 'Work\.Hash'
 expect "$console/out/allocs.pb.gz" '\[alloc\] System\.String'
 expect "$console/out/mutex.pb.gz" 'Work\.Contend'
 go tool pprof -top "$console/out/cpu.pb.gz" | head -12
-go tool pprof -comments "$console/out/cpu.pb.gz" | grep DIAG # TEMPORARY
 # Source lines: -list shows Work.Hash in Program.cs with time on its lines.
 go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" | grep -E 'Work\.Hash.* in .*Program\.cs' >/dev/null \
   || { go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" | head -20; fail "no source lines for Work.Hash"; }
