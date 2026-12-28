@@ -78,6 +78,7 @@ NativeCode.Register(entry, length, $"bb_{guestPc:x}");
 - Code memory can be reused. A registration that overlaps an earlier one replaces it from that moment on: samples taken before keep the earlier name, samples taken after get the new one (each OS sample carries its time). `NativeCode.Clear()` after a flush of the code cache does the same for every block at once. Replaced registrations are kept only while a profile records. A registration costs about 0.5 µs (a lock, an append and a page lookup).
 - Measured on Linux x64 against the CPU clock of the thread, read around the calls, under JIT and NativeAOT. Of 132 values of blocks with at least 0.3 s of CPU time, 125 were within 7 % of the clock and all within 0.89 to 1.15; also where one address held other code at every call (0.05 to 4 ms each), with memory that was unmapped and mapped again, and with three threads doing so at once. Below 0.1 s (100 samples) it was 0.73 to 1.19: the noise of so few samples.
 - Code rewritten in place without a new registration keeps the old name.
+- macOS: the samples are not told apart by time, so for memory reused during a recording the last name wins there.
 - The perf map has no times: for reused memory its last name wins.
 - `/tmp/perf-<pid>.map` (the perf map format, `START SIZE name` in hex) is read as well. .NET writes one for JIT code with `DOTNET_PerfMapEnabled=1`.
 - Code without a name keeps its address and gets the name of its mapping: `[memfd:<name>]`, `[anon]`. `go tool pprof -addresses` still tells the blocks apart.
