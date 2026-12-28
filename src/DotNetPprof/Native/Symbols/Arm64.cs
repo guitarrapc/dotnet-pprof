@@ -1,5 +1,3 @@
-using DotNetPprof.Native.Sampling.Linux;
-
 namespace DotNetPprof.Native.Symbols;
 
 /// <summary>
@@ -61,9 +59,9 @@ internal static class Arm64
             else if ((insn & 0xFF800000) == 0x91000000) // add xd, xn, #imm12{, lsl #12}
                 known[rd] = rn != 31 && known[rn] is { } v ? v + ((ulong)((insn >> 10) & 0xFFF) << ((insn & (1 << 22)) != 0 ? 12 : 0)) : null;
             else if ((insn & 0xFFC00000) == 0xF9400000) // ldr xt, [xn, #imm12*8]
-                known[rd] = rn != 31 && known[rn] is { } v && LinuxSymbolizer.ReadPointer(v + ((ulong)((insn >> 10) & 0xFFF) << 3), out var loaded) ? loaded : null;
+                known[rd] = rn != 31 && known[rn] is { } v && ProcessMemory.ReadPointer(v + ((ulong)((insn >> 10) & 0xFFF) << 3), out var loaded) ? loaded : null;
             else if ((insn & 0xFF000000) == 0x58000000) // ldr xt, literal
-                known[rd] = LinuxSymbolizer.ReadPointer(pc + (ulong)(SignExtend((insn >> 5) & 0x7FFFF, 19) * 4), out var literal) ? literal : null;
+                known[rd] = ProcessMemory.ReadPointer(pc + (ulong)(SignExtend((insn >> 5) & 0x7FFFF, 19) * 4), out var literal) ? literal : null;
             else if ((insn & 0xFFE0FFE0) == 0xAA0003E0) // mov xd, xm (orr xd, xzr, xm)
                 known[rd] = known[(insn >> 16) & 31];
             else
@@ -78,7 +76,7 @@ internal static class Arm64
     {
         Span<byte> b = stackalloc byte[4];
         insn = 0;
-        if (!LinuxInterop.TryRead(address, b)) return false;
+        if (!ProcessMemory.TryRead(address, b)) return false;
         insn = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(b);
         return true;
     }

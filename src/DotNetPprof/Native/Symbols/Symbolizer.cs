@@ -8,6 +8,8 @@ internal sealed class CodeMapping
     public required ulong FileOffset { get; init; }
     /// <summary>The file path, or a pseudo name such as <c>[anon]</c> or <c>/memfd:name (deleted)</c>.</summary>
     public required string File { get; init; }
+    /// <summary>An image that the loader placed (a macOS library): an address in it is no offset into the file, and it has no ReadyToRun code.</summary>
+    public bool LoadedImage { get; init; }
     public string? BuildId { get; set; }
     public ulong Id { get; set; }
 }
@@ -31,8 +33,7 @@ internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Funct
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses
-/// into mappings and function names. The Linux one reads /proc/self/maps and ELF files; a Windows one
-/// would read the module list and PE/PDB, a macOS one the dyld images and Mach-O.
+/// into mappings and function names. The Linux one reads /proc/self/maps and ELF files, the macOS one asks the loader for the image.
 /// </summary>
 internal interface ISymbolizer
 {
@@ -54,7 +55,7 @@ internal interface ISymbolizer
     ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch);
 
     /// <summary>Where to save the code of generated functions (<see cref="ResolvedFrame.CodeStart"/>) for <c>-disasm</c>; null: not saved.</summary>
-    string? CodeDirectory { get; }
+    string? CodeDirectory { get; set; }
 
     /// <summary>True when the range of the mapping is still mapped as it was: its code can be read now.</summary>
     bool StillMapped(CodeMapping mapping, ulong start, ulong end, bool refresh = false);

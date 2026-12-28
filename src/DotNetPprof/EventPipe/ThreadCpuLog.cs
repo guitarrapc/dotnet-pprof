@@ -29,7 +29,8 @@ internal sealed class ThreadCpuLog : IDisposable
     private readonly Dictionary<int, ThreadCpu> _threads = [];
     private readonly Dictionary<int, long> _now = [];
     private readonly HashSet<int> _sessionThreads = [];
-    private readonly ManualResetEventSlim _stop = new();
+    // No spinning before the wait: it is waited for every 20 ms, and a library does not burn CPU time to wait.
+    private readonly ManualResetEventSlim _stop = new(false, spinCount: 0);
     private readonly Lock _gate = new();
     private Thread? _reader;
     private bool _stopped;

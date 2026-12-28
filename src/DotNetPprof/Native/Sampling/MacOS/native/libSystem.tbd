@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols: [ _mach_task_self_, _task_threads, _thread_info, _thread_suspend, _thread_resume, _thread_get_state,
+               _thread_policy_set, _mach_port_deallocate, _vm_deallocate, _mach_vm_region, _mach_vm_read_overwrite,
+               _mach_absolute_time, _mach_wait_until, _mach_timebase_info, _pthread_create, _pthread_join, _pthread_self,
+               _pthread_mach_thread_np, _pthread_setname_np, _pthread_sigmask, _calloc, _malloc, _realloc, _free,
+               _memcpy, _memset, _bzero ]
+...

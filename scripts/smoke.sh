@@ -57,6 +57,14 @@ elif [ "$(uname -s)" = Linux ]; then
   echo "ok: -disasm shows the JIT code of Work.Hash"
 fi
 
+# The macOS sampler needs no rights and is the default there.
+if [ "$(uname -s)" = Darwin ]; then
+  go tool pprof -comments "$console/out/cpu.pb.gz" | grep -q "sampled by the OS (macOS)" ||
+    { go tool pprof -comments "$console/out/cpu.pb.gz"; fail "the cpu profile is not from the macOS sampler"; }
+  expect "$console/out/cpu.pb.gz" '\[libcorecrypto\.dylib\]'
+  echo "ok: the macOS sampler, with native frames under Work.Hash"
+fi
+
 for exit in --exit --exit-while-stopping; do
   echo "== Console sample with Environment.Exit, $exit (files written on ProcessExit, exit code kept)"
   rm -rf "$console/out"
@@ -481,6 +489,9 @@ dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/out" --nologo -v q
 if (cd "$pkg/out" && find . \( -iname 'msdia140.dll' -o -iname 'KernelTraceControl*.dll' \) ! -path './msdia140.dll') | grep -q .; then
   ls -R "$pkg/out"; fail "the output has TraceEvent's Windows native files"
 fi
+for rid in osx-arm64 osx-x64; do
+  [ -f "$pkg/out/runtimes/$rid/native/libdotnet_pprof_sampler.dylib" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the macOS sampler ($rid)"; }
+done
 echo "ok: the app's own msdia140.dll is kept, TraceEvent's files are not copied"
 dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/keep" -p:DotNetPprofKeepTraceEventNative=true --nologo -v q
 [ -f "$pkg/keep/amd64/msdia140.dll" ] || fail "DotNetPprofKeepTraceEventNative=true does not keep TraceEvent's files"
@@ -490,5 +501,14 @@ echo "ok: DotNetPprofKeepTraceEventNative=true keeps them"
 # each function at its own CPU time, on every OS (one that says Degraded is not held to it).
 CHECK=1 "$root/scripts/sampler-check.sh" runtime ordinary,idle || fail "a cpu profile of the runtime's sampler says Ok and is off"
 echo "ok: an Ok cpu profile of the runtime's sampler has each function at its CPU time"
+
+if [ "$(uname -s)" = Darwin ]; then
+  # The macOS sampler, also with functions under a millisecond and with more busy threads than cores. (Not
+  # "interleaved": what its small functions cost is measured alone, and in turn they cost more. Nor "leaves": it is
+  # compared with the cost of a call before the recording, and a runner's virtual cores change their speed by more
+  # than the check allows.)
+  CHECK=1 "$root/scripts/sampler-check.sh" os ordinary,parallel,bursts,busy,blocking,pinvoke,oversubscribed,idle || fail "a cpu profile of the macOS sampler says Ok and is off"
+  echo "ok: a cpu profile of the macOS sampler has each function at its CPU time"
+fi
 
 echo "All smoke checks passed on $(uname -s) $(uname -m)"
