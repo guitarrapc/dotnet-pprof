@@ -31,6 +31,7 @@ internal sealed class NativeRecording
 
     private readonly ISymbolizer _symbolizer;
     private readonly bool _codeMap;
+    private readonly JitCodeHistory? _jitCode;
     private ISampleSource? _cpu;
     private PerfEventSource? _switches;
     private bool _wall;
@@ -38,10 +39,11 @@ internal sealed class NativeRecording
     private SampleSet? _offCpuSamples;
     private long _copySystemNanos; // inside the window
 
-    private NativeRecording(ISymbolizer symbolizer, bool codeMap)
+    private NativeRecording(ISymbolizer symbolizer, JitCodeHistory? jitCode)
     {
         _symbolizer = symbolizer;
-        _codeMap = codeMap;
+        _codeMap = jitCode is not null;
+        _jitCode = jitCode;
     }
 
     /// <summary>A recording with no sampler yet: <see cref="StartCpu"/> and <see cref="StartSwitches"/> add them.</summary>
@@ -53,12 +55,14 @@ internal sealed class NativeRecording
             if (CpuUnavailable is { } reason) throw new ProfilerUnavailableException(reason + ".");
             ClrCodeMap.Acquire();
             NativeCode.Retain();
-            return new NativeRecording(new MacSymbolizer(ClrCodeMap.JitDumpPath), codeMap: true);
+            var macJitCode = new JitCodeHistory(ClrCodeMap.JitDumpPath);
+            return new NativeRecording(new MacSymbolizer(ClrCodeMap.JitDumpPath, jitCode: macJitCode), macJitCode);
         }
         var jit = RuntimeFeature.IsDynamicCodeSupported;
         if (jit) ClrCodeMap.Acquire(); // names of managed code; throws when they cannot be had
         NativeCode.Retain();
-        return new NativeRecording(new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null), jit);
+        var jitCode = jit ? new JitCodeHistory(ClrCodeMap.JitDumpPath) : null;
+        return new NativeRecording(new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null, jitCode: jitCode), jitCode);
     }
 
     /// <summary>Why this OS has no CPU sampler for this process, or null when it has one (which may still refuse to start).</summary>
@@ -83,8 +87,8 @@ internal sealed class NativeRecording
     public void StartCpu()
     {
         ISampleSource source = OperatingSystem.IsLinux()
-            ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true }
-            : new MacCpuSource((long)Interval.TotalNanoseconds, Snapshot);
+            ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true, JitCode = _jitCode }
+            : new MacCpuSource((long)Interval.TotalNanoseconds, Snapshot) { JitCode = _jitCode };
         source.Start();
         _cpu = source;
     }
@@ -92,7 +96,7 @@ internal sealed class NativeRecording
     /// <summary>Starts the context-switch sampler; <paramref name="wall"/> also keeps the preempted intervals, for the wall profile.</summary>
     public void StartSwitches(bool wall)
     {
-        var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall, minDataPages: MinSwitchBufferPages) { WaitForWindow = true };
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall, minDataPages: MinSwitchBufferPages) { WaitForWindow = true, JitCode = _jitCode };
         source.Start();
         _switches = source;
         _wall = wall;
@@ -214,6 +218,7 @@ internal sealed class NativeRecording
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _cpu?.Dispose();
         _switches?.Dispose();
+        _jitCode?.Dispose();
         if (_codeMap) ClrCodeMap.Release();
         NativeCode.Release();
     }

@@ -1,0 +1,210 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using Microsoft.Win32.SafeHandles;
+
+namespace DotNetPprof.Native.Symbols;
+
+/// <summary>
+/// Which generated code was at an address when a sample was taken. The low half is the epoch of the registered blocks
+/// (<see cref="NativeCode"/>), the high half that of the JIT code (<see cref="JitCodeHistory"/>).
+/// </summary>
+internal static class CodeEpoch
+{
+    public const long Latest = (long)NativeCode.LatestEpoch << 32 | NativeCode.LatestEpoch;
+    public static long Of(int registered, int jit) => (long)jit << 32 | (uint)registered;
+    public static int Registered(long epoch) => (int)epoch;
+    public static int Jit(long epoch) => (int)(epoch >> 32);
+}
+
+/// <summary>
+/// Follows the runtime's jitdump while a profile records, to tell the methods apart that had the same memory one after
+/// the other: the runtime frees the code of a collected <c>DynamicMethod</c> or an unloaded assembly, and puts other
+/// methods there. The dump has the time of each method (the clock of <see cref="Stopwatch"/>), and it is written before
+/// the method runs. Each method that takes memory of an earlier one starts an epoch, as in <see cref="NativeCode"/>.
+/// Used by the readers of the samplers and by the conversion.
+/// </summary>
+internal sealed class JitCodeHistory : IDisposable
+{
+    private const int PageShift = 12;
+    private const int RecordHeader = 56; // up to the name, see JitDump
+
+    /// <summary>The epochs [From, Until) in which a method was at its address.</summary>
+    public readonly record struct Span(int From, int Until);
+
+    private readonly record struct Method(ulong Start, ulong End, long Key, int From);
+
+    private readonly Lock _gate = new();
+    private readonly SafeFileHandle? _file;
+    private readonly byte[] _buffer = new byte[256 * 1024];
+    private long _position;
+    private readonly bool _otherClock;
+    private bool _recording; // false while the methods are read that were there before the recording
+
+    private readonly List<long> _epochStarts = [];
+    private readonly Dictionary<ulong, List<Method>> _live = [];     // by page
+    private readonly Dictionary<ulong, List<int>> _reused = [];      // by page: the epochs that began with a change on it
+    private readonly Dictionary<long, Span> _spans = [];             // of the methods in memory that was used again
+
+    public JitCodeHistory(string path)
+    {
+        try
+        {
+            _file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> header = stackalloc byte[40];
+            if (RandomAccess.Read(_file, header, 0) == header.Length && JitDump.HeaderSize(header) is { } size)
+            {
+                _position = size;
+                _otherClock = (header[32] & 1) != 0; // JITDUMP_USE_ARCH_TIMESTAMP=1: processor ticks
+            }
+            else Close();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Close(); }
+        Update();
+        _recording = true;
+
+        void Close()
+        {
+            _file?.Dispose();
+            _position = -1;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _position = -1;
+            _file?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Reads what the runtime has written since the last call. A reader calls it after it has taken the samples and
+    /// before it looks at them: every method that they can be in is known then.
+    /// </summary>
+    public void Update()
+    {
+        lock (_gate)
+        {
+            if (_position < 0) return;
+            try
+            {
+                var length = RandomAccess.GetLength(_file!);
+                while (_position + RecordHeader <= length)
+                {
+                    var read = RandomAccess.Read(_file!, _buffer, _position);
+                    var at = 0;
+                    while (at + RecordHeader <= read)
+                    {
+                        var record = _buffer.AsSpan(at, read - at);
+                        var size = (int)BinaryPrimitives.ReadUInt32LittleEndian(record[4..]);
+                        if (size < 16 || _position + at + size > length) // still being written
+                        {
+                            _position += at;
+                            return;
+                        }
+                        if (JitDump.TryReadMethod(record[..Math.Min(size, record.Length)], out var start, out var bytes))
+                            Add(start, start + bytes, _position + at + RecordHeader, (long)BinaryPrimitives.ReadUInt64LittleEndian(record[8..]));
+                        // Its name goes on after the buffer: read again from the record on.
+                        else if (size > record.Length && at > 0) break;
+                        at += size; // over the code, also past the buffer
+                    }
+                    if (at == 0) return;
+                    _position += at;
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ObjectDisposedException) { _position = -1; }
+        }
+    }
+
+    private void Add(ulong start, ulong end, long key, long time)
+    {
+        if (end <= start) return;
+        var (first, last) = (start >> PageShift, (end - 1) >> PageShift);
+        var replaced = false;
+        for (var page = first; page <= last; page++)
+        {
+            if (!_live.TryGetValue(page, out var methods)) continue;
+            for (var i = methods.Count - 1; i >= 0; i--)
+            {
+                var old = methods[i];
+                if (old.Start >= end || start >= old.End) continue;
+                if (!replaced && _recording)
+                {
+                    var now = _otherClock ? Stopwatch.GetTimestamp() : time;
+                    _epochStarts.Add(_epochStarts.Count > 0 ? Math.Max(now, _epochStarts[^1]) : now); // the threads write their records in any order
+                }
+                replaced = true;
+                Remove(old, _epochStarts.Count);
+            }
+        }
+        // Also a method that takes only what is left of the memory of one replaced before: it was not there in the epochs of that one.
+        var from = 0;
+        for (var page = first; page <= last; page++)
+            if (_reused.TryGetValue(page, out var epochs)) from = Math.Max(from, epochs[^1]);
+        if (from > 0) _spans[key] = new Span(from, int.MaxValue);
+        var method = new Method(start, end, key, from);
+        for (var page = first; page <= last; page++)
+        {
+            if (!_live.TryGetValue(page, out var methods)) _live[page] = methods = [];
+            methods.Add(method);
+            Mark(page, from);
+        }
+    }
+
+    private void Remove(Method method, int epoch)
+    {
+        _spans[method.Key] = new Span(method.From, epoch);
+        for (var page = method.Start >> PageShift; page <= (method.End - 1) >> PageShift; page++)
+        {
+            _live[page].Remove(method);
+            Mark(page, epoch);
+        }
+    }
+
+    private void Mark(ulong page, int epoch)
+    {
+        if (epoch == 0) return;
+        if (!_reused.TryGetValue(page, out var epochs)) _reused[page] = epochs = [];
+        if (epochs.Count == 0 || epochs[^1] < epoch) epochs.Add(epoch);
+    }
+
+    /// <summary>
+    /// The epoch for the names of a stack taken at <paramref name="time"/>: the last one that began on a page the stack
+    /// is on, 0 for a stack in no reused memory. So the stacks of other code stay one stack, however often memory is reused elsewhere.
+    /// </summary>
+    public int EpochOf(long time, ReadOnlySpan<ulong> stack)
+    {
+        lock (_gate)
+        {
+            if (_reused.Count == 0) return 0;
+            var now = NativeCode.EpochAt(_epochStarts, time);
+            var last = 0;
+            foreach (var frame in stack)
+            {
+                var address = frame & ~Sampling.SampleSet.LinkRegisterTag;
+                last = Math.Max(last, LastOn(address >> PageShift));
+                // A return address may be the first byte after its page.
+                if ((address & ((1 << PageShift) - 1)) == 0) last = Math.Max(last, LastOn((address >> PageShift) - 1));
+            }
+            return last;
+
+            int LastOn(ulong page)
+            {
+                if (!_reused.TryGetValue(page, out var epochs)) return 0;
+                var i = epochs.BinarySearch(now);
+                if (i < 0) i = ~i - 1;
+                return i >= 0 ? epochs[i] : 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// When the method whose name is at <paramref name="nameOffset"/> of the dump was there; null when its
+    /// memory had no other.
+    /// </summary>
+    public Span? SpanOf(uint nameOffset)
+    {
+        lock (_gate) return _spans.TryGetValue(nameOffset, out var span) ? span : null;
+    }
+}

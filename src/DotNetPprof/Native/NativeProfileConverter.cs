@@ -37,17 +37,17 @@ internal static class NativeProfileConverter
 
         // Resolve first, so the symbolizer knows every mapping before the locations point to them.
         // Per epoch: reused code memory has another name in each (NativeCode).
-        var frames = new Dictionary<(ulong Address, bool Return, int Epoch), ResolvedFrame>();
-        ResolvedFrame FrameAt(ulong address, bool returnAddress, int epoch)
+        var frames = new Dictionary<(ulong Address, bool Return, long Epoch), ResolvedFrame>();
+        ResolvedFrame FrameAt(ulong address, bool returnAddress, long epoch)
         {
             var key = (address, returnAddress, epoch);
             if (!frames.TryGetValue(key, out var frame)) frames[key] = frame = symbols.Resolve(address, returnAddress, epoch);
             return frame;
         }
-        var stacks = new List<(int Tid, int Epoch, ulong[] Stack, long Count, long Value, string? State)>();
+        var stacks = new List<(int Tid, long Epoch, ulong[] Stack, long Count, long Value, string? State)>();
         var repaired = 0;
-        var targets = new Dictionary<(ulong, int), ulong?>();
-        ulong? CallTargetAt(ulong returnAddress, int epoch)
+        var targets = new Dictionary<(ulong, long), ulong?>();
+        ulong? CallTargetAt(ulong returnAddress, long epoch)
         {
             if (!targets.TryGetValue((returnAddress, epoch), out var target)) targets[(returnAddress, epoch)] = target = symbols.CallTarget(returnAddress, epoch);
             return target;
@@ -75,11 +75,12 @@ internal static class NativeProfileConverter
 
         // Under JIT, JIT code gets its source line from the JIT's events.
         var locations = new Dictionary<(ulong Address, bool Return, string Function, ulong Mapping), ulong>();
-        ulong LocationOf(ulong address, bool returnAddress, int epoch)
+        ulong LocationOf(ulong address, bool returnAddress, long epoch)
         {
             var frame = frames[(address, returnAddress, epoch)];
             SourceLines.Frame source = default;
-            if (lines is not null && frame.Mapping is null) source = lines.Get(address, returnAddress);
+            if (frame.Reused) { } // the trace's methods have no times: the line could be another method's
+            else if (lines is not null && frame.Mapping is null) source = lines.Get(address, returnAddress);
             else if (lines is not null && frame.Mapping is { } jm)
                 source = lines.Get(address, returnAddress,
                     !jm.LoadedImage && IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code

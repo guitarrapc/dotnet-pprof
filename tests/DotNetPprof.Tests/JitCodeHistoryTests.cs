@@ -1,0 +1,136 @@
+using System.Diagnostics;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Text;
+using DotNetPprof.Native.Sampling;
+using DotNetPprof.Native.Symbols;
+
+namespace DotNetPprof.Tests;
+
+/// <summary>JIT code whose memory is used again: a sample has the name of the method that was there at its time.</summary>
+[Collection(nameof(LifecycleState))]
+public sealed class JitCodeHistoryTests : IDisposable
+{
+    private readonly string _dir = Directory.CreateTempSubdirectory("dotnet-pprof-reuse-").FullName;
+    private string Dump => Path.Combine(_dir, "jit.dump");
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
+    }
+
+    private static byte[] Record(ulong time, ulong start, int size, string name)
+    {
+        using var stream = new MemoryStream();
+        using var w = new BinaryWriter(stream);
+        w.Write(0u); w.Write((uint)(56 + name.Length + 1 + size)); w.Write(time);
+        w.Write(1); w.Write(1); w.Write(start); w.Write(start); w.Write((ulong)size); w.Write(1UL);
+        w.Write(Encoding.ASCII.GetBytes(name)); w.Write((byte)0);
+        w.Write(new byte[size]);
+        w.Flush();
+        return stream.ToArray();
+    }
+
+    private void Append(params byte[][] parts)
+    {
+        using var file = new FileStream(Dump, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+        foreach (var part in parts) file.Write(part);
+    }
+
+    private void Header()
+    {
+        var header = new byte[40];
+        BitConverter.TryWriteBytes(header, 0x4A695444u);
+        BitConverter.TryWriteBytes(header.AsSpan(4), 1u);
+        BitConverter.TryWriteBytes(header.AsSpan(8), 40u);
+        File.WriteAllBytes(Dump, header);
+    }
+
+    [Fact]
+    public void ASampleHasTheNameFromItsTime()
+    {
+        Header();
+        Append(Record(10, 0x10000, 64, "before"), Record(20, 0x10000, 64, "first"), Record(20, 0x90000, 64, "stays"));
+        using var history = new JitCodeHistory(Dump);
+        var generated = new GeneratedCode(Path.Combine(_dir, "none"), Dump, [], history);
+
+        // Half a record, then the rest: read once, when it is whole. Its code is longer than what is read at a time.
+        var second = Record(200, 0x10020, 300_000, "second");
+        Append(second[..70]);
+        history.Update();
+        Append(second[70..], Record(300, 0x10000, 32, "third"), Record(350, 0x10000, 32, "fourth"));
+        history.Update();
+
+        string? NameAt(ulong address, long time) =>
+            generated.TryResolve(address, CodeEpoch.Of(0, history.EpochOf(time, [address])), null, out var f) ? f.Function : null;
+        Assert.Equal("first", NameAt(0x10000, 100)); // "before" was replaced before the recording
+        Assert.Equal("first", NameAt(0x10030, 199));
+        Assert.Equal("second", NameAt(0x10030, 200));
+        Assert.Equal("third", NameAt(0x10000, 300));
+        Assert.Equal("fourth", NameAt(0x10000, 350));
+        Assert.Equal("second", NameAt(0x10030, 400));
+        Assert.Equal("stays", NameAt(0x90000, 400));
+
+        // Of a stack in no reused memory there is one epoch, whatever happens elsewhere; a caller counts as the leaf does.
+        Assert.Equal(0, history.EpochOf(400, [0x90000, 0x90010]));
+        Assert.Equal(2, history.EpochOf(400, [0x90000, 0x10010]));
+        Assert.Equal(1, history.EpochOf(250, [0x90000, 0x10010 | SampleSet.LinkRegisterTag]));
+    }
+
+    private static Func<long, long> Compile(string name, OpCode step)
+    {
+        var method = new DynamicMethod(name, typeof(long), [typeof(long)], typeof(object).Module, skipVisibility: true);
+        var il = method.GetILGenerator();
+        var loop = il.DefineLabel();
+        il.DeclareLocal(typeof(long));
+        il.MarkLabel(loop);
+        il.Emit(OpCodes.Ldloc_0); il.Emit(OpCodes.Ldarg_0); il.Emit(step); il.Emit(OpCodes.Stloc_0);
+        il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldc_I4_1); il.Emit(OpCodes.Conv_I8); il.Emit(OpCodes.Sub); il.Emit(OpCodes.Starg_S, (byte)0);
+        il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Brtrue, loop);
+        il.Emit(OpCodes.Ldloc_0); il.Emit(OpCodes.Ret);
+        var run = method.CreateDelegate<Func<long, long>>();
+        run(1); // compiled
+        return run;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double Run(string name, OpCode step, long rounds)
+    {
+        var run = Compile(name, step);
+        var clock = Stopwatch.StartNew();
+        run(rounds);
+        return clock.Elapsed.TotalMilliseconds;
+    }
+
+    [Fact]
+    public void TheTimeOfCollectedMethodsIsNotGivenToLaterOnes()
+    {
+        var path = Path.Combine(_dir, "cpu.pb.gz");
+        double longer = 0, shorter = 0;
+        PprofOutput output;
+        using (var session = Pprof.Start(new() { Cpu = path }))
+        {
+            var clock = Stopwatch.StartNew();
+            for (var n = 1; clock.ElapsedMilliseconds < 1500; n++)
+            {
+                longer += Run("Longer", OpCodes.Add, 4_000_000);
+                shorter += Run("Shorter", OpCodes.Xor, 1_000_000);
+                if (n % 20 != 0) continue;
+                GC.Collect();
+                GC.WaitForPendingFinalizers(); // frees the code
+                GC.Collect();
+            }
+            output = Assert.Single(session.Stop().Outputs);
+        }
+        Assert.True(output.Written, output.Error?.Message);
+        Assert.SkipUnless(output.Quality!.Source == ProfileSource.Os, "the OS sampler cannot run here");
+
+        var p = KnownWorkloadTests.Read(path);
+        Assert.Contains(p.Comment, c => p.StringTable[(int)c].Contains("shared their memory", StringComparison.Ordinal)); // it did happen
+        double Of(string name) => p.Sample.Where(s => KnownWorkloadTests.Functions(p, s).First().EndsWith("." + name, StringComparison.Ordinal)).Sum(s => s.Value[^1]) / 1e6;
+        // By their share, which other processes on the machine do not change. By the last name of each address it was 2 to 3 times as much.
+        var expected = shorter / (longer + shorter);
+        var actual = Of("Shorter") / (Of("Longer") + Of("Shorter"));
+        Assert.InRange(actual / expected, 0.7, 1.3);
+    }
+}

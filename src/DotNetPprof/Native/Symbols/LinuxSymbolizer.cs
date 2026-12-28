@@ -29,9 +29,9 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         catch (Exception) { return null; }
     }
 
-    public LinuxSymbolizer(string? perfMapPath = null, string? jitDumpPath = null)
+    public LinuxSymbolizer(string? perfMapPath = null, string? jitDumpPath = null, JitCodeHistory? jitCode = null)
     {
-        _generated = new GeneratedCode(perfMapPath, jitDumpPath, _notes);
+        _generated = new GeneratedCode(perfMapPath, jitDumpPath, _notes, jitCode);
     }
 
     public IReadOnlyCollection<CodeMapping> Mappings => _used;
@@ -149,7 +149,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
             System.Buffers.Text.Utf8Parser.TryParse(text, out value, out var consumed, 'x') && consumed == text.Length;
     }
 
-    public ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = NativeCode.LatestEpoch)
+    public ResolvedFrame Resolve(ulong address, bool returnAddress, long epoch = CodeEpoch.Latest)
     {
         if (Sampling.SampleSet.MarkerName(address) is { } marker) return new ResolvedFrame(null, marker, marker);
         var lookup = returnAddress && address > 0 ? address - 1 : address;
@@ -179,7 +179,7 @@ internal sealed class LinuxSymbolizer : ISymbolizer
         return new ResolvedFrame(mapping, label, label, Unnamed: true);
     }
 
-    public ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch) => _generated.CallTarget(returnAddress, epoch);
+    public ulong? CallTarget(ulong returnAddress, long epoch = CodeEpoch.Latest) => _generated.CallTarget(returnAddress, epoch);
 
     private CodeMapping? FindMapping(ulong address)
     {

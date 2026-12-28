@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using DotNetPprof.Native.Symbols;
 using static DotNetPprof.Native.Sampling.MacOS.MacInterop;
 
 namespace DotNetPprof.Native.Sampling.MacOS;
@@ -36,6 +37,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         public ulong Cpu;
         public ulong[] Stacks = [];   // of the samples that share Time, one after another
         public readonly int[] Ends = new int[GroupSamples];
+        public readonly long[] Epochs = new long[GroupSamples];
         public int Count;             // of them
         public long Time;             // CPU time in the window that no sample has yet
         public bool Any;            // the profile has something of this thread
@@ -43,6 +45,11 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     }
 
     private readonly long _periodNanos;
+    private readonly List<long> _epochStarts = [];
+
+    /// <summary>The methods that take memory of earlier ones.</summary>
+    public JitCodeHistory? JitCode { get; init; }
+
     private readonly SampleSet _set;
     private readonly Action? _onDrain;
     private readonly Dictionary<ulong, ThreadState> _threads = [];
@@ -153,6 +160,9 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             uint bytes;
             fixed (ulong* p = _buffer) bytes = dpp_sampler_read(_native, p, (uint)_buffer.Length * sizeof(ulong));
             if (bytes == 0) return;
+            // After the records were taken: every reuse of code memory older than a sample is known then.
+            NativeCode.EpochStarts(_epochStarts);
+            JitCode?.Update();
             for (var rest = _buffer.AsSpan(0, (int)(bytes / sizeof(ulong))); rest.Length > 0;)
             {
                 var words = (int)((uint)rest[0] / sizeof(ulong));
@@ -193,12 +203,12 @@ internal sealed unsafe class MacCpuSource : ISampleSource
                 thread.Time += delta;
                 Share(thread, id);
             }
-            else Add(thread, id, flags, delta, data);
+            else Add(thread, id, flags, time, delta, data);
         }
         if ((flags & Ended) != 0) Finish(tid, thread);
     }
 
-    private void Add(ThreadState thread, int id, uint flags, long delta, ReadOnlySpan<ulong> data)
+    private void Add(ThreadState thread, int id, uint flags, long time, long delta, ReadOnlySpan<ulong> data)
     {
         _set.Records++;
         if (thread.Count > 0 && delta < SameNanos)
@@ -227,6 +237,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             length++;
         }
         if ((flags & Link) != 0) stack[length - 1] |= SampleSet.LinkRegisterTag;
+        thread.Epochs[thread.Count] = CodeEpoch.Of(NativeCode.EpochAt(_epochStarts, time), JitCode?.EpochOf(time, stack[..length]) ?? 0);
         thread.Ends[thread.Count++] = from + length;
     }
 
@@ -237,7 +248,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         for (int i = 0, from = 0; i < thread.Count; from = thread.Ends[i++])
         {
             var share = thread.Time / (thread.Count - i);
-            _set.Add(id, thread.Stacks.AsSpan(from, thread.Ends[i] - from), share);
+            _set.Add(id, thread.Stacks.AsSpan(from, thread.Ends[i] - from), share, thread.Epochs[i]);
             thread.Time -= share;
         }
         thread.Count = 0;
