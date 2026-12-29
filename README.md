@@ -22,7 +22,6 @@ The flame graph and the call graph above are `go tool pprof -http=:` on a 5 seco
 ```bash
 dotnet add package DotNetPprof
 dotnet add package DotNetPprof.AspNetCore
-dotnet add package DotNetPprof.BenchmarkDotNet
 ```
 
 **Console app** (like `runtime/pprof`): the files are written when the `using` ends.
@@ -53,15 +52,6 @@ $ go tool pprof -http=: 'http://127.0.0.1:5000/debug/pprof/profile?seconds=30'
 | `/debug/pprof/mutex` | Lock contention | 10 |
 | `/debug/pprof/heap` | Allocations still alive after a full GC at the end (`inuse_space`) | 30 |
 | `/debug/pprof/block` | Off-CPU: where threads block and for how long (Linux, also NativeAOT) | 10 |
-
-**BenchmarkDotNet** (like `go test -bench -memprofile`; allocations and lock contention, [no cpu profile](docs/reference.md)):
-
-```csharp
-[PprofDiagnoser]
-public class StringBuild { [Benchmark] public string Concat() { ... } }
-```
-
-Files go to `BenchmarkDotNet.Artifacts/pprof/`; compare two benchmarks with `go tool pprof -diff_base a.pb.gz b.pb.gz`.
 
 **NativeAOT**: the same code works. On Linux the CPU profile is sampled by the OS (`perf_event`) under JIT and NativeAOT: the real CPU time, also of code generated at run time (memfd) and native libraries, with an address per instruction. On macOS dotnet-pprof has a sampler of its own for JIT apps (Apple silicon and Intel), with the same kind of values and without administrator rights: it stops the threads that are on a CPU for some microseconds, about every millisecond. Elsewhere, or where perf_event is refused, the JIT CPU profile takes its call stacks from the runtime's sampler and its amounts from the CPU time that the OS counted for each thread: the total is right, but the functions can be in the wrong order ([limitations](#limitations)), and native code has no frames of its own. Details: [docs/native.md](docs/native.md).
 

@@ -37,12 +37,6 @@ internal sealed class ProfileRecording
     private readonly long _start;
     private int _stopped;
 
-    /// <summary>
-    /// The recording is of a BenchmarkDotNet benchmark: its wall profile is degraded whatever was measured,
-    /// because a benchmark is made of the short functions that the runtime's sampler places badly.
-    /// </summary>
-    public bool Benchmark { get; set; }
-
     private ProfileRecording(Parts parts, SemaphoreSlim? gate)
     {
         _native = parts.Native;
@@ -83,8 +77,8 @@ internal sealed class ProfileRecording
     }
 
     /// <summary>
-    /// Starts recording the current process, or the process <paramref name="processId"/> (for example the
-    /// process BenchmarkDotNet starts for a benchmark). For the current process only one recording runs
+    /// Starts recording the current process, or the process <paramref name="processId"/> (the
+    /// profiler looking at itself from outside, benchmarks/DotNetPprof.Benchmarks). For the current process only one recording runs
     /// at a time: a second start throws <see cref="ProfilerBusyException"/>.
     /// </summary>
     public static ProfileRecording Start(IReadOnlyCollection<ProfileKind> kinds, int? processId = null, CpuSampler cpuSampler = CpuSampler.Auto)
@@ -355,7 +349,6 @@ internal sealed class ProfileRecording
                         ". Native code has no frames of its own in it, and short functions can be misplaced.", degrades: true);
                 if (kind == ProfileKind.Wall && _wallFallback is not null)
                     profile.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
-                if (Benchmark && kind == ProfileKind.Wall) RuntimeSamplerNote.AddBenchmark(profile);
                 result[kind] = profile;
             }
             if (_aotWall is not null)

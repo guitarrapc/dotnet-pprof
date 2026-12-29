@@ -55,8 +55,8 @@ internal sealed class EventPipeRecording
     }
 
     /// <summary>
-    /// Starts recording the process <paramref name="pid"/>: the current one, or for example the process
-    /// BenchmarkDotNet starts for a benchmark. <see cref="ProfileRecording"/> keeps it to one at a time.
+    /// Starts recording the process <paramref name="pid"/>: the current one, or another one to
+    /// look at the profiler from outside (benchmarks/DotNetPprof.Benchmarks). <see cref="ProfileRecording"/> keeps it to one at a time.
     /// </summary>
     /// <remarks>
     /// With no kinds it records only the JIT's method and IL-to-native map events (and the rundown), for

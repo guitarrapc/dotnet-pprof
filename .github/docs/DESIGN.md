@@ -60,7 +60,7 @@ Verify resource limits before using resources such as file descriptors and ring 
 
 ## Scope and non-goals
 
-- dotnet-pprof profiles only its own process. For BenchmarkDotNet, this is the benchmark process. Attaching to other processes and system-wide profiling are out of scope.
+- dotnet-pprof profiles only its own process. Attaching to other processes and system-wide profiling are out of scope.
 - dotnet-pprof has no viewer of its own. The pprof tools provide the user interface.
 - dotnet-pprof does not replace `perf` for kernel-level analysis or detailed PMU data. See [Relationship to `perf`](../../docs/usage.md#relationship-to-perf).
 - The `heap` profile shows where the app allocated live objects. It does not show what keeps them alive. Use `dotnet-gcdump` to view the retention graph.
@@ -127,7 +127,7 @@ dotnet-pprofは本番で動かすためのものなので、記録が計測対�
 
 ## 対象範囲と対象外
 
-- dotnet-pprofがプロファイルするのは、自身が動くプロセスです（BenchmarkDotNetではベンチマークのプロセス）。他のプロセスへのアタッチやシステム全体のプロファイルは対象外です。
+- dotnet-pprofがプロファイルするのは、自身が動くプロセスです。他のプロセスへのアタッチやシステム全体のプロファイルは対象外です。
 - 独自のビューアは提供しません。pprofのツールがUIです。
 - カーネルレベルの分析やPMUの詳細について`perf`を置き換えるものではありません（[Relationship to `perf`](../../docs/usage.md#relationship-to-perf)を参照）。
 - `heap`は、生きているオブジェクトがどこで割り当てられたかを示し、誰が保持しているかは示しません。保持グラフには`dotnet-gcdump`を使います。

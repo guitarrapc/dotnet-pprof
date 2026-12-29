@@ -277,7 +277,7 @@ Use `perf` for what dotnet-pprof does not try to reproduce:
 | `pprof.StartCPUProfile(f); defer pprof.StopCPUProfile()` | `using var _ = Pprof.StartCpuProfile("cpu.pb.gz");` |
 | `github.com/pkg/profile` | `using var _ = Pprof.Start(new() { Cpu = ..., Allocs = ..., Mutex = ... });` |
 | `import _ "net/http/pprof"` | `app.MapPprof();` |
-| `go test -bench . -memprofile mem.out` | `[PprofDiagnoser]` on a BenchmarkDotNet class (no cpu profile, see [reference.md](reference.md)) |
+| `go test -bench . -memprofile mem.out` | no counterpart: run the code in a loop in a console app, between `Pprof.Start` and the end of the `using` |
 | `go tool pprof http://host/debug/pprof/profile?seconds=30` | the same |
 | `go tool pprof -http=: cpu.out` | the same |
 | `go tool pprof -diff_base old.pb.gz new.pb.gz` | the same |

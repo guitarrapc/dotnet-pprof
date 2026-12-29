@@ -13,7 +13,7 @@
 | x64 / arm64 call and stub decoders | instructions written into memory and decoded in place (Linux, both architectures on any machine) |
 | durations, lock waits, samplers that run together (`TrustTests.cs`) | a clock, on workloads with a known length |
 | names, symbol tables, sample sets, reused JIT memory | expected values |
-| start, stop, cancel and failed writes; quality; the HTTP endpoints; BenchmarkDotNet file names | expected behavior |
+| start, stop, cancel and failed writes; quality; the HTTP endpoints | expected behavior |
 
 ```sh
 dotnet test tests/DotNetPprof.Tests -c Release
