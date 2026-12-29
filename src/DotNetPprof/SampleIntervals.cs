@@ -12,8 +12,9 @@ internal static class SampleIntervals
     /// Nanoseconds per sample, for the timestamps (nanoseconds, ascending) of the samples of one thread.
     /// The last sample gets the median gap; a gap longer than 10 x the median (the thread was not sampled for a
     /// while, for example during a GC) is cut to the median, rather than given to one stack.
+    /// <paramref name="missing"/> gets the time that this leaves out.
     /// </summary>
-    public static long[] Weights(IReadOnlyList<long> timestamps, long nominalNanos)
+    public static long[] Weights(IReadOnlyList<long> timestamps, long nominalNanos, ref long missing)
     {
         var n = timestamps.Count;
         var weights = new long[n];
@@ -26,6 +27,7 @@ internal static class SampleIntervals
         {
             var gap = i < gaps.Length ? gaps[i] : median;
             weights[i] = gap > 10 * median ? median : gap;
+            missing += gap - weights[i];
         }
         return weights;
     }

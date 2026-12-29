@@ -63,8 +63,6 @@ internal static class ProfileConverter
             .AddComment(wall
                 ? "dotnet-pprof: wall clock, all managed threads incl. waiting ones"
                 : "dotnet-pprof: on-CPU approximation, threads running managed code only");
-        if (wall) RuntimeSamplerNote.AddWall(b);
-        else RuntimeSamplerNote.AddUncorrected(b);
 
         // First every sample of every thread, so that each one can be weighted with the real interval.
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack, string State, bool Managed)>>();
@@ -84,10 +82,10 @@ internal static class ProfileConverter
             if (!byThread.TryGetValue(ev.ThreadID, out var list)) byThread[ev.ThreadID] = list = [];
             list.Add(((long)(ev.TimeStampRelativeMSec * 1_000_000), stacks.Intern(stack), string.Intern(state), managed));
         }
-        long sampledNanos = 0, samples = 0;
+        long sampledNanos = 0, missingNanos = 0, samples = 0;
         foreach (var (tid, list) in byThread)
         {
-            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos);
+            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos, ref missingNanos);
             for (var i = 0; i < list.Count; i++)
             {
                 var (_, stack, state, managed) = list[i];
@@ -97,6 +95,8 @@ internal static class ProfileConverter
                 samples++;
             }
         }
+        if (wall) RuntimeSamplerNote.AddWall(b, sampledNanos, missingNanos);
+        else RuntimeSamplerNote.AddUncorrected(b);
         b.Quality!.Samples = samples;
         if (samples > 0)
             b.AddComment($"dotnet-pprof: {sampledNanos / samples / 1000} us per sample on average (the SampleProfiler aims at 1000)");
@@ -132,9 +132,10 @@ internal static class ProfileConverter
         var sums = new Dictionary<ulong[], double>();
         var noSample = b.Location("[cpu time without a sample]");
         var inputs = new Dictionary<int, EventPipe.CpuTimeShares.Sample[]>();
+        long missingNanos = 0; // not lost here: the CPU time comes from the OS
         foreach (var (tid, list) in byThread)
         {
-            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos);
+            var weights = SampleIntervals.Weights(list.Select(s => s.Time).ToList(), SampleIntervalNanos, ref missingNanos);
             var input = inputs[tid] = new EventPipe.CpuTimeShares.Sample[list.Count];
             for (var i = 0; i < input.Length; i++) input[i] = new(list[i].Ticks, weights[i], list[i].Managed, list[i].Waits);
         }
