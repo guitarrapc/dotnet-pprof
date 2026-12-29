@@ -103,7 +103,7 @@ public sealed class KnownWorkloadTests : IDisposable
 
         var p = Read(At("wall"));
         double Of(string method) => WaitsIn(p, "." + method).Sum(s => s.Value[^1]) / 1e6;
-        var got = $"first {Of(nameof(SpinFirst)):0} of {first:0} ms, second {Of(nameof(SpinSecond)):0} of {second:0}, asleep {Of(nameof(Asleep)):0} of {asleep:0}";
+        var got = $"first {Of(nameof(SpinFirst)):0} of {first:0} ms, second {Of(nameof(SpinSecond)):0} of {second:0}, asleep {Of(nameof(Asleep)):0} of {asleep:0}; {p.Comment.Select(c => p.StringTable[(int)c]).Single(c => c.StartsWith("dotnet-pprof wall: "))}";
         TestContext.Current.SendDiagnosticMessage(got);
         Assert.True(Of(nameof(SpinFirst)) / first is > 0.75 and < 1.3 && Of(nameof(SpinSecond)) / second is > 0.75 and < 1.3 && Of(nameof(Asleep)) / asleep is > 0.75 and < 1.3, got);
     }

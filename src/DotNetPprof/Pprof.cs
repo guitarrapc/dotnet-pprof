@@ -275,7 +275,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         if (output.Error is { } error) yield return $"dotnet-pprof: could not write the {kind} profile to {output.Path}: {error.GetType().Name}: {error.Message}";
         if (output.StaleFileError is { } stale)
             yield return $"dotnet-pprof: {output.Path} is a file of an earlier recording, not of this one: it could not be deleted ({stale.GetType().Name}: {stale.Message})";
-        else if (output.Quality is { Level: QualityLevel.Degraded } quality)
+        else if (output is { Written: true, Quality: { Level: QualityLevel.Degraded } quality })
             yield return $"dotnet-pprof: the {kind} profile {output.Path} is written, with limits: " +
                 string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message));
         else if (output.Written) yield return $"dotnet-pprof: wrote the {kind} profile {output.Path}";

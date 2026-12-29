@@ -109,7 +109,7 @@ internal static class RuntimeSamplerNote
     // - work in pieces of 1.5 ms between waits: 0.64 to 1.10; a web API, 1 to 2 ms per function: 0.56 to 1.08;
     //   async methods of 0.6 to 1.7 ms on the thread pool: 0.30 to 1.32 (Windows, desktop PC).
     // - of two functions of 0.2 and 0.6 ms called in turn, the first had 0 to 6 % of its CPU time.
-    // - more busy threads than cores, pieces of 1.5 ms: 0.25 to 1.67.
+    // - three times as many busy threads as cores, pieces of 1.5 ms: 0.25 to 1.67, on a Windows runner up to 3.14.
     // The messages say what can be trusted first, then what is only a guide, then what to do: for a reader who sees a
     // profile for the first time. They promise no more than the table in docs/native.md#accuracy shows.
     private const string ShortCode =
@@ -122,7 +122,7 @@ internal static class RuntimeSamplerNote
 
     private static readonly string WallAdvice =
         OperatingSystem.IsWindows() ? NothingToFix
-        : OperatingSystem.IsMacOS() ? ", or look at a cpu profile, which comes from the OS sampler here and does not have this limit"
+        : OperatingSystem.IsMacOS() ? ", or look at a cpu profile of the OS sampler, which does not have this limit (CpuSampler.Auto, the default, uses it where it can run)"
         : ", or record where perf_event allows context switches (kernel.perf_event_paranoid 1 or lower): the wall profile then comes from the OS and does not have this limit";
 
     private const string NothingToFix = ". This is normal on Windows and not a fault of your app or its setup";
@@ -132,7 +132,7 @@ internal static class RuntimeSamplerNote
         "How to read this cpu profile: trust the total, the time of each thread, and functions that run for 300 ms or more at a stretch (measured: within about 15 %). ";
 
     private const string Contested =
-        ". In this recording the threads waited for cores while they used {0:0} % of the CPU time: work in pieces of 1 to 2 ms was at 0.25 to 1.67 of its CPU time when measured in that state";
+        ". In this recording the threads waited for cores while they used {0:0} % of the CPU time: work in pieces of 1 to 2 ms was at 0.25 to 3.14 times its CPU time when measured with three times as many busy threads as cores";
 
     // What was measured without the OS's CPU time (.NET 10): the idle finalizer thread (0 ms of CPU) as the top entry,
     // and three times as many busy threads as cores as 1.9 (Windows) to 3.5 (macOS, Linux) times the CPU time used.
@@ -147,7 +147,14 @@ internal static class RuntimeSamplerNote
         "work in pieces of a few milliseconds between waits was at 0.44 to 0.94 of its CPU time when measured, and a native call that blocks at 13 to 27 % of the profile for 1 % of the CPU time. " + ShortCode;
 
     private const string Wall =
-        "How to read this wall profile: trust how long threads waited, and functions that run for 300 ms or more at a stretch. " + ShortCode;
+        "How to read this wall profile: trust waits and functions that last 300 ms or more at a stretch. A wait of a millisecond or two can be missing. ";
+
+    // Measured with twice as many busy processes as cores: 6 to 8 % missing, and long waits and functions 5 to 9 % low.
+    private const string WallMissing =
+        "For {0:0} % of the time of the threads the runtime took no sample (a long GC, or no free core for its sampler): that time is missing, also from long waits and functions. ";
+
+    /// <summary>The share of the threads' time without a sample above which a wall profile says it, and above which it is only a rough guide.</summary>
+    private const double MissingSaid = 0.01, MissingLimit = 0.1;
 
     /// <summary>A cpu profile whose amounts are the OS's CPU time. Its functions can still be in the wrong order, so it is degraded.</summary>
     public static void AddCorrected(Proto.ProfileBuilder profile) =>
@@ -185,8 +192,17 @@ internal static class RuntimeSamplerNote
         profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, reason) + CpuAdvice, degrades: true);
 
     /// <summary>A wall profile: it has the same samples as a cpu profile, so its short functions have the same limit.</summary>
-    public static void AddWall(Proto.ProfileBuilder profile) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Wall + WallAdvice, degrades: true);
+    /// <param name="profile">The wall profile.</param>
+    /// <param name="sampledNanos">The time in the profile.</param>
+    /// <param name="missingNanos">The time that <see cref="SampleIntervals"/> left out, because no sample was taken for long.</param>
+    public static void AddWall(Proto.ProfileBuilder profile, long sampledNanos, long missingNanos)
+    {
+        var missing = missingNanos / Math.Max(1.0, sampledNanos + (double)missingNanos);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler,
+            (missing > MissingLimit ? "How to read this wall profile: as a rough guide only. " : Wall) +
+            (missing > MissingSaid ? string.Format(CultureInfo.InvariantCulture, WallMissing, missing * 100) : "") + ShortCode + WallAdvice, degrades: true);
+        profile.AddComment(string.Create(CultureInfo.InvariantCulture, $"dotnet-pprof wall: {missingNanos / 1e6:0} ms without a sample left out of {(sampledNanos + (double)missingNanos) / 1e6:0} ms, all threads together"));
+    }
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>

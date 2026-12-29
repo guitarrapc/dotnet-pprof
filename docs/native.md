@@ -165,7 +165,7 @@ What the cpu profile of the runtime's sampler (with the OS's CPU time per thread
 
 The first three rows are what the profile says can be trusted, and `scripts/smoke.sh` fails on every OS when one of those functions is outside 0.75 to 1.3. The rows below them are why every such profile is `Degraded`. The OS sampler on Linux has the same workloads within 3 %.
 
-The wall profile of the runtime's sampler had a sleep of 1 s and functions of 0.4 and 0.8 s at 0.99 to 1.00 of the clock (Linux, 4 runs; with twice as many busy processes as cores 0.90 to 1.00, 3 runs). A unit test checks them on every OS, within 0.75 to 1.3.
+The wall profile of the runtime's sampler had a sleep of 1 s and functions of 0.4 and 0.8 s at 0.99 to 1.00 of the clock (Linux, 4 runs; with twice as many busy processes as cores 0.90 to 1.00, 6 runs). A unit test checks them on every OS, within 0.75 to 1.3. A sample stands for the time until the next one of its thread; a gap of more than ten times the usual one (a long GC, no free core for the sampler) is left out rather than given to one stack. The comments say how much that was (`dotnet-pprof wall: … without a sample left out`), the message gives the share above 1 %, and above 10 % it says `as a rough guide only`. With those busy processes 6 to 8 % was left out, and the values were 5 to 9 % low. A wait that begins and ends between two samples is not seen.
 
 The OS sampler on macOS, measured the same way (`scripts/sampler-check.sh os`, six recordings) on GitHub's runners, which are virtual machines with 3 (Apple silicon) and 4 (Intel) cores. A look at the threads costs far more on the Intel ones: the sampler looked every 3 to 19 ms there, so that nearly every profile is `Degraded`, and single recordings scatter:
 
