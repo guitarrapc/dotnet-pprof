@@ -77,6 +77,7 @@ $ go tool pprof -top -cum cpu.pb.gz
 $ go tool pprof -list "MyClass.MyMethod" cpu.pb.gz
 ```
 
+- `-list` takes a part of the name too: `-list CountWords`. A function written directly in `Program.cs` shows as `Program.<<Main>$>g__CountWords|0_1`.
 - `-top` without `-cum` shows the time in each function itself. The first entries are often .NET's own, such as `List.Contains`: your code is their caller.
 - `[libcoreclr.so]`, `[libclrjit.so]` (`.dylib` on macOS) are .NET itself, for example the JIT that compiles your code in the first seconds.
 - On Windows the total and long-running functions are right, and the order of short functions is only a guide ([limitations](#limitations)).
