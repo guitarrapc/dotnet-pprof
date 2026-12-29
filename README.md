@@ -68,7 +68,7 @@ It says `Fetching profile` for those 30 seconds, and then opens the browser. For
 
 ### Find the slow function
 
-The flame graph opens first. Every box is a function, and the box under it is what it called. **Wide means slow**: follow the widest boxes down from `Main` or your endpoint to the last one that is your own code. That is the function to look at.
+The flame graph opens first. Every box is a function, and the box under it is what it called. **Wide means slow**: follow the widest boxes down from the top to the last one that is your own code. That is the function to look at.
 
 The same in the terminal: the functions with the most time, their callees included, and then the lines of one of them.
 
