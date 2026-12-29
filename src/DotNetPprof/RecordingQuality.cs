@@ -35,9 +35,10 @@ public enum QualityIssueKind
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
     /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows; the wall profile on macOS).
-    /// It can give the time of code that runs for a few milliseconds or less at a time to other code. A cpu profile is
-    /// always degraded for it: its total and the time of each thread are the OS's CPU time (where the message does not
-    /// say otherwise), but its functions can be in the wrong order, the top one included.
+    /// It can give the time of code that runs for a few milliseconds or less at a time to other code: the order of short
+    /// functions is only a guide, and the top entry can be wrong, so the profile is always degraded. Right in it are
+    /// functions that run for long, and in a cpu profile the total and the time of each thread (the OS's CPU time, where
+    /// the message does not say otherwise), in a wall profile how long threads waited.
     /// </summary>
     RuntimeSampler,
     /// <summary>
@@ -108,43 +109,56 @@ internal static class RuntimeSamplerNote
     // - work in pieces of 1.5 ms between waits: 0.64 to 1.10; a web API, 1 to 2 ms per function: 0.56 to 1.08;
     //   async methods of 0.6 to 1.7 ms on the thread pool: 0.30 to 1.32 (Windows, desktop PC).
     // - of two functions of 0.2 and 0.6 ms called in turn, the first had 0 to 6 % of its CPU time.
-    // - more busy threads than cores, pieces of 1.5 ms: 0.25 to 1.67.
+    // - three times as many busy threads as cores, pieces of 1.5 ms: 0.25 to 1.67, on a Windows runner up to 3.14.
+    // The messages say what can be trusted first, then what is only a guide, then what to do: for a reader who sees a
+    // profile for the first time. They promise no more than the table in docs/native.md#accuracy shows.
     private const string ShortCode =
-        "The share of a function is APPROXIMATE: the runtime stops a thread only at certain points of its code (safe points), so the time of code that runs for a few milliseconds or less " +
-        "at a time can be at other code. Measured: a function that runs for 300 ms or more at a time has 0.94 to 1.09 of its CPU time, " +
-        "work in pieces of 1 to 2 ms 0.3 to 1.3, and a step of 40 us with 54 % of the CPU time had 1 %. ";
+        "The order of shorter functions is only a guide: a slow one can be missing, and the top entry can be wrong " +
+        "(the .NET runtime can stop a thread only at certain points of its code). Before you change code for a short function, time it with a Stopwatch";
 
-    // What the reader can do. On Windows there is nothing to fix, and the message says so.
-    private static readonly string Advice = OperatingSystem.IsWindows()
-        ? "Nothing is wrong with the app or its setup: dotnet-pprof has no better sampler on Windows. Check a hot spot with PerfView or the Visual Studio profiler before acting on it"
-        : "Time such code itself before acting on it, or use the OS sampler (CpuSampler.Auto: Linux with perf_event allowed, or macOS)";
+    // On Windows there is nothing to fix, and the message says so.
+    private static readonly string CpuAdvice = OperatingSystem.IsWindows() ? NothingToFix
+        : ", or record with the OS sampler, which does not have this limit (CpuSampler.Auto: Linux with perf_event allowed, or macOS)";
+
+    private static readonly string WallAdvice =
+        OperatingSystem.IsWindows() ? NothingToFix
+        : OperatingSystem.IsMacOS() ? ", or look at a cpu profile of the OS sampler, which does not have this limit (CpuSampler.Auto, the default, uses it where it can run)"
+        : ", or record where perf_event allows context switches (kernel.perf_event_paranoid 1 or lower): the wall profile then comes from the OS and does not have this limit";
+
+    private const string NothingToFix = ". This is normal on Windows and not a fault of your app or its setup";
 
     /// <summary>How the message of <see cref="AddCorrected"/> begins. scripts/sampler-check.sh looks for it.</summary>
     private const string Corrected =
-        "APPROXIMATE cpu: the functions can be in the wrong order, the top one included. The total and the time of each thread are right (the CPU time that the OS counted); " +
-        "which function a thread was in is what the .NET runtime's SampleProfiler sampled. ";
+        "How to read this cpu profile: trust the total, the time of each thread, and functions that run for 300 ms or more at a stretch (measured: within about 15 %). ";
 
     private const string Contested =
-        " In this recording the threads waited for cores while they used {0:0} % of the CPU time: work in pieces of 1 to 2 ms was at 0.25 to 1.67 of its CPU time when measured in that state.";
+        ". In this recording the threads waited for cores while they used {0:0} % of the CPU time: work in pieces of 1 to 2 ms was at 0.25 to 3.14 times its CPU time when measured with three times as many busy threads as cores";
 
     // What was measured without the OS's CPU time (.NET 10): the idle finalizer thread (0 ms of CPU) as the top entry,
     // and three times as many busy threads as cores as 1.9 (Windows) to 3.5 (macOS, Linux) times the CPU time used.
     private const string Uncorrected =
-        "APPROXIMATE cpu: sampled by the .NET runtime's SampleProfiler, {0}. " +
+        "How to read this cpu profile: as a rough guide only. It was sampled by the .NET runtime's SampleProfiler, {0}. " +
         "The share of a function, the top entry included, can be far from the CPU time it used: a thread that only waits can show as busy, " +
         "with more busy threads than cores the total is too high, and time in native code is missing. " + ShortCode;
 
     private const string Sparse =
-        "APPROXIMATE cpu: the CPU time of the threads could be read only every {0:0} ms on average, not every {1} ms (reading it is slow on this OS or with this many threads, or the cores were busy). " +
-        "The total and the time of each thread are the CPU time that the OS counted, and a function that runs for a long time has its own; " +
+        "How to read this cpu profile: trust the total, the time of each thread, and functions that run for a long time. " +
+        "The CPU time of the threads could be read only every {0:0} ms on average, not every {1} ms (reading it is slow on this OS or with this many threads, or the cores were busy): " +
         "work in pieces of a few milliseconds between waits was at 0.44 to 0.94 of its CPU time when measured, and a native call that blocks at 13 to 27 % of the profile for 1 % of the CPU time. " + ShortCode;
 
     private const string Wall =
-        "wall: sampled by the .NET runtime's SampleProfiler. " + ShortCode;
+        "How to read this wall profile: trust waits and functions that last 300 ms or more at a stretch. A wait of a millisecond or two can be missing. ";
+
+    // Measured with twice as many busy processes as cores: 6 to 8 % missing, and long waits and functions 5 to 9 % low.
+    private const string WallMissing =
+        "For {0:0} % of the time of the threads the runtime took no sample (a long GC, or no free core for its sampler): that time is missing, also from long waits and functions. ";
+
+    /// <summary>The share of the threads' time without a sample above which a wall profile says it, and above which it is only a rough guide.</summary>
+    private const double MissingSaid = 0.01, MissingLimit = 0.1;
 
     /// <summary>A cpu profile whose amounts are the OS's CPU time. Its functions can still be in the wrong order, so it is degraded.</summary>
     public static void AddCorrected(Proto.ProfileBuilder profile) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + ShortCode + Advice, degrades: true);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + ShortCode + CpuAdvice, degrades: true);
 
     /// <summary>A cpu profile whose amounts are the sampler's own count: the OS's CPU time per thread could not be read.</summary>
     public static void AddUncorrected(Proto.ProfileBuilder profile) =>
@@ -168,17 +182,27 @@ internal static class RuntimeSamplerNote
     /// it says so, with what was measured in that state.
     /// </summary>
     public static void AddContested(Proto.ProfileBuilder profile, double share) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + ShortCode + Advice + "." + string.Format(CultureInfo.InvariantCulture, Contested, share * 100), degrades: true);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + ShortCode + CpuAdvice + string.Format(CultureInfo.InvariantCulture, Contested, share * 100), degrades: true);
 
     /// <summary>The CPU time of the threads was read too seldom to follow threads that work in short pieces.</summary>
     public static void AddSparse(Proto.ProfileBuilder profile, double everyMs) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Sparse, everyMs, EventPipe.ThreadCpuLog.IntervalMs) + Advice, degrades: true);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Sparse, everyMs, EventPipe.ThreadCpuLog.IntervalMs) + CpuAdvice, degrades: true);
 
     private static void Degrade(Proto.ProfileBuilder profile, string reason) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, reason) + Advice, degrades: true);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler, string.Format(CultureInfo.InvariantCulture, Uncorrected, reason) + CpuAdvice, degrades: true);
 
-    public static void AddWall(Proto.ProfileBuilder profile) =>
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Wall + Advice, degrades: false);
+    /// <summary>A wall profile: it has the same samples as a cpu profile, so its short functions have the same limit.</summary>
+    /// <param name="profile">The wall profile.</param>
+    /// <param name="sampledNanos">The time in the profile.</param>
+    /// <param name="missingNanos">The time that <see cref="SampleIntervals"/> left out, because no sample was taken for long.</param>
+    public static void AddWall(Proto.ProfileBuilder profile, long sampledNanos, long missingNanos)
+    {
+        var missing = missingNanos / Math.Max(1.0, sampledNanos + (double)missingNanos);
+        profile.AddIssue(QualityIssueKind.RuntimeSampler,
+            (missing > MissingLimit ? "How to read this wall profile: as a rough guide only. " : Wall) +
+            (missing > MissingSaid ? string.Format(CultureInfo.InvariantCulture, WallMissing, missing * 100) : "") + ShortCode + WallAdvice, degrades: true);
+        profile.AddComment(string.Create(CultureInfo.InvariantCulture, $"dotnet-pprof wall: {missingNanos / 1e6:0} ms without a sample left out of {(sampledNanos + (double)missingNanos) / 1e6:0} ms, all threads together"));
+    }
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>

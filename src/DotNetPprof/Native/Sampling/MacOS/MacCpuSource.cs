@@ -99,11 +99,11 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         using var ready = new ManualResetEventSlim();
         _reader = new Thread(() =>
         {
-            var id = ProfilerThreads.AddCurrent();
-            _profiler.Add(id);
+            var thread = ProfilerThreads.AddCurrent();
+            _profiler.Add(thread.Id);
             ready.Set();
             try { Read(); }
-            finally { ProfilerThreads.Remove(id); }
+            finally { ProfilerThreads.Remove(thread); }
         }) { IsBackground = true, Name = "dotnet-pprof reader", Priority = ThreadPriority.Highest };
         _reader.UnsafeStart();
         ready.Wait();

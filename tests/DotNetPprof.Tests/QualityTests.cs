@@ -78,26 +78,26 @@ public sealed class QualityTests : IDisposable
         Assert.Equal(QualityLevel.Degraded, quality.Level);
         var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
         Assert.True(issue.Degrades);
-        Assert.StartsWith("APPROXIMATE cpu: ", issue.Message);
+        Assert.StartsWith("How to read this cpu profile: as a rough guide only. ", issue.Message);
         Assert.Contains("The share of a function, the top entry included, can be far from", issue.Message);
         Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);
     }
 
-    private static void AssertSaysTheLimit(PprofOutput output, string start, bool degrades)
+    private static void AssertSaysTheLimit(PprofOutput output, string start)
     {
         var issue = Assert.Single(output.Quality!.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
-        Assert.Equal(degrades, issue.Degrades);
+        Assert.True(issue.Degrades);
         Assert.StartsWith(start, issue.Message);
         // Whom it reaches on Windows can do nothing about the sampler: the message says so, and what to use.
-        if (OperatingSystem.IsWindows()) Assert.Contains("Nothing is wrong with the app or its setup", issue.Message);
-        Assert.Contains("The share of a function is APPROXIMATE", issue.Message);
+        if (OperatingSystem.IsWindows()) Assert.Contains("not a fault of your app or its setup", issue.Message);
+        Assert.Contains("The order of shorter functions is only a guide", issue.Message);
         Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);
     }
 
     // Reading the CPU time of the threads is slow on macOS, and this process has many: there the profile is Degraded
     // for it, which is what it should say.
     private static bool ReadTooSeldom(RecordingQuality quality) =>
-        quality.Issues.Any(i => i.Degrades && i.Message.StartsWith("APPROXIMATE cpu: the CPU time of the threads could be read only every "));
+        quality.Issues.Any(i => i.Degrades && i.Message.Contains("The CPU time of the threads could be read only every "));
 
     private PprofOutput RuntimeCpu()
     {
@@ -120,7 +120,7 @@ public sealed class QualityTests : IDisposable
         Assert.Contains(Comments(output.Path), c => c.StartsWith("dotnet-pprof: CPU time of each thread from the OS"));
         Assert.Equal(QualityLevel.Degraded, quality.Level);
         if (ReadTooSeldom(quality)) return; // this machine: it says that instead
-        AssertSaysTheLimit(output, "APPROXIMATE cpu: the functions can be in the wrong order, the top one included. The total and the time of each thread are right", degrades: true);
+        AssertSaysTheLimit(output, "How to read this cpu profile: trust the total, the time of each thread, and functions that run for 300 ms or more");
     }
 
     [Fact]
@@ -153,7 +153,52 @@ public sealed class QualityTests : IDisposable
         var output = Assert.Single(result.Outputs);
         Assert.True(output.Written, output.Error?.Message);
         Assert.Equal(ProfileSource.Runtime, output.Quality!.Source);
-        AssertSaysTheLimit(output, "wall: ", degrades: false);
+        AssertSaysTheLimit(output, "How to read this wall profile: "); // a machine without a free core can leave holes
+        Assert.Contains(Comments(output.Path), c => c.StartsWith("dotnet-pprof wall: ") && c.Contains("without a sample"));
+    }
+
+    [Theory]
+    [InlineData(0, "trust waits and functions that last 300 ms or more", null)]
+    [InlineData(60, "trust waits and functions that last 300 ms or more", "For 6 % of the time of the threads the runtime took no sample")]
+    [InlineData(200, "as a rough guide only. ", "For 20 % of the time of the threads the runtime took no sample")]
+    public void WallSaysHowMuchTimeIsMissing(long missingMs, string expected, string? missing)
+    {
+        var b = new DotNetPprof.Proto.ProfileBuilder().WithQuality(ProfileSource.Runtime);
+        RuntimeSamplerNote.AddWall(b, (1000 - missingMs) * 1_000_000, missingMs * 1_000_000);
+        var issue = Assert.Single(b.Quality!.Issues);
+        Assert.True(issue.Degrades);
+        Assert.StartsWith("How to read this wall profile: " + expected, issue.Message);
+        if (missing is null) Assert.DoesNotContain("took no sample", issue.Message);
+        else Assert.Contains(missing, issue.Message);
+    }
+
+    [Fact]
+    public void ProfileThatCouldNotBeWrittenIsNotReportedAsWritten()
+    {
+        var path = Path.Combine(_dir, "wall.pb.gz");
+        var stderr = Console.Error;
+        var captured = new StringWriter();
+        PerfEventSource.TestMmapErrno = 1; // no OS sampler (Linux): a degraded profile on every OS
+        PprofResult result;
+        try
+        {
+            Console.SetError(captured);
+            var session = Pprof.Start(new PprofOptions { Wall = path });
+            Directory.CreateDirectory(path); // in the way of the file
+            Spin(TimeSpan.FromMilliseconds(100));
+            result = session.Stop();
+        }
+        finally
+        {
+            PerfEventSource.TestMmapErrno = null;
+            Console.SetError(stderr);
+        }
+
+        var output = Assert.Single(result.Outputs);
+        Assert.False(output.Written);
+        Assert.Equal(QualityLevel.Degraded, output.Quality!.Level);
+        Assert.Contains($"could not write the wall profile to {path}", captured.ToString());
+        Assert.DoesNotContain("is written", captured.ToString());
     }
 
     [Fact]
@@ -187,11 +232,11 @@ public sealed class QualityTests : IDisposable
         var issue = Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.SamplerFallback);
         Assert.True(issue.Degrades);
         Assert.Contains("mmap", issue.Message);
-        AssertSaysTheLimit(output, "APPROXIMATE cpu: the functions can be in the wrong order, the top one included. ", degrades: true); // the amounts are the OS's CPU time, also after a fallback
+        AssertSaysTheLimit(output, "How to read this cpu profile: trust the total, "); // the amounts are the OS's CPU time, also after a fallback
         AssertCommentsHaveIssues(output);
         // One line on stderr says so.
         var line = Assert.Single(captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
-        Assert.Contains("is degraded", line);
+        Assert.Contains("is written, with limits: How to read", line);
         Assert.Contains(path, line);
     }
 

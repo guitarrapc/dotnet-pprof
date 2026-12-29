@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.CompilerServices;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
@@ -59,6 +60,55 @@ public sealed class KnownWorkloadTests : IDisposable
             Assert.InRange(o.Quality!.Duration, workload, workload + TimeSpan.FromMilliseconds(50));
             Assert.Equal(o.Quality.Duration.TotalMilliseconds, Read(o.Path).DurationNanos / 1e6, 0.01);
         });
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double SpinFirst(int milliseconds) => Spin(milliseconds);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double SpinSecond(int milliseconds) => Spin(milliseconds);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double Asleep(int milliseconds)
+    {
+        var clock = Stopwatch.StartNew();
+        Thread.Sleep(milliseconds);
+        return clock.Elapsed.TotalMilliseconds;
+    }
+
+    private static double Spin(int milliseconds)
+    {
+        var clock = Stopwatch.StartNew();
+        var x = 1.0;
+        while (clock.ElapsedMilliseconds < milliseconds)
+            for (var i = 0; i < 10_000; i++) x = Math.Sqrt(x + i);
+        return x > 0 ? clock.Elapsed.TotalMilliseconds : 0;
+    }
+
+    /// <summary>What the runtime's sampler says is right in its wall profile: waits, and functions that run for long.</summary>
+    [Fact]
+    public void WallOfTheRuntimeSamplerHasWaitsAndLongFunctionsAtTheirTime()
+    {
+        double first = 0, second = 0, asleep = 0;
+        PerfEventSource.TestMmapErrno = 1; // no OS sampler (Linux): elsewhere the wall profile is the runtime's anyway
+        try
+        {
+            using var session = Pprof.Start(new PprofOptions { Wall = At("wall") });
+            var runs = Run(() => { first = SpinFirst(400); second = SpinSecond(800); });
+            var sleeps = Run(() => asleep = Asleep(1000));
+            runs.Join();
+            sleeps.Join();
+        }
+        finally { PerfEventSource.TestMmapErrno = null; }
+
+        var p = Read(At("wall"));
+        double Of(string method) => WaitsIn(p, "." + method).Sum(s => s.Value[^1]) / 1e6;
+        var got = $"first {Of(nameof(SpinFirst)):0} of {first:0} ms, second {Of(nameof(SpinSecond)):0} of {second:0}, asleep {Of(nameof(Asleep)):0} of {asleep:0}; {p.Comment.Select(c => p.StringTable[(int)c]).Single(c => c.StartsWith("dotnet-pprof wall: "))}";
+        TestContext.Current.SendDiagnosticMessage(got);
+        // A machine that gives the runtime's sampler no core for long (a busy macOS runner: 17 % of the time without a sample)
+        // leaves holes. The profile says then that it is a rough guide only, and its values can only be too low.
+        var low = p.Comment.Any(c => p.StringTable[(int)c].Contains("How to read this wall profile: as a rough guide only.")) ? 0 : 0.75;
+        Assert.All([Of(nameof(SpinFirst)) / first, Of(nameof(SpinSecond)) / second, Of(nameof(Asleep)) / asleep], r => Assert.True(r > low && r < 1.3, got));
     }
 
     private Profile Mutex(Action<PprofSession> workload, out RecordingQuality quality)
@@ -140,6 +190,35 @@ public sealed class KnownWorkloadTests : IDisposable
         Assert.Equal([1L, 0L], wait.Value);
         Assert.Equal("end-unknown", Label(p, wait, "contention"));
         Assert.True(Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.LockWaitsWithoutEnd).Degrades);
+    }
+
+    /// <summary>
+    /// Windows soon gives the id of a thread that ended to a new one: here the thread that stops the recording gets the id
+    /// of the thread that waited. The wait was the app's all the same.
+    /// </summary>
+    [Fact]
+    public void ThreadThatEndedKeepsItsEventsWhenTheProfilerGetsItsId()
+    {
+        var gate = new Lock();
+        gate.Enter();
+        Profile p;
+        ProfilerThread? later = null;
+        try
+        {
+            p = Mutex(_ =>
+            {
+                var id = 0;
+                Run(() => { id = ProfilerThreads.CurrentId(); GiveUp(gate); }).Join();
+                Assert.NotEqual(0, id);
+                later = ProfilerThreads.Add(id, Stopwatch.GetTimestamp());
+            }, out var _);
+        }
+        finally
+        {
+            gate.Exit();
+            ProfilerThreads.Remove(later);
+        }
+        Assert.Single(WaitsIn(p, nameof(GiveUp)));
     }
 
     private static void GiveUp(Lock gate) => Assert.False(gate.TryEnter(50));

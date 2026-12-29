@@ -109,7 +109,8 @@ internal sealed class ThreadCpuLog : IDisposable
 
     private void Loop()
     {
-        var id = ReaderThreadId = ProfilerThreads.AddCurrent();
+        var thread = ProfilerThreads.AddCurrent();
+        ReaderThreadId = thread.Id;
         try
         {
             // A reading costs more with more threads: the pause grows with it, so that reading stays below about
@@ -122,7 +123,7 @@ internal sealed class ThreadCpuLog : IDisposable
                 wait = Math.Clamp((int)(Stopwatch.GetElapsedTime(before).TotalMilliseconds * CostFactor), IntervalMs, MaxIntervalMs);
             }
         }
-        finally { ProfilerThreads.Remove(id); }
+        finally { ProfilerThreads.Remove(thread); }
     }
 
     /// <summary>Forgets what was read so far and reads again: the log begins now.</summary>

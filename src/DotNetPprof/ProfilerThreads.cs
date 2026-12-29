@@ -1,7 +1,25 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DotNetPprof.Native.Sampling.Linux;
 
 namespace DotNetPprof;
+
+/// <summary>
+/// A thread of the profiler and the time it ran, in ticks of <see cref="Stopwatch"/>. The id alone does not tell whose an
+/// event is: Windows soon gives the id of a thread that ended to a new one, so a thread that the profiler starts to stop a
+/// recording can have the id of a thread of the app that was recorded.
+/// </summary>
+internal sealed class ProfilerThread(int id, long since)
+{
+    private long _until = long.MaxValue;
+
+    public int Id => id;
+
+    public void Ended() => Interlocked.CompareExchange(ref _until, Stopwatch.GetTimestamp(), long.MaxValue);
+
+    /// <summary>Whether what thread <paramref name="threadId"/> did at that time was the profiler's work.</summary>
+    public bool Was(int threadId, long at) => threadId == id && at >= since && at <= Volatile.Read(ref _until);
+}
 
 /// <summary>
 /// The profiler's own threads that run while it records: the readers of the OS samplers and of the runtime's events.
@@ -10,30 +28,48 @@ namespace DotNetPprof;
 internal static partial class ProfilerThreads
 {
     // Replaced, never changed: read for every record without a lock. A few threads at most, so a scan is cheapest.
-    private static volatile int[] s_ids = [];
+    private static volatile ProfilerThread[] s_threads = [];
     private static readonly Lock Gate = new();
     private static long s_copySystemNanos;
 
     /// <summary>The OS ids of the threads that run now.</summary>
-    public static int[] Ids => s_ids;
+    public static int[] Ids => [.. s_threads.Select(t => t.Id)];
 
-    public static bool Contains(int id) => s_ids.AsSpan().Contains(id);
+    /// <summary>The threads that run now. The list keeps telling when each of them ran, also after it ended.</summary>
+    public static IReadOnlyList<ProfilerThread> Running => s_threads;
 
-    /// <summary>
-    /// Adds the calling thread and returns its OS id, the one that the kernel's records and the runtime's events have
-    /// (0 where it is not known; the thread is not left out then).
-    /// </summary>
-    public static int AddCurrent()
+    public static bool Contains(int id)
     {
-        var id = CurrentId();
-        if (id != 0)
-            lock (Gate) s_ids = [.. s_ids, id];
-        return id;
+        foreach (var thread in s_threads) if (thread.Id == id) return true;
+        return false;
     }
 
-    public static void Remove(int id)
+    /// <summary>Whether what a thread did at a time (<see cref="Stopwatch"/> ticks) was the work of one of these threads.</summary>
+    public static bool Did(this IReadOnlyList<ProfilerThread> threads, int threadId, long at)
     {
-        lock (Gate) s_ids = [.. s_ids.Where(i => i != id)];
+        for (var i = 0; i < threads.Count; i++) if (threads[i].Was(threadId, at)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Adds the calling thread with its OS id, the one that the kernel's records and the runtime's events have
+    /// (0 where it is not known; the thread is not left out then).
+    /// </summary>
+    /// <param name="since">A time before the thread was started, where its creator knows one: from then on its id is the profiler's.</param>
+    public static ProfilerThread AddCurrent(long? since = null) => Add(CurrentId(), since ?? Stopwatch.GetTimestamp());
+
+    internal static ProfilerThread Add(int id, long since)
+    {
+        var thread = new ProfilerThread(id, since);
+        if (id != 0)
+            lock (Gate) s_threads = [.. s_threads, thread];
+        return thread;
+    }
+
+    public static void Remove(ProfilerThread? thread)
+    {
+        thread?.Ended();
+        lock (Gate) s_threads = [.. s_threads.Where(t => t != thread)];
     }
 
     /// <summary>
@@ -51,6 +87,7 @@ internal static partial class ProfilerThreads
     /// </summary>
     public static Task<T> Run<T>(string name, Func<T> work)
     {
+        var before = Stopwatch.GetTimestamp();
         var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         void Work()
         {
@@ -60,16 +97,16 @@ internal static partial class ProfilerThreads
         // The thread is the profiler's own; the caller's, which does the work where there is no thread, is not.
         void OwnThread()
         {
-            var id = AddCurrent();
+            var thread = AddCurrent(before);
             try { Work(); }
-            finally { Remove(id); }
+            finally { Remove(thread); }
         }
         try { new Thread(OwnThread) { IsBackground = true, Name = name }.UnsafeStart(); }
         catch (OutOfMemoryException) { Work(); } // what the runtime throws at a limit of threads (ulimit -u, a container's pids)
         return done.Task;
     }
 
-    private static int CurrentId()
+    internal static int CurrentId()
     {
         try
         {

@@ -33,7 +33,7 @@ internal sealed class EventPipeRecording
     private readonly FileStream _file;
     private readonly TraceCopy _copy;
     // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
-    private readonly int[] _ownThreads;
+    private readonly IReadOnlyList<ProfilerThread> _ownThreads;
     private readonly string _nettrace;
     private readonly TimeSpan _startCost;
     private readonly bool _inProcess;
@@ -49,7 +49,7 @@ internal sealed class EventPipeRecording
         _nettrace = nettrace;
         _startCost = startCost;
         _copy = new TraceCopy(session.EventStream, file);
-        _ownThreads = inProcess ? ProfilerThreads.Ids : []; // another process has other threads, maybe with the same ids
+        _ownThreads = inProcess ? ProfilerThreads.Running : []; // another process has other threads, maybe with the same ids
         _cpu = cpu;
         _cpu?.Begin();
     }
@@ -200,10 +200,13 @@ internal sealed class EventPipeRecording
             var result = new Dictionary<ProfileKind, ProfileBuilder>();
             var errors = new Dictionary<ProfileKind, Exception>();
             var lines = Lines = new SourceLines(_nettrace);
+            // With the threads that stop the recording.
+            IReadOnlyList<ProfilerThread> own = _inProcess ? [.. _ownThreads.Union(ProfilerThreads.Running)] : _ownThreads;
+            if (counted != window) own = [.. own.Select(t => new ProfilerThread(t.Id, long.MinValue))]; // times of another clock: by the id alone
             // One failed conversion must not take the other profiles of the same trace with it.
             foreach (var kind in _kinds)
             {
-                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, kind == ProfileKind.Cpu && counted == window ? _cpu : null, _inProcess ? [.. _ownThreads.Union(ProfilerThreads.Ids)] : _ownThreads); }
+                try { result[kind] = ConvertHook is { } hook ? hook(kind, log, lines, counted) : ProfileConverter.Convert(kind, log, lines, counted, kind == ProfileKind.Cpu && counted == window ? _cpu : null, own); }
                 catch (Exception e) { errors[kind] = e; }
             }
             var loss = EventPipeLoss.Read(_nettrace, counted);

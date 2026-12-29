@@ -113,25 +113,29 @@ public class SampleSetTests
 
 public class SampleIntervalsTests
 {
+    private long missing;
+
     [Fact]
     public void Each_sample_weighs_the_gap_to_the_next_one()
     {
-        var w = SampleIntervals.Weights([0, 1_200_000, 2_500_000, 3_700_000], 1_000_000);
+        var w = SampleIntervals.Weights([0, 1_200_000, 2_500_000, 3_700_000], 1_000_000, ref missing);
         Assert.Equal([1_200_000L, 1_300_000L, 1_200_000L, 1_200_000L], w); // the last one gets the median gap
+        Assert.Equal(0, missing);
     }
 
     [Fact]
     public void A_long_pause_is_cut_to_the_median()
     {
-        var w = SampleIntervals.Weights([0, 1_000_000, 2_000_000, 50_000_000, 51_000_000], 1_000_000);
+        var w = SampleIntervals.Weights([0, 1_000_000, 2_000_000, 50_000_000, 51_000_000], 1_000_000, ref missing);
         Assert.Equal(1_000_000, w[2]);
+        Assert.Equal(47_000_000, missing); // counted, so that the profile can say it
     }
 
     [Fact]
     public void One_or_no_sample_gets_the_nominal_interval()
     {
-        Assert.Empty(SampleIntervals.Weights([], 1_000_000));
-        Assert.Equal([1_000_000L], SampleIntervals.Weights([5], 1_000_000));
+        Assert.Empty(SampleIntervals.Weights([], 1_000_000, ref missing));
+        Assert.Equal([1_000_000L], SampleIntervals.Weights([5], 1_000_000, ref missing));
     }
 }
 

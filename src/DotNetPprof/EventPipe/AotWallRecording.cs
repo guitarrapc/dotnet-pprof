@@ -24,7 +24,7 @@ internal sealed class AotWallRecording
     private readonly FileStream _trace;
     private readonly TraceCopy _copy;
     // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
-    private readonly int[] _ownThreads;
+    private readonly IReadOnlyList<ProfilerThread> _ownThreads;
     private readonly LinuxSymbolizer _symbolizer;
 
     private AotWallRecording(RuntimeSession session, FileStream trace, LinuxSymbolizer symbolizer)
@@ -33,7 +33,7 @@ internal sealed class AotWallRecording
         _session = session;
         _symbolizer = symbolizer;
         _copy = new TraceCopy(session.EventStream, _trace);
-        _ownThreads = ProfilerThreads.Ids;
+        _ownThreads = ProfilerThreads.Running;
     }
 
     public static AotWallRecording Start()
@@ -127,7 +127,7 @@ internal sealed class AotWallRecording
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
             if (!reader.InWindow(e.Timestamp)) return;
             var tid = (int)e.ThreadId;
-            if (_ownThreads.Contains(tid)) return;
+            if (_ownThreads.Did(tid, e.Timestamp)) return;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
             // EventPipe walks at most 100 frames: mark a stack that long as cut.
             var cut = e.Stack.Length >= ProfileConverter.EventPipeMaxStack;
@@ -136,10 +136,12 @@ internal sealed class AotWallRecording
         // Each sample stands for the real time until the next sample of its thread, not a nominal 1 ms.
         var nanosPerTick = 1_000_000_000.0 / reader.QpcFrequency;
         var samples = new SampleSet { PeriodNanos = SampleIntervalNanos };
+        long sampled = 0, missing = 0;
         foreach (var (tid, list) in byThread)
         {
-            var weights = SampleIntervals.Weights(list.Select(s => (long)(s.Time * nanosPerTick)).ToList(), SampleIntervalNanos);
+            var weights = SampleIntervals.Weights(list.Select(s => (long)(s.Time * nanosPerTick)).ToList(), SampleIntervalNanos, ref missing);
             for (var i = 0; i < list.Count; i++) samples.Add(tid, list[i].Stack, weights[i]);
+            sampled += weights.Sum();
         }
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
@@ -150,7 +152,7 @@ internal sealed class AotWallRecording
         var b = NativeProfileConverter.Convert(samples, _symbolizer, "wall",
             "dotnet-pprof: wall clock, all managed threads incl. waiting ones (NativeAOT SampleProfiler, names from ELF symbols)",
             source: ProfileSource.Runtime);
-        RuntimeSamplerNote.AddWall(b);
+        RuntimeSamplerNote.AddWall(b, sampled, missing);
         EventPipeLoss.Of(reader).AddTo(b, ProfileKind.Wall);
         b.AddComment($"dotnet-pprof nettrace: {_trace.Length / 1024}KB events={reader.EventCount}");
         return b;

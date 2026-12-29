@@ -12,7 +12,7 @@ dotnet build "$root/samples/SamplerCheck" -c Release --nologo -v q -o "$out/bin"
 dotnet "$out/bin/SamplerCheck.dll" "$out" --sampler "$sampler" ${2:+--scenario "$2"} | tee "$out/said.txt" | cut -c1-110
 bad=0
 # Long functions have to be right with the OS sampler whatever the profile says of itself.
-means_it() { grep -Eq "^$1: (Ok|.*RuntimeSampler: APPROXIMATE cpu: the functions can be in the wrong order)" "$out/said.txt" || [[ "$sampler $1" =~ ^os\ (ordinary|parallel)$ ]]; }
+means_it() { grep -Eq "^$1: (Ok|.*RuntimeSampler: How to read this cpu profile: trust the total, the time of each thread, and functions that run for 300 ms)" "$out/said.txt" || [[ "$sampler $1" =~ ^os\ (ordinary|parallel)$ ]]; }
 for expected in "$out"/*.expected.txt; do
   name="$(basename "$expected" .expected.txt)"
   profile="$out/$name.cpu.pb.gz"
