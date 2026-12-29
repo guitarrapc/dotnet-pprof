@@ -26,12 +26,12 @@ internal static class ProfileConverter
 
     /// <summary>
     /// The profile of one kind from the events inside <paramref name="window"/>, without those of the profiler's own
-    /// threads (<paramref name="ownThreads"/>, OS ids).
+    /// threads (<paramref name="ownThreads"/>).
     /// </summary>
-    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines, RecordingWindow window, params int[] ownThreads) =>
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines, RecordingWindow window, params IReadOnlyList<ProfilerThread> ownThreads) =>
         Convert(kind, log, lines, window, null, ownThreads);
 
-    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines, RecordingWindow window, EventPipe.ThreadCpuLog? cpu, params int[] ownThreads)
+    public static ProfileBuilder Convert(ProfileKind kind, TraceLog log, SourceLines lines, RecordingWindow window, EventPipe.ThreadCpuLog? cpu, params IReadOnlyList<ProfilerThread> ownThreads)
     {
         var b = kind == ProfileKind.Cpu && cpu is not null ? ConvertCpu(log, lines, window, ownThreads, cpu) : ConvertKind(kind, log, lines, window, ownThreads);
         // Detail, not values: the flat values stay right, only the outer callers of these stacks are missing.
@@ -42,7 +42,7 @@ internal static class ProfileConverter
         return b;
     }
 
-    private static ProfileBuilder ConvertKind(ProfileKind kind, TraceLog log, SourceLines lines, RecordingWindow window, int[] ownThreads) => kind switch
+    private static ProfileBuilder ConvertKind(ProfileKind kind, TraceLog log, SourceLines lines, RecordingWindow window, IReadOnlyList<ProfilerThread> ownThreads) => kind switch
     {
         ProfileKind.Cpu => ConvertSamples(log, lines, window, ownThreads, wall: false),
         ProfileKind.Wall => ConvertSamples(log, lines, window, ownThreads, wall: true),
@@ -52,7 +52,7 @@ internal static class ProfileConverter
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
-    private static ProfileBuilder ConvertSamples(TraceLog log, SourceLines lines, RecordingWindow window, int[] ownThreads, bool wall)
+    private static ProfileBuilder ConvertSamples(TraceLog log, SourceLines lines, RecordingWindow window, IReadOnlyList<ProfilerThread> ownThreads, bool wall)
     {
         var valueType = wall ? "wall" : "cpu";
         var b = new ProfileBuilder()
@@ -70,7 +70,7 @@ internal static class ProfileConverter
         var stacks = new StackSet();
         foreach (var ev in log.Events)
         {
-            if (ev.ProviderName != SampleProfilerProvider || !window.Contains(Ticks(ev)) || ownThreads.Contains(ev.ThreadID)) continue;
+            if (ev.ProviderName != SampleProfilerProvider || !window.Contains(Ticks(ev)) || ownThreads.Did(ev.ThreadID, Ticks(ev))) continue;
 
             // ThreadSample payload "Type" (enum ClrThreadSampleType): Error = 0, External = 1, Managed = 2.
             // External = the thread is outside managed code: in native code, or blocked / waiting.
@@ -109,7 +109,7 @@ internal static class ProfileConverter
     /// used from <paramref name="cpu"/> (see <see cref="EventPipe.CpuTimeShares"/>). The total is the CPU time of the
     /// process, also with more busy threads than cores, and a thread that only waits has no time.
     /// </summary>
-    private static ProfileBuilder ConvertCpu(TraceLog log, SourceLines lines, RecordingWindow window, int[] ownThreads, EventPipe.ThreadCpuLog cpu)
+    private static ProfileBuilder ConvertCpu(TraceLog log, SourceLines lines, RecordingWindow window, IReadOnlyList<ProfilerThread> ownThreads, EventPipe.ThreadCpuLog cpu)
     {
         var b = new ProfileBuilder()
             .WithQuality(ProfileSource.Runtime)
@@ -121,7 +121,7 @@ internal static class ProfileConverter
         var stacks = new StackSet();
         foreach (var ev in log.Events)
         {
-            if (ev.ProviderName != SampleProfilerProvider || !window.Contains(Ticks(ev)) || ownThreads.Contains(ev.ThreadID)) continue;
+            if (ev.ProviderName != SampleProfilerProvider || !window.Contains(Ticks(ev)) || ownThreads.Did(ev.ThreadID, Ticks(ev))) continue;
             var managed = System.Convert.ToInt32(ev.PayloadByName("Type") ?? 0) == 2;
             var stack = Stack(b, lines, ev.CallStack(), leaf: null, sampledIP: true);
             if (!byThread.TryGetValue(ev.ThreadID, out var list)) byThread[ev.ThreadID] = list = [];
@@ -142,7 +142,7 @@ internal static class ProfileConverter
         var shortOfCores = EventPipe.CpuTimeShares.ShortOfCores(cpu.Ticks, cpu.Threads.Values,
             inputs.Select(kv => (cpu.Threads.GetValueOrDefault(kv.Key), kv.Value)), Environment.ProcessorCount, 1e9 / Stopwatch.Frequency);
         // Every thread that the OS knows, also one that the runtime never sampled (its JIT and GC threads).
-        foreach (var tid in byThread.Keys.Union(cpu.Threads.Keys).Where(t => !ownThreads.Contains(t) && t != cpu.ReaderThreadId).Order())
+        foreach (var tid in byThread.Keys.Union(cpu.Threads.Keys).Where(t => (byThread.ContainsKey(t) || !ownThreads.Any(own => own.Id == t)) && t != cpu.ReaderThreadId).Order())
         {
             byThread.TryGetValue(tid, out var list);
             list ??= [];
@@ -252,7 +252,7 @@ internal static class ProfileConverter
     internal static bool IsAllocationSample(Microsoft.Diagnostics.Tracing.TraceEvent ev) =>
         ev is Microsoft.Diagnostics.Tracing.Parsers.Clr.AllocationSampledTraceData;
 
-    private static ProfileBuilder ConvertAllocs(TraceLog log, SourceLines lines, RecordingWindow window, int[] ownThreads)
+    private static ProfileBuilder ConvertAllocs(TraceLog log, SourceLines lines, RecordingWindow window, IReadOnlyList<ProfilerThread> ownThreads)
     {
         var b = new ProfileBuilder()
             .WithQuality(ProfileSource.Runtime)
@@ -266,7 +266,7 @@ internal static class ProfileConverter
         var samples = 0;
         foreach (var ev in log.Events)
         {
-            if (ev.ProviderName != RuntimeProvider || !IsAllocationSample(ev) || !window.Contains(Ticks(ev)) || ownThreads.Contains(ev.ThreadID)) continue;
+            if (ev.ProviderName != RuntimeProvider || !IsAllocationSample(ev) || !window.Contains(Ticks(ev)) || ownThreads.Did(ev.ThreadID, Ticks(ev))) continue;
 
             var typeName = ev.PayloadByName("TypeName") as string;
             var leaf = string.IsNullOrEmpty(typeName) ? null : $"[alloc] {typeName}";
@@ -286,7 +286,7 @@ internal static class ProfileConverter
     /// <summary>The label of the lock waits that have no end: <c>unfinished</c> or <c>end-unknown</c>.</summary>
     internal const string WaitLabel = "contention";
 
-    private static ProfileBuilder ConvertContention(TraceLog log, SourceLines lines, RecordingWindow window, int[] ownThreads)
+    private static ProfileBuilder ConvertContention(TraceLog log, SourceLines lines, RecordingWindow window, IReadOnlyList<ProfilerThread> ownThreads)
     {
         var b = new ProfileBuilder()
             .WithQuality(ProfileSource.Runtime)
@@ -297,7 +297,7 @@ internal static class ProfileConverter
         var waits = new LockWaits<TraceCallStack?>(window, b, stack => Stack(b, lines, stack, leaf: null), stack => MayGiveUp(Names(stack)));
         foreach (var ev in log.Events)
         {
-            if (ev.ProviderName != RuntimeProvider || ownThreads.Contains(ev.ThreadID)) continue;
+            if (ev.ProviderName != RuntimeProvider || ownThreads.Did(ev.ThreadID, Ticks(ev))) continue;
             switch (ev.EventName)
             {
                 case "Contention/Start":

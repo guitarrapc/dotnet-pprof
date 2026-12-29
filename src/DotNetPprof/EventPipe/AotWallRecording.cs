@@ -24,7 +24,7 @@ internal sealed class AotWallRecording
     private readonly FileStream _trace;
     private readonly TraceCopy _copy;
     // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
-    private readonly int[] _ownThreads;
+    private readonly IReadOnlyList<ProfilerThread> _ownThreads;
     private readonly LinuxSymbolizer _symbolizer;
 
     private AotWallRecording(RuntimeSession session, FileStream trace, LinuxSymbolizer symbolizer)
@@ -33,7 +33,7 @@ internal sealed class AotWallRecording
         _session = session;
         _symbolizer = symbolizer;
         _copy = new TraceCopy(session.EventStream, _trace);
-        _ownThreads = ProfilerThreads.Ids;
+        _ownThreads = ProfilerThreads.Running;
     }
 
     public static AotWallRecording Start()
@@ -127,7 +127,7 @@ internal sealed class AotWallRecording
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
             if (!reader.InWindow(e.Timestamp)) return;
             var tid = (int)e.ThreadId;
-            if (_ownThreads.Contains(tid)) return;
+            if (_ownThreads.Did(tid, e.Timestamp)) return;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
             // EventPipe walks at most 100 frames: mark a stack that long as cut.
             var cut = e.Stack.Length >= ProfileConverter.EventPipeMaxStack;
