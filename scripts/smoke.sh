@@ -30,7 +30,8 @@ rm -rf "$console/out"
 (cd "$console" && dotnet run -c "$config" --no-build)
 expect "$console/out/cpu.pb.gz" 'Work\.Hash'
 expect "$console/out/allocs.pb.gz" '\[alloc\] System\.String'
-expect "$console/out/mutex.pb.gz" 'Work\.Contend'
+# The lambda of Work.Contend takes the lock. Work.Contend itself is there only if the calling thread had to wait too.
+expect "$console/out/mutex.pb.gz" 'Work\+.*<Contend>'
 go tool pprof -top "$console/out/cpu.pb.gz" | head -12
 # Source lines: -list shows Work.Hash in Program.cs with time on its lines.
 go tool pprof -list 'Work\.Hash' "$console/out/cpu.pb.gz" | grep -E 'Work\.Hash.* in .*Program\.cs' >/dev/null \
