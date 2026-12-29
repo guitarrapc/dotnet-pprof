@@ -225,6 +225,42 @@ public sealed class KnownWorkloadTests : IDisposable
         Assert.Single(WaitsIn(p, nameof(GiveUp)));
     }
 
+    /// <summary>
+    /// The profiler's threads wait most of the time, so one that is not left out has the whole recording in a wall profile.
+    /// Some begin after the recording and some end before its conversion: the reader of the CPU time, and all threads of
+    /// another recording inside this one.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // Linux: the wall profile of the OS sampler
+    public void NoThreadOfTheProfilerIsInAWallProfile(bool osWall)
+    {
+        Assert.SkipWhen(osWall && !OperatingSystem.IsLinux(), "elsewhere the wall profile is the runtime's");
+        PerfEventSource.TestMmapErrno = osWall ? null : 1;
+        PprofOutput output;
+        try
+        {
+            using var session = Pprof.Start(new PprofOptions { Cpu = At("cpu"), Wall = At("wall"), CpuSampler = CpuSampler.Runtime });
+            var start = Stopwatch.GetTimestamp();
+            var other = EventPipeRecording.Start([ProfileKind.Cpu], Environment.ProcessId);
+            other.OpenWindow();
+            Asleep(200);
+            other.CloseWindow();
+            other.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
+            Asleep(200);
+            output = session.Stop().Outputs.Single(o => o.Kind == ProfileKind.Wall);
+        }
+        finally { PerfEventSource.TestMmapErrno = null; }
+        Assert.True(output.Written, output.Error?.Message);
+        if (osWall) Assert.SkipWhen(output.Quality!.Source == ProfileSource.Runtime, "perf_event_open is refused here");
+
+        var p = Read(output.Path);
+        Assert.NotEmpty(WaitsIn(p, nameof(Asleep)));
+        string[] loops = ["ThreadCpuLog.Loop", "TraceCopy.Copy", "PerfEventSource.ReaderLoop", "MacCpuSource.Read", .. OperatingSystem.IsWindows() ? [] : new[] { "ProfilerThreads.Remove" }];
+        var own = p.Sample.Where(s => Functions(p, s).Any(f => loops.Any(f.Contains))).ToList();
+        Assert.True(own.Count == 0, $"{own.Sum(s => s.Value[^1]) / 1e6:0.0} ms: " + string.Join("; ", own.SelectMany(s => Functions(p, s)).Where(f => loops.Any(f.Contains)).Distinct()));
+    }
+
     private static void GiveUp(Lock gate) => Assert.False(gate.TryEnter(50));
 
     [Fact]

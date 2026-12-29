@@ -11,14 +11,35 @@ namespace DotNetPprof;
 /// </summary>
 internal sealed class ProfilerThread(int id, long since)
 {
+    // A thread says that it ends a moment before it does. Linux and macOS give its id to no other thread that soon: there the
+    // moment is the profiler's too. On Windows it stays in the profile (a sample at most), rather than a thread of the app left out.
+    private static readonly long Ending = OperatingSystem.IsWindows() ? 0 : Stopwatch.Frequency / 10;
+
     private long _until = long.MaxValue;
 
     public int Id => id;
 
-    public void Ended() => Interlocked.CompareExchange(ref _until, Stopwatch.GetTimestamp(), long.MaxValue);
+    public void Ended() => Interlocked.CompareExchange(ref _until, Stopwatch.GetTimestamp() + Ending, long.MaxValue);
 
     /// <summary>Whether what thread <paramref name="threadId"/> did at that time was the profiler's work.</summary>
     public bool Was(int threadId, long at) => threadId == id && at >= since && at <= Volatile.Read(ref _until);
+}
+
+/// <summary>
+/// The profiler's threads of a recording: those that run when it begins, and every one that begins until this is disposed,
+/// also when it has ended before the recording is read (the reader of the CPU time, all threads of another recording).
+/// </summary>
+internal sealed class ProfilerThreadWatch : IDisposable
+{
+    // Replaced, never changed, as the list it comes from.
+    private volatile ProfilerThread[] _threads = [];
+
+    public IReadOnlyList<ProfilerThread> Threads => _threads;
+
+    /// <summary>Only under the lock of <see cref="ProfilerThreads"/>.</summary>
+    internal void Add(params ProfilerThread[] threads) => _threads = [.. _threads, .. threads];
+
+    public void Dispose() => ProfilerThreads.Unwatch(this);
 }
 
 /// <summary>
@@ -32,11 +53,24 @@ internal static partial class ProfilerThreads
     private static readonly Lock Gate = new();
     private static long s_copySystemNanos;
 
-    /// <summary>The OS ids of the threads that run now.</summary>
-    public static int[] Ids => [.. s_threads.Select(t => t.Id)];
+    private static readonly List<ProfilerThreadWatch> Watches = [];
 
-    /// <summary>The threads that run now. The list keeps telling when each of them ran, also after it ended.</summary>
-    public static IReadOnlyList<ProfilerThread> Running => s_threads;
+    /// <summary>For a recording, before it begins.</summary>
+    public static ProfilerThreadWatch Watch()
+    {
+        var watch = new ProfilerThreadWatch();
+        lock (Gate)
+        {
+            watch.Add(s_threads);
+            Watches.Add(watch);
+        }
+        return watch;
+    }
+
+    internal static void Unwatch(ProfilerThreadWatch watch)
+    {
+        lock (Gate) Watches.Remove(watch);
+    }
 
     public static bool Contains(int id)
     {
@@ -62,7 +96,11 @@ internal static partial class ProfilerThreads
     {
         var thread = new ProfilerThread(id, since);
         if (id != 0)
-            lock (Gate) s_threads = [.. s_threads, thread];
+            lock (Gate)
+            {
+                s_threads = [.. s_threads, thread];
+                foreach (var watch in Watches) watch.Add(thread);
+            }
         return thread;
     }
 

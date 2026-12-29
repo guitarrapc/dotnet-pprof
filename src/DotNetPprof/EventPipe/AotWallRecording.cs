@@ -23,8 +23,7 @@ internal sealed class AotWallRecording
     // On disk, as the traces of JIT apps: a long recording of many threads would take gigabytes of the app's memory.
     private readonly FileStream _trace;
     private readonly TraceCopy _copy;
-    // The profiler's own threads of this recording: the readers of the OS samplers, which started before, and of the events.
-    private readonly IReadOnlyList<ProfilerThread> _ownThreads;
+    private readonly ProfilerThreadWatch _ownThreads;
     private readonly LinuxSymbolizer _symbolizer;
 
     private AotWallRecording(RuntimeSession session, FileStream trace, LinuxSymbolizer symbolizer)
@@ -32,8 +31,13 @@ internal sealed class AotWallRecording
         _trace = trace;
         _session = session;
         _symbolizer = symbolizer;
-        _copy = new TraceCopy(session.EventStream, _trace);
-        _ownThreads = ProfilerThreads.Running;
+        _ownThreads = ProfilerThreads.Watch();
+        try { _copy = new TraceCopy(session.EventStream, _trace); }
+        catch
+        {
+            _ownThreads.Dispose();
+            throw;
+        }
     }
 
     public static AotWallRecording Start()
@@ -108,6 +112,7 @@ internal sealed class AotWallRecording
         _session.Dispose();
         _copy.WaitForEnd(TimeSpan.FromSeconds(2));
         _copy.Dispose();
+        _ownThreads.Dispose();
         _trace.Dispose();
     }
 
@@ -118,6 +123,7 @@ internal sealed class AotWallRecording
     public ProfileBuilder Convert(RecordingWindow window)
     {
         using var trace = _trace;
+        using var watch = _ownThreads;
         var stacks = new StackSet();
         var byThread = new Dictionary<int, List<(long Time, ulong[] Stack)>>();
         var reader = new NettraceReader { Window = window };
@@ -127,7 +133,7 @@ internal sealed class AotWallRecording
             if (e.Metadata.Provider != SampleProfilerProvider || e.Stack.IsEmpty) return;
             if (!reader.InWindow(e.Timestamp)) return;
             var tid = (int)e.ThreadId;
-            if (_ownThreads.Did(tid, e.Timestamp)) return;
+            if (_ownThreads.Threads.Did(tid, e.Timestamp)) return;
             if (!byThread.TryGetValue(tid, out var list)) byThread[tid] = list = [];
             // EventPipe walks at most 100 frames: mark a stack that long as cut.
             var cut = e.Stack.Length >= ProfileConverter.EventPipeMaxStack;

@@ -101,6 +101,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private volatile bool _stopping;
     private SampleSet _set;
     private ProfilerThread? _readerThread;
+    private readonly ProfilerThreadWatch _ownThreads = ProfilerThreads.Watch();
     private readonly ulong[] _stackScratch = new ulong[1024];
     private static readonly int ProcessId = Environment.ProcessId;
     // inherit_thread until the kernel refuses it (before 5.13); then the records of child processes are left out by their pid.
@@ -223,6 +224,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         {
             _startError = e;
             ProfilerThreads.Remove(_readerThread);
+            _ownThreads.Dispose();
             CloseAll();
             _started.Set();
             return;
@@ -265,6 +267,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         finally
         {
             CloseAll();
+            _ownThreads.Dispose();
             ProfilerThreads.Remove(_readerThread);
         }
     }
@@ -603,7 +606,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         }
         // A sampler that starts later makes its reader thread while this one samples, as the runtime's session does, and
         // the new thread inherits the events: its work is the profiler's, not the app's.
-        if (pidOffset >= 0 && record.Length >= pidOffset + 8 && ProfilerThreads.Contains(MemoryMarshal.Read<int>(record[(pidOffset + 4)..]))) return;
+        if (pidOffset >= 0 && record.Length >= pidOffset + 8 && IsOwn(MemoryMarshal.Read<int>(record[(pidOffset + 4)..]), (long)time)) return;
         // A record outside the window counts nowhere, by its own time and not by when it is read here. (The switches are
         // read all the same: a thread may be off the CPU across the start or the end.)
         switch (type)
@@ -636,6 +639,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// When the record was written. Samples have it in their body, a throttle record starts with it; every other one ends
     /// with the sample_id (FlagSampleIdAll: u32 pid, tid; u64 time).
     /// </summary>
+    // Also a thread that ended before its last records were read.
+    private bool IsOwn(int tid, long time) => ProfilerThreads.Contains(tid) || _ownThreads.Threads.Did(tid, time);
+
     private static ulong RecordTime(uint type, ReadOnlySpan<byte> record)
     {
         var at = type switch { PERF_RECORD_SAMPLE => 16, PERF_RECORD_THROTTLE => 0, _ => record.Length - 8 };
