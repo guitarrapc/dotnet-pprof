@@ -130,7 +130,7 @@ public static class PprofEndpoints
             if (profile is not null)
             {
                 if (profile.Quality is { Level: QualityLevel.Degraded } quality)
-                    log?.LogWarning("dotnet-pprof: the {Kind} profile is degraded: {Issues}", kind,
+                    log?.LogWarning("dotnet-pprof: the {Kind} profile has limits: {Issues}", kind,
                         string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message)));
                 if (!response.HasStarted)
                 {

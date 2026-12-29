@@ -157,7 +157,7 @@ for way in exit-blocked-pool dispose-blocked-pool; do
   # The exit waits for the messages: both profiles that end without a rundown are reported, to the end of the line.
   if [ "$way" = exit-blocked-pool ]; then
     for k in allocs mutex; do
-      grep -q "the $k profile .* is degraded: .*some methods unnamed" "$work/signal.log" || { cat "$work/signal.log"; fail "$way: the $k profile is not reported"; }
+      grep -q "the $k profile .* is written, with limits: .*some methods unnamed" "$work/signal.log" || { cat "$work/signal.log"; fail "$way: the $k profile is not reported"; }
     done
   fi
 done
@@ -358,7 +358,7 @@ if [ "$(uname -s)" = Linux ]; then
       "$work/noperf_exec" dotnet "$work/check-jit/ProfileCheck.dll" "$work/check-noperf" --cpu-only --no-block >/dev/null
       go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "cpu from the .NET runtime's SampleProfiler, because" \
         || fail "jit cpu without perf_event: no fallback note: $(go tool pprof -comments "$work/check-noperf/cpu.pb.gz")"
-      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "The share of a function is APPROXIMATE" \
+      go tool pprof -comments "$work/check-noperf/cpu.pb.gz" | grep -q "How to read this cpu profile: trust the total" \
         || fail "jit cpu without perf_event: nothing says what the runtime's sampler cannot place"
       echo "ok: without perf_event the jit cpu profile falls back and says so"
       # Its amounts are the CPU time that the OS counted for each thread, as with the OS sampler.

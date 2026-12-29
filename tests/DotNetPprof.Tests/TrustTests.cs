@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.CompilerServices;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
@@ -59,6 +60,52 @@ public sealed class KnownWorkloadTests : IDisposable
             Assert.InRange(o.Quality!.Duration, workload, workload + TimeSpan.FromMilliseconds(50));
             Assert.Equal(o.Quality.Duration.TotalMilliseconds, Read(o.Path).DurationNanos / 1e6, 0.01);
         });
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double SpinFirst(int milliseconds) => Spin(milliseconds);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double SpinSecond(int milliseconds) => Spin(milliseconds);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double Asleep(int milliseconds)
+    {
+        var clock = Stopwatch.StartNew();
+        Thread.Sleep(milliseconds);
+        return clock.Elapsed.TotalMilliseconds;
+    }
+
+    private static double Spin(int milliseconds)
+    {
+        var clock = Stopwatch.StartNew();
+        var x = 1.0;
+        while (clock.ElapsedMilliseconds < milliseconds)
+            for (var i = 0; i < 10_000; i++) x = Math.Sqrt(x + i);
+        return x > 0 ? clock.Elapsed.TotalMilliseconds : 0;
+    }
+
+    /// <summary>What the runtime's sampler says is right in its wall profile: waits, and functions that run for long.</summary>
+    [Fact]
+    public void WallOfTheRuntimeSamplerHasWaitsAndLongFunctionsAtTheirTime()
+    {
+        double first = 0, second = 0, asleep = 0;
+        PerfEventSource.TestMmapErrno = 1; // no OS sampler (Linux): elsewhere the wall profile is the runtime's anyway
+        try
+        {
+            using var session = Pprof.Start(new PprofOptions { Wall = At("wall") });
+            var runs = Run(() => { first = SpinFirst(400); second = SpinSecond(800); });
+            var sleeps = Run(() => asleep = Asleep(1000));
+            runs.Join();
+            sleeps.Join();
+        }
+        finally { PerfEventSource.TestMmapErrno = null; }
+
+        var p = Read(At("wall"));
+        double Of(string method) => WaitsIn(p, "." + method).Sum(s => s.Value[^1]) / 1e6;
+        var got = $"first {Of(nameof(SpinFirst)):0} of {first:0} ms, second {Of(nameof(SpinSecond)):0} of {second:0}, asleep {Of(nameof(Asleep)):0} of {asleep:0}";
+        TestContext.Current.SendDiagnosticMessage(got);
+        Assert.True(Of(nameof(SpinFirst)) / first is > 0.75 and < 1.3 && Of(nameof(SpinSecond)) / second is > 0.75 and < 1.3 && Of(nameof(Asleep)) / asleep is > 0.75 and < 1.3, got);
     }
 
     private Profile Mutex(Action<PprofSession> workload, out RecordingQuality quality)
