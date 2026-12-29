@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using DotNetPprof.Native.Sampling.Linux;
 
 namespace DotNetPprof.EventPipe;
@@ -16,15 +17,16 @@ internal sealed class TraceCopy : IDisposable
 {
     private readonly Stream _file;
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private int _threadId;
+    private ProfilerThread? _thread;
 
     public TraceCopy(Stream events, Stream file)
     {
         _file = file;
         using var started = new ManualResetEventSlim();
+        var before = Stopwatch.GetTimestamp();
         var thread = new Thread(() =>
         {
-            _threadId = ProfilerThreads.AddCurrent();
+            _thread = ProfilerThreads.AddCurrent(before);
             started.Set();
             try
             {
@@ -32,6 +34,7 @@ internal sealed class TraceCopy : IDisposable
                 _completion.SetResult();
             }
             catch (Exception e) { _completion.SetException(e); }
+            finally { _thread.Ended(); }
         }) { IsBackground = true, Name = "dotnet-pprof event reader" };
         thread.UnsafeStart();
         // The samplers of the recording may run already: the thread is known as the profiler's before the recording begins.
@@ -55,7 +58,7 @@ internal sealed class TraceCopy : IDisposable
     /// The recording is over, and its OS samplers have stopped. Not at the end of the thread: at a process exit the
     /// stream ends while they still run, and they read the thread's last records later.
     /// </summary>
-    public void Dispose() => ProfilerThreads.Remove(_threadId);
+    public void Dispose() => ProfilerThreads.Remove(_thread);
 
     private void Copy(Stream events)
     {

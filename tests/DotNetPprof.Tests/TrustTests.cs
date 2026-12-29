@@ -189,6 +189,35 @@ public sealed class KnownWorkloadTests : IDisposable
         Assert.True(Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.LockWaitsWithoutEnd).Degrades);
     }
 
+    /// <summary>
+    /// Windows soon gives the id of a thread that ended to a new one: here the thread that stops the recording gets the id
+    /// of the thread that waited. The wait was the app's all the same.
+    /// </summary>
+    [Fact]
+    public void ThreadThatEndedKeepsItsEventsWhenTheProfilerGetsItsId()
+    {
+        var gate = new Lock();
+        gate.Enter();
+        Profile p;
+        ProfilerThread? later = null;
+        try
+        {
+            p = Mutex(_ =>
+            {
+                var id = 0;
+                Run(() => { id = ProfilerThreads.CurrentId(); GiveUp(gate); }).Join();
+                Assert.NotEqual(0, id);
+                later = ProfilerThreads.Add(id, Stopwatch.GetTimestamp());
+            }, out var _);
+        }
+        finally
+        {
+            gate.Exit();
+            ProfilerThreads.Remove(later);
+        }
+        Assert.Single(WaitsIn(p, nameof(GiveUp)));
+    }
+
     private static void GiveUp(Lock gate) => Assert.False(gate.TryEnter(50));
 
     [Fact]

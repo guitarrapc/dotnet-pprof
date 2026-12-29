@@ -100,7 +100,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private Thread? _reader;
     private volatile bool _stopping;
     private SampleSet _set;
-    private int _readerTid;
+    private ProfilerThread? _readerThread;
     private readonly ulong[] _stackScratch = new ulong[1024];
     private static readonly int ProcessId = Environment.ProcessId;
     // inherit_thread until the kernel refuses it (before 5.13); then the records of child processes are left out by their pid.
@@ -212,7 +212,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private void ReaderLoop()
     {
-        _readerTid = ProfilerThreads.AddCurrent();
+        _readerThread = ProfilerThreads.AddCurrent();
         try
         {
             // The first scan runs here, so the reader can leave its own thread out and so a refusal
@@ -222,7 +222,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         catch (Exception e)
         {
             _startError = e;
-            ProfilerThreads.Remove(_readerTid);
+            ProfilerThreads.Remove(_readerThread);
             CloseAll();
             _started.Set();
             return;
@@ -265,7 +265,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         finally
         {
             CloseAll();
-            ProfilerThreads.Remove(_readerTid);
+            ProfilerThreads.Remove(_readerThread);
         }
     }
 

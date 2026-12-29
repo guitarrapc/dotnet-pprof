@@ -159,7 +159,7 @@ public sealed class OutputInvariantTests : IDisposable
         EventPipeRecording.ConvertHook = (kind, log, lines, window) =>
         {
             all = Text(ProfileConverter.Convert(kind, log, lines, window));
-            withoutOwn = Text(ProfileConverter.Convert(kind, log, lines, window, ProfilerThreads.Ids));
+            withoutOwn = Text(ProfileConverter.Convert(kind, log, lines, window, [.. ProfilerThreads.Running]));
             return new ProfileBuilder();
         };
         // A reader that waits for the whole recording, as one of a quiet app does.
