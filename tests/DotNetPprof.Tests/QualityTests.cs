@@ -157,44 +157,6 @@ public sealed class QualityTests : IDisposable
     }
 
     [Fact]
-    public void BenchmarkListSaysThatItsWallProfilesAreApproximate()
-    {
-        var diagnoser = new BenchmarkDotNet.PprofDiagnoser([ProfileKind.Wall]);
-        foreach (var benchmark in new[] { "Bench.A", "Bench.B" })
-        {
-            PerfEventSource.TestMmapErrno = 1; // the runtime's sampler, as for the process of a benchmark
-            try
-            {
-                var recording = ProfileRecording.Start([ProfileKind.Wall], Environment.ProcessId);
-                recording.Benchmark = true; // as the diagnoser starts it
-                Spin(TimeSpan.FromMilliseconds(100));
-                var (profiles, errors) = recording.StopPartial(Stopwatch.GetTimestamp());
-                diagnoser.Save(benchmark, _dir, benchmark, profiles, errors);
-            }
-            finally { PerfEventSource.TestMmapErrno = null; }
-        }
-        var log = new global::BenchmarkDotNet.Loggers.AccumulationLogger();
-        diagnoser.DisplayResults(log);
-        var text = log.GetLog();
-
-        Assert.DoesNotContain("[ok", text);
-        Assert.Matches(@"Bench\.A: wall \[DEGRADED \(.*RuntimeSampler.*\), runtime, ", text);
-        Assert.Matches(@"Bench\.B: wall \[DEGRADED \(.*RuntimeSampler.*\), runtime, ", text);
-        // The reason once for both, not once per benchmark.
-        var reason = Assert.Single(diagnoser.DegradedLines());
-        Assert.StartsWith("2 profiles are degraded (marked above): ", reason);
-        Assert.Contains("APPROXIMATE wall for a benchmark: ", reason);
-        Assert.Contains(reason, text);
-    }
-
-    [Fact]
-    public void ABenchmarkHasNoCpuProfile()
-    {
-        var e = Assert.Throws<ArgumentException>(() => new BenchmarkDotNet.PprofDiagnoser([ProfileKind.Allocs, ProfileKind.Cpu]));
-        Assert.Contains("Pprof.Start", e.Message); // what to do instead
-    }
-
-    [Fact]
     public void FallbackToTheRuntimeSamplerIsDegraded()
     {
         Assert.SkipUnless(OsSamplerWorks(), "perf_event_open is refused here");
@@ -493,25 +455,10 @@ public sealed class QualityTests : IDisposable
     public void HandBuiltProfileHasNoQuality() => Assert.Null(new Proto.ProfileBuilder().Quality);
 }
 
-/// <summary>The one-line summary BenchmarkDotNet's diagnoser prints next to each profile.</summary>
-public sealed class QualitySummaryTests
+/// <summary>What the header of the HTTP endpoints says.</summary>
+public sealed class QualityHeaderTests
 {
-    [Fact]
-    public void OkRuntimeProfile()
-    {
-        var q = new RecordingQuality(ProfileSource.Runtime) { Samples = 1937, Duration = TimeSpan.FromMilliseconds(2381) };
-        q.Add(new QualityIssue(QualityIssueKind.StacksTruncated, "cut", degrades: false));
-        Assert.Equal("ok, note StacksTruncated, runtime, 1937 samples, 2.4 s", q.Summary());
-    }
-
-    [Fact]
-    public void OkProfileWithNothingToSay()
-    {
-        var q = new RecordingQuality(ProfileSource.Os) { Samples = 1937, Duration = TimeSpan.FromMilliseconds(2381) };
-        Assert.Equal("ok, os, 1937 samples, 2.4 s", q.Summary());
-    }
-
-    // What the header of the HTTP endpoints says: an "ok" names what it does not cover.
+    // An "ok" names what it does not cover.
     [Fact]
     public void HeaderNamesTheNotesOfAnOkProfile()
     {
@@ -520,16 +467,5 @@ public sealed class QualitySummaryTests
         Assert.Equal("ok; notes=RuntimeSampler; source=runtime", PprofEndpoints.QualityHeaderValue(q));
         q.Add(new QualityIssue(QualityIssueKind.RuntimeSampler, "more", degrades: true));
         Assert.Equal("degraded; issues=RuntimeSampler; source=runtime", PprofEndpoints.QualityHeaderValue(q));
-    }
-
-    [Fact]
-    public void DegradedOsProfileNamesItsIssuesAndLoss()
-    {
-        var q = new RecordingQuality(ProfileSource.Os) { Samples = 500, Duration = TimeSpan.FromSeconds(1), LossRatio = 0.004 };
-        q.Add(new QualityIssue(QualityIssueKind.RecordsLost, "lost", degrades: true));
-        q.Add(new QualityIssue(QualityIssueKind.ThreadsNotSampled, "thread 1", degrades: true));
-        q.Add(new QualityIssue(QualityIssueKind.ThreadsNotSampled, "thread 2", degrades: true));
-        q.Add(new QualityIssue(QualityIssueKind.BufferReduced, "smaller", degrades: false));
-        Assert.Equal("DEGRADED (RecordsLost, ThreadsNotSampled), os, 500 samples, 1.0 s, 0.4 % lost", q.Summary());
     }
 }

@@ -54,13 +54,11 @@ internal sealed class NativeRecording
             if (!cpu) throw new ProfilerUnavailableException("the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
             if (CpuUnavailable is { } reason) throw new ProfilerUnavailableException(reason + ".");
             ClrCodeMap.Acquire();
-            NativeCode.Retain();
             var macJitCode = new JitCodeHistory(ClrCodeMap.JitDumpPath);
             return new NativeRecording(new MacSymbolizer(ClrCodeMap.JitDumpPath, jitCode: macJitCode), macJitCode);
         }
         var jit = RuntimeFeature.IsDynamicCodeSupported;
         if (jit) ClrCodeMap.Acquire(); // names of managed code; throws when they cannot be had
-        NativeCode.Retain();
         var jitCode = jit ? new JitCodeHistory(ClrCodeMap.JitDumpPath) : null;
         return new NativeRecording(new LinuxSymbolizer(jitDumpPath: jit ? ClrCodeMap.JitDumpPath : null, jitCode: jitCode), jitCode);
     }
@@ -220,6 +218,5 @@ internal sealed class NativeRecording
         _switches?.Dispose();
         _jitCode?.Dispose();
         if (_codeMap) ClrCodeMap.Release();
-        NativeCode.Release();
     }
 }

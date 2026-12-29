@@ -5,8 +5,8 @@ using DotNetPprof.Native.Sampling.MacOS;
 namespace DotNetPprof.Native.Symbols;
 
 /// <summary>
-/// Resolves addresses of this process on macOS: generated code by its names (<see cref="GeneratedCode"/>: registered
-/// blocks, the runtime's jitdump), anything else by the image it is in, such as <c>[libcoreclr.dylib]</c>.
+/// Resolves addresses of this process on macOS: generated code by its names (<see cref="GeneratedCode"/>: the
+/// runtime's jitdump, the perf map), anything else by the image it is in, such as <c>[libcoreclr.dylib]</c>.
 /// </summary>
 internal sealed class MacSymbolizer : ISymbolizer
 {
@@ -24,7 +24,7 @@ internal sealed class MacSymbolizer : ISymbolizer
     // one that was have no name.
     public void Snapshot() { }
 
-    public ResolvedFrame Resolve(ulong address, bool returnAddress, long epoch = CodeEpoch.Latest)
+    public ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = JitCodeHistory.LatestEpoch)
     {
         if (SampleSet.MarkerName(address) is { } marker) return new ResolvedFrame(null, marker, marker);
         var lookup = returnAddress && address > 0 ? address - 1 : address;
@@ -61,5 +61,5 @@ internal sealed class MacSymbolizer : ISymbolizer
         return 1;
     }
 
-    public ulong? CallTarget(ulong returnAddress, long epoch = CodeEpoch.Latest) => _generated.CallTarget(returnAddress, epoch);
+    public ulong? CallTarget(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch) => _generated.CallTarget(returnAddress, epoch);
 }

@@ -256,7 +256,7 @@ The total can be more than 100% of the duration: several threads wait at the sam
 
 On Linux you can also profile a .NET app with `perf`. dotnet-pprof answers the common questions from inside the app, with the same API under JIT and NativeAOT. This includes apps that generate native code at run time, for example a dynamic recompiler that writes blocks into memfd:
 
-- **Generated code** in memfd and anonymous memory is recorded. `NativeCode.Register` (or `/tmp/perf-<pid>.map`) names the blocks; unnamed code keeps its address and the name of its mapping. See [Names for generated code](native.md#names-for-generated-code).
+- **Generated code** in memfd and anonymous memory is recorded. `/tmp/perf-<pid>.map` names the blocks, when the app writes it; unnamed code keeps its address and the name of its mapping. See [Names for generated code](native.md#names-for-generated-code).
 - **NativeAOT**: the profile is of the AOT build itself, with C#-like names from the ELF symbols and lines from DWARF.
 - **Instructions**: `-addresses` keeps each instruction. `-disasm` works for code that is in a file (NativeAOT, native libraries). See [Instruction level](native.md#instruction-level).
 - **Allocations**: under JIT, an allocs profile shows where the C# side allocates (for example the code emitter). `-diff_base` compares two runs.
@@ -277,7 +277,7 @@ Use `perf` for what dotnet-pprof does not try to reproduce:
 | `pprof.StartCPUProfile(f); defer pprof.StopCPUProfile()` | `using var _ = Pprof.StartCpuProfile("cpu.pb.gz");` |
 | `github.com/pkg/profile` | `using var _ = Pprof.Start(new() { Cpu = ..., Allocs = ..., Mutex = ... });` |
 | `import _ "net/http/pprof"` | `app.MapPprof();` |
-| `go test -bench . -memprofile mem.out` | `[PprofDiagnoser]` on a BenchmarkDotNet class (no cpu profile, see [reference.md](reference.md)) |
+| `go test -bench . -memprofile mem.out` | no counterpart: run the code in a loop in a console app, between `Pprof.Start` and the end of the `using` |
 | `go tool pprof http://host/debug/pprof/profile?seconds=30` | the same |
 | `go tool pprof -http=: cpu.out` | the same |
 | `go tool pprof -diff_base old.pb.gz new.pb.gz` | the same |

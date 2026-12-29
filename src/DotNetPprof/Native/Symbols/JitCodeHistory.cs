@@ -5,26 +5,17 @@ using Microsoft.Win32.SafeHandles;
 namespace DotNetPprof.Native.Symbols;
 
 /// <summary>
-/// Which generated code was at an address when a sample was taken. The low half is the epoch of the registered blocks
-/// (<see cref="NativeCode"/>), the high half that of the JIT code (<see cref="JitCodeHistory"/>).
-/// </summary>
-internal static class CodeEpoch
-{
-    public const long Latest = (long)NativeCode.LatestEpoch << 32 | NativeCode.LatestEpoch;
-    public static long Of(int registered, int jit) => (long)jit << 32 | (uint)registered;
-    public static int Registered(long epoch) => (int)epoch;
-    public static int Jit(long epoch) => (int)(epoch >> 32);
-}
-
-/// <summary>
 /// Follows the runtime's jitdump while a profile records, to tell the methods apart that had the same memory one after
 /// the other: the runtime frees the code of a collected <c>DynamicMethod</c> or an unloaded assembly, and puts other
 /// methods there. The dump has the time of each method (the clock of <see cref="Stopwatch"/>), and it is written before
-/// the method runs. Each method that takes memory of an earlier one starts an epoch, as in <see cref="NativeCode"/>.
+/// the method runs. Each method that takes memory of an earlier one starts an epoch: a sample takes the names of the epoch it was taken in.
 /// Used by the readers of the samplers and by the conversion.
 /// </summary>
 internal sealed class JitCodeHistory : IDisposable
 {
+    /// <summary>The epoch of a sample whose time is not known: the methods that are there at the end.</summary>
+    public const int LatestEpoch = int.MaxValue - 1;
+
     private const int PageShift = 12;
     private const int RecordHeader = 56; // up to the name, see JitDump
 
@@ -198,7 +189,7 @@ internal sealed class JitCodeHistory : IDisposable
         lock (_gate)
         {
             if (_reused.Count == 0) return 0;
-            var now = NativeCode.EpochAt(_epochStarts, time);
+            var now = EpochAt(_epochStarts, time);
             var last = 0;
             foreach (var frame in stack)
             {
@@ -217,6 +208,15 @@ internal sealed class JitCodeHistory : IDisposable
                 return i >= 0 ? epochs[i] : 0;
             }
         }
+    }
+
+    /// <summary>The epoch at a time (Stopwatch timestamp): how many epoch starts are at or before it.</summary>
+    internal static int EpochAt(List<long> starts, long time)
+    {
+        if (starts.Count == 0 || time < starts[0]) return 0;
+        if (time >= starts[^1]) return starts.Count;
+        var i = starts.BinarySearch(time);
+        return i >= 0 ? i + 1 : ~i;
     }
 
     /// <summary>

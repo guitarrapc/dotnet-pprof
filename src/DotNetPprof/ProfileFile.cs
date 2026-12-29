@@ -3,8 +3,7 @@ using DotNetPprof.Proto;
 namespace DotNetPprof;
 
 /// <summary>
-/// Puts a profile at its path, for every entry point that writes files (<see cref="PprofSession"/>, the
-/// BenchmarkDotNet diagnoser): the path holds either the whole new profile or no file, never a cut one or one of
+/// Puts a profile at its path, for <see cref="PprofSession"/>: the path holds either the whole new profile or no file, never a cut one or one of
 /// an earlier recording.
 /// </summary>
 internal static class ProfileFile

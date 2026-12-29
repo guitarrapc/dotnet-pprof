@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Symbols;
@@ -64,7 +65,7 @@ public sealed class JitCodeHistoryTests : IDisposable
         history.Update();
 
         string? NameAt(ulong address, long time) =>
-            generated.TryResolve(address, CodeEpoch.Of(0, history.EpochOf(time, [address])), null, out var f) ? f.Function : null;
+            generated.TryResolve(address, history.EpochOf(time, [address]), null, out var f) ? f.Function : null;
         Assert.Equal("first", NameAt(0x10000, 100)); // "before" was replaced before the recording
         Assert.Equal("first", NameAt(0x10030, 199));
         Assert.Equal("second", NameAt(0x10030, 200));
@@ -75,7 +76,7 @@ public sealed class JitCodeHistoryTests : IDisposable
 
         // Only a method whose own memory was reused counts as reused (it has no line numbers).
         bool Reused(ulong address, long time) =>
-            generated.TryResolve(address, CodeEpoch.Of(0, history.EpochOf(time, [address])), null, out var f) && f.Reused;
+            generated.TryResolve(address, history.EpochOf(time, [address]), null, out var f) && f.Reused;
         Assert.Equal("neighbour", NameAt(0x59800, 400));
         Assert.False(Reused(0x59800, 400));
         Assert.True(Reused(0x10000, 350));
@@ -84,6 +85,38 @@ public sealed class JitCodeHistoryTests : IDisposable
         Assert.Equal(0, history.EpochOf(400, [0x90000, 0x90010]));
         Assert.Equal(2, history.EpochOf(400, [0x90000, 0x10010]));
         Assert.Equal(1, history.EpochOf(250, [0x90000, 0x10010 | SampleSet.LinkRegisterTag]));
+    }
+
+    [Fact]
+    public unsafe void CallsInReplacedCodeSayNothingAboutOlderStacks()
+    {
+        Assert.SkipUnless(RuntimeInformation.ProcessArchitecture == Architecture.X64, "the test code is x86-64");
+        var code = SharedStateInvariantTests.Executable(1);
+        var call = (byte*)code + 0x10; // call +0x200, in the code that comes later
+        call[0] = 0xE8;
+        *(int*)(call + 1) = 0x200 - 0x15;
+        Header();
+        Append(Record(10, code + 0x200, 64, "callee"), Record(20, code, 64, "old"));
+        using var history = new JitCodeHistory(Dump);
+        Append(Record(200, code, 64, "new"));
+        history.Update();
+        var symbols = new LinuxSymbolizer(Path.Combine(_dir, "none"), Dump, history);
+        symbols.Snapshot();
+        symbols.Resolve(code, false);
+        Assert.Equal(code + 0x200, symbols.CallTarget(code + 0x15, history.EpochOf(200, [code])));
+        Assert.Null(symbols.CallTarget(code + 0x15, history.EpochOf(199, [code])));
+    }
+
+    [Fact]
+    public void EpochAtATime()
+    {
+        List<long> starts = [100, 200, 300];
+        Assert.Equal(0, JitCodeHistory.EpochAt(starts, 50));
+        Assert.Equal(1, JitCodeHistory.EpochAt(starts, 100));
+        Assert.Equal(1, JitCodeHistory.EpochAt(starts, 199));
+        Assert.Equal(2, JitCodeHistory.EpochAt(starts, 250));
+        Assert.Equal(3, JitCodeHistory.EpochAt(starts, 1000));
+        Assert.Equal(0, JitCodeHistory.EpochAt([], 1000));
     }
 
     private static Func<long, long> Compile(string name, OpCode step)

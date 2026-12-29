@@ -37,7 +37,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         public ulong Cpu;
         public ulong[] Stacks = [];   // of the samples that share Time, one after another
         public readonly int[] Ends = new int[GroupSamples];
-        public readonly long[] Epochs = new long[GroupSamples];
+        public readonly int[] Epochs = new int[GroupSamples];
         public int Count;             // of them
         public long Time;             // CPU time in the window that no sample has yet
         public bool Any;            // the profile has something of this thread
@@ -45,7 +45,6 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     }
 
     private readonly long _periodNanos;
-    private readonly List<long> _epochStarts = [];
 
     /// <summary>The methods that take memory of earlier ones.</summary>
     public JitCodeHistory? JitCode { get; init; }
@@ -161,7 +160,6 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             fixed (ulong* p = _buffer) bytes = dpp_sampler_read(_native, p, (uint)_buffer.Length * sizeof(ulong));
             if (bytes == 0) return;
             // After the records were taken: every reuse of code memory older than a sample is known then.
-            NativeCode.EpochStarts(_epochStarts);
             JitCode?.Update();
             for (var rest = _buffer.AsSpan(0, (int)(bytes / sizeof(ulong))); rest.Length > 0;)
             {
@@ -237,7 +235,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             length++;
         }
         if ((flags & Link) != 0) stack[length - 1] |= SampleSet.LinkRegisterTag;
-        thread.Epochs[thread.Count] = CodeEpoch.Of(NativeCode.EpochAt(_epochStarts, time), JitCode?.EpochOf(time, stack[..length]) ?? 0);
+        thread.Epochs[thread.Count] = JitCode?.EpochOf(time, stack[..length]) ?? 0;
         thread.Ends[thread.Count++] = from + length;
     }
 

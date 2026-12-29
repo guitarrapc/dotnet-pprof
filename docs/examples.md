@@ -352,7 +352,7 @@ Duration: 10.18s, Total samples = 544.09kB
 - At the end of the recording it runs a full blocking GC (`GC.Collect()`), like Go's `/debug/pprof/heap?gc=1`. That is a pause for the app.
 - Values are estimates from sampling: one random sample about every 100 KB allocated (GC AllocationSampled, scaled to unbiased estimates), followed through each GC by the GC's survival and movement events. A leak of a few objects that are allocated rarely may not be sampled; a steady leak is.
 - The profile also has `alloc_space` and `alloc_objects` (SAMPLE menu, or `-sample_index=alloc_space`): everything sampled in the window, alive or not.
-- In-process only: `Pprof.Start(new() { Heap = "heap.pb.gz" })` and `/debug/pprof/heap`. Not for BenchmarkDotNet.
+- In-process only: `Pprof.Start(new() { Heap = "heap.pb.gz" })` and `/debug/pprof/heap`.
 
 ## Source lines
 

@@ -1,11 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.CompilerServices;
-using BenchmarkDotNet.Attributes;
-using BenchmarkDotNet.Configs;
-using BenchmarkDotNet.Running;
-using BenchmarkDotNet.Validators;
-using DotNetPprof.BenchmarkDotNet;
 using DotNetPprof.EventPipe;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
@@ -235,124 +230,6 @@ public sealed class OutputInvariantTests : IDisposable
         Assert.Equal(Path.Combine(root, "a", "b", "new", "p"), OutputPath.Resolve(At("link", "new", "p")));
         Assert.Equal(At("loop", "p"), OutputPath.Resolve(At("loop", "p")));
     }
-
-    public sealed class Named(string content)
-    {
-        public string Content => content;
-        public override string ToString() => "same text";
-    }
-
-    public class LongParameters
-    {
-        public static IEnumerable<string> Texts => [new string('x', 30) + "A" + new string('x', 30), new string('x', 30) + "B" + new string('x', 30)];
-        [ParamsSource(nameof(Texts))] public string? Text;
-        [Benchmark] public int Length() => Text!.Length;
-    }
-
-    public class ObjectParameters
-    {
-        public static IEnumerable<int[]> Arrays => [[1, 2], [1, 3]];
-        public static IEnumerable<Named> Objects => [new("a"), new("b")];
-        [Benchmark, ArgumentsSource(nameof(Arrays))] public int Sum(int[] a) => a.Length;
-        [Benchmark, ArgumentsSource(nameof(Objects))] public int Read(Named o) => o.Content.Length;
-    }
-
-    [Theory]
-    [InlineData(typeof(LongParameters), 2)]
-    [InlineData(typeof(ObjectParameters), 4)]
-    public void EveryBenchmarkHasAFileOfItsOwn(Type type, int count)
-    {
-        string[] Names()
-        {
-            // BenchmarkDotNet makes the cases anew for each run.
-            var run = BenchmarkConverter.TypeToBenchmarks(type, ManualConfig.CreateEmpty());
-            var diagnoser = new PprofDiagnoser([ProfileKind.Allocs]);
-            Assert.Empty(diagnoser.Validate(new ValidationParameters(run.BenchmarksCases, run.Config)));
-            return [.. run.BenchmarksCases.Select(diagnoser.FileName)];
-        }
-        var names = Names();
-        Assert.Equal(count, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
-        Assert.All(names, n => Assert.Matches("-[0-9a-f]{8}$", n));
-        Assert.Equal(names, Names()); // for -diff_base
-    }
-
-    public sealed class Throwing : IFormattable
-    {
-        public string ToString(string? format, IFormatProvider? provider) => throw new InvalidOperationException("no text (test)");
-        public override string ToString() => "throwing";
-    }
-
-    public class ThrowingParameters
-    {
-        public static IEnumerable<Throwing> Values => [new(), new()];
-        [Benchmark, ArgumentsSource(nameof(Values))] public int Read(Throwing t) => t.GetHashCode();
-    }
-
-    public static class First
-    {
-        public class Same { [Benchmark] public int Run() => 1; }
-    }
-
-    public static class Second
-    {
-        public class Same { [Benchmark] public int Run() => 2; }
-        public class Alone { [Benchmark] public int Run() => 3; }
-    }
-
-    public class Generic<T> { [Benchmark] public int Run() => 4; }
-
-    // As in a process of its own (a filter): no other benchmark ran.
-    private static string[] AloneNames(Type type)
-    {
-        var run = BenchmarkConverter.TypeToBenchmarks(type, ManualConfig.CreateEmpty());
-        return BenchmarkFileNames.Assign([.. run.BenchmarksCases.Select(PprofDiagnoser.NameCase)], []);
-    }
-
-    [Fact]
-    public void ParameterWithoutTextDoesNotEndTheRun() => Assert.Equal(2, AloneNames(typeof(ThrowingParameters)).Distinct().Count());
-
-    [Fact]
-    public void NamesDoNotDependOnWhatElseRuns()
-    {
-        Assert.Equal(["Alone.Run"], AloneNames(typeof(Second.Alone)));
-        // Written out: another name would lose the files of the runs before it (-diff_base).
-        Assert.Equal(["Same.Run-d9519e66"], AloneNames(typeof(First.Same)));
-        Assert.Equal(["Same.Run-61afc6d2"], AloneNames(typeof(Second.Same)));
-        Assert.NotEqual(AloneNames(typeof(Generic<int>)), AloneNames(typeof(Generic<string>)));
-    }
-
-    [Theory]
-    [InlineData("x", 1)]
-    [InlineData("\u3042", 3)]
-    [InlineData("\U0001F600", 4)]
-    [InlineData("\ud800", 3)] // half a character
-    public void LongNameStaysAFileName(string character, int size)
-    {
-        string Name(string end) => BenchmarkFileNames.Assign([new("B.Run-" + string.Concat(Enumerable.Repeat(character, 300)) + end, "Job", end)], [])[0];
-        Assert.NotEqual(Name("a"), Name("b"));
-        Assert.Equal(Name("a"), Name("a"));
-        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(Name("a")), 209 - size, 209);
-        var path = At(Name("a") + ".allocs.pb.gz");
-        var (error, _) = ProfileFile.Write(new ProfileBuilder().AddSampleType("samples", "count"), path);
-        Assert.Null(error);
-    }
-
-    [Fact]
-    public void NamesStayApartWhateverTheIdentitiesAre()
-    {
-        BenchmarkFileNames.Case Case(string identity, string name = "B.Run", bool ambiguous = false) => new(name, "Job", identity, ambiguous);
-        // The same identity twice, and a benchmark whose own name is the hashed name of another.
-        var hashed = BenchmarkFileNames.Assign([Case("x"), Case("y")], [])[0];
-        BenchmarkFileNames.Case[] cases = [Case("other", hashed), Case("x"), Case("x"), Case("y")];
-        var names = BenchmarkFileNames.Assign(cases, []);
-        Assert.Equal(4, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
-        Assert.Equal(names, BenchmarkFileNames.Assign(cases, []));
-        // Ambiguous names, each alone in its process (a filter), in one artifacts folder.
-        Assert.NotEqual(BenchmarkFileNames.Assign([Case("x", ambiguous: true)], []), BenchmarkFileNames.Assign([Case("y", ambiguous: true)], []));
-        // The two forms of one accented letter are one name on macOS.
-        Assert.NotEqual(names[0], BenchmarkFileNames.Assign([Case("1", "B.\u00e9"), Case("2", "B.e\u0301")], [])[1]);
-        Assert.All(BenchmarkFileNames.Assign([Case("1", "B.\u00e9"), Case("2", "B.e\u0301")], []), n => Assert.Matches("-[0-9a-f]{8}$", n));
-    }
 }
 
 /// <summary>What happens outside the recording changes neither the values nor what the profile says about its quality.</summary>
@@ -490,15 +367,17 @@ public sealed class WindowInvariantTests : IDisposable
     }
 }
 
-/// <summary>Process-wide state (the registered code, the managed heap): one test at a time, apart from the others.</summary>
-[Collection(nameof(NativeCodeState))]
+[CollectionDefinition(nameof(SharedState), DisableParallelization = true)]
+public class SharedState;
+
+/// <summary>Process-wide state (the managed heap): one test at a time, apart from the others.</summary>
+[Collection(nameof(SharedState))]
 public sealed unsafe class SharedStateInvariantTests : IDisposable
 {
     private readonly string _dir = Directory.CreateTempSubdirectory("dotnet-pprof-shared-").FullName;
 
     public void Dispose()
     {
-        NativeCode.Clear();
         Directory.Delete(_dir, recursive: true);
     }
 
@@ -530,7 +409,7 @@ public sealed unsafe class SharedStateInvariantTests : IDisposable
     private const int Page = 4096;
 
     /// <summary>Executable memory of <paramref name="pages"/> pages, each filled with its own byte.</summary>
-    private static ulong Executable(int pages)
+    internal static ulong Executable(int pages)
     {
         Assert.SkipUnless(OperatingSystem.IsLinux(), "reads memory with process_vm_readv (Linux)");
         Assert.SkipWhen(LinuxInterop.ReadMemoryErrno != 0, "process_vm_readv is refused here");
@@ -539,29 +418,5 @@ public sealed unsafe class SharedStateInvariantTests : IDisposable
         Assert.SkipWhen(memory == (byte*)-1, "writable and executable memory is refused here");
         for (var i = 0; i < pages; i++) new Span<byte>(memory + i * Page, Page).Fill((byte)(0x50 + i));
         return (ulong)memory;
-    }
-
-    [Fact]
-    public void CallsInReplacedCodeSayNothingAboutOlderStacks()
-    {
-        Assert.SkipUnless(System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64, "the test code is x86-64");
-        var code = Executable(1);
-        NativeCode.Clear();
-        NativeCode.Retain();
-        try
-        {
-            NativeCode.Register((nint)(code + 0x200), 64, "callee");
-            NativeCode.Register((nint)code, 64, "old");
-            var call = (byte*)code + 0x10; // call +0x200, in the code that comes later
-            call[0] = 0xE8;
-            *(int*)(call + 1) = 0x200 - 0x15;
-            NativeCode.Register((nint)code, 64, "new");
-            var symbols = new LinuxSymbolizer(perfMapPath: "/nonexistent/perf.map");
-            symbols.Snapshot();
-            symbols.Resolve(code, false);
-            Assert.Equal(code + 0x200, symbols.CallTarget(code + 0x15, 1));
-            Assert.Null(symbols.CallTarget(code + 0x15, 0));
-        }
-        finally { NativeCode.Release(); }
     }
 }

@@ -34,7 +34,7 @@ public enum QualityIssueKind
     SamplerFallback,
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
-    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows; the wall profile on macOS and of a BenchmarkDotNet benchmark).
+    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows; the wall profile on macOS).
     /// It can give the time of code that runs for a few milliseconds or less at a time to other code. A cpu profile is
     /// always degraded for it: its total and the time of each thread are the OS's CPU time (where the message does not
     /// say otherwise), but its functions can be in the wrong order, the top one included.
@@ -142,9 +142,6 @@ internal static class RuntimeSamplerNote
     private const string Wall =
         "wall: sampled by the .NET runtime's SampleProfiler. " + ShortCode;
 
-    private const string Benchmark =
-        "APPROXIMATE wall for a benchmark: its functions are short, and that is what the .NET runtime's SampleProfiler places badly. " + ShortCode;
-
     /// <summary>A cpu profile whose amounts are the OS's CPU time. Its functions can still be in the wrong order, so it is degraded.</summary>
     public static void AddCorrected(Proto.ProfileBuilder profile) =>
         profile.AddIssue(QualityIssueKind.RuntimeSampler, Corrected + ShortCode + Advice, degrades: true);
@@ -182,12 +179,6 @@ internal static class RuntimeSamplerNote
 
     public static void AddWall(Proto.ProfileBuilder profile) =>
         profile.AddIssue(QualityIssueKind.RuntimeSampler, Wall + Advice, degrades: false);
-
-    /// <summary>The wall profile of a benchmark: degraded, because a benchmark is made of short functions.</summary>
-    public static void AddBenchmark(Proto.ProfileBuilder profile)
-    {
-        profile.AddIssue(QualityIssueKind.RuntimeSampler, Benchmark + "Time a hot spot in a benchmark of its own before acting on it", degrades: true);
-    }
 }
 
 /// <summary>One thing about how a profile was recorded that its reader should know.</summary>
@@ -255,14 +246,6 @@ public sealed class RecordingQuality
     {
         if (!_issues.Exists(i => i.Kind == issue.Kind && i.Message == issue.Message)) _issues.Add(issue);
     }
-
-    /// <summary>One short line for a list of profiles (BenchmarkDotNet): <c>ok, os, 1937 samples, 2.4 s</c>, <c>ok, note NamesMissing, ...</c> when an issue says what the values do not cover, or <c>DEGRADED (...)</c>, with the loss where it is measured.</summary>
-    internal string Summary() =>
-        (Level == QualityLevel.Degraded
-            ? "DEGRADED (" + string.Join(", ", _issues.Where(i => i.Degrades).Select(i => i.Kind).Distinct()) + ")"
-            : _issues.Count > 0 ? "ok, note " + string.Join(", ", _issues.Select(i => i.Kind).Distinct()) : "ok") +
-        $", {Source.ToString().ToLowerInvariant()}, {Samples} samples, {Duration.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} s" +
-        (LossRatio is { } loss ? ", " + (loss * 100).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " % lost" : "");
 
     public override string ToString() =>
         $"{Level} ({Source}, {Duration.TotalSeconds:0.###} s, {Samples} samples" +
