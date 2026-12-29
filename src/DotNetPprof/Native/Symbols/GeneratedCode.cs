@@ -8,33 +8,35 @@ namespace DotNetPprof.Native.Symbols;
 /// blocks registered with <see cref="NativeCode.Register"/>, then the jitdump, then <c>/tmp/perf-&lt;pid&gt;.map</c>.
 /// Read when the first address is looked up. What was read is added to <paramref name="notes"/>.
 /// </summary>
-internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, ICollection<string> notes)
+internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, ICollection<string> notes, JitCodeHistory? jitCode = null)
 {
     private readonly string _perfMapPath = perfMapPath ?? $"/tmp/perf-{Environment.ProcessId}.map";
     private SymbolTable? _methods;
     private RegisteredCode? _registered;
+    private RegisteredCode? _reused; // the methods that shared memory one after the other
 
     /// <summary>The frame of an address inside generated code; <paramref name="mapping"/> is where the memory belongs to, if that is known.</summary>
-    public bool TryResolve(ulong lookup, int epoch, CodeMapping? mapping, out ResolvedFrame frame)
+    public bool TryResolve(ulong lookup, long epoch, CodeMapping? mapping, out ResolvedFrame frame)
     {
         Load();
         // Registered blocks first: they win over the perf map and the jitdump, and they know reused memory.
-        if (_registered.TryFind(lookup, epoch, out NativeCode.Region registered))
+        if (_registered.TryFind(lookup, CodeEpoch.Registered(epoch), out NativeCode.Region registered))
         {
             frame = new ResolvedFrame(mapping, registered.Name, registered.Name);
             return true;
         }
 
         frame = default;
-        if (!_methods.TryFind(lookup, out var generatedName, out _)) return false;
+        var reused = _reused.TryFind(lookup, CodeEpoch.Jit(epoch), out var generatedName, out _);
+        if (!reused && !_methods.TryFind(lookup, out generatedName, out _)) return false;
         frame = ClrNames.TryFormat(generatedName, out var function, out var systemName)
-            ? new ResolvedFrame(mapping, function, systemName, generatedName.EndsWith("[OptimizedTier1OSR]", StringComparison.Ordinal))
-            : new ResolvedFrame(mapping, generatedName, generatedName);
+            ? new ResolvedFrame(mapping, function, systemName, generatedName.EndsWith("[OptimizedTier1OSR]", StringComparison.Ordinal), Reused: reused)
+            : new ResolvedFrame(mapping, generatedName, generatedName, Reused: reused);
         return true;
     }
 
     /// <summary><see cref="ISymbolizer.CallTarget"/></summary>
-    public ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch)
+    public ulong? CallTarget(ulong returnAddress, long epoch = CodeEpoch.Latest)
     {
         var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
         if (arch is not (System.Runtime.InteropServices.Architecture.X64 or System.Runtime.InteropServices.Architecture.Arm64))
@@ -42,10 +44,14 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
         Load();
         // Only calls made by generated code: native code is not decoded.
         if (returnAddress == 0) return null;
-        if (_registered.TryFind(returnAddress - 1, epoch, out var caller))
+        if (_registered.TryFind(returnAddress - 1, CodeEpoch.Registered(epoch), out var caller))
         {
             // The memory has other code now: its calls say nothing about this stack.
             if (!_registered.IsCurrent(returnAddress - 1, caller)) return null;
+        }
+        else if (_reused.TryFind(returnAddress - 1, CodeEpoch.Jit(epoch), out NativeCode.Region method))
+        {
+            if (!method.Live) return null;
         }
         else if (!_methods.TryFind(returnAddress - 1, out _, out _)) return null;
         var target = arch == System.Runtime.InteropServices.Architecture.X64 ? X64.CallTarget(returnAddress) : Arm64.CallTarget(returnAddress);
@@ -54,8 +60,9 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
         // Through the runtime's stubs (precode, call counting) to the method.
         for (var hop = 0; hop < 4; hop++)
         {
+            if (_reused.TryFind(t, CodeEpoch.Jit(epoch), out NativeCode.Region callee)) return callee.Live ? callee.Start : null;
             if (_methods.TryFind(t, out _, out var start)) return start;
-            if (_registered.TryFind(t, epoch, out _, out start)) return start;
+            if (_registered.TryFind(t, CodeEpoch.Registered(epoch), out _, out start)) return start;
             var next = arch == System.Runtime.InteropServices.Architecture.X64 ? X64.StubTarget(t) : Arm64.StubTarget(t);
             if (next is not { } n) return null;
             t = n;
@@ -63,13 +70,28 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
         return null;
     }
 
-    [MemberNotNull(nameof(_methods), nameof(_registered))]
+    [MemberNotNull(nameof(_methods), nameof(_registered), nameof(_reused))]
     private void Load()
     {
-        if (_methods is not null && _registered is not null) return;
+        if (_methods is not null && _registered is not null && _reused is not null) return;
         // The jitdump's names stay in its bytes; the perf map and the registered blocks come as strings.
         var dumped = jitDumpPath is not null && File.Exists(jitDumpPath) ? JitDump.Read(jitDumpPath) : null;
         if (dumped is not null) notes.Add($"{dumped.Count} names from the .NET jitdump");
+        // Methods that had the same memory one after the other are found by their time, the others by their address alone.
+        var reused = new List<NativeCode.Region>();
+        if (dumped is not null && jitCode is not null)
+        {
+            jitCode.Update();
+            for (var i = 0; i < dumped.Count; i++)
+                if (jitCode.SpanOf(dumped.NameOffsets[i]) is { } span)
+                    reused.Add(new NativeCode.Region(dumped.Starts[i], dumped.Starts[i] + dumped.Sizes[i], dumped.Name(i), span.From, span.Until));
+            if (reused.Count > 0)
+            {
+                dumped.RemoveAll(offset => jitCode.SpanOf(offset) is not null);
+                notes.Add($"{reused.Count} .NET methods and stubs shared their memory with an earlier or later one (collected code): each sample has the name from its time");
+            }
+        }
+        _reused = new RegisteredCode(reused);
         var starts = dumped?.Starts ?? [];
         var sizes = dumped?.Sizes ?? [];
         var offsets = dumped?.NameOffsets ?? [];

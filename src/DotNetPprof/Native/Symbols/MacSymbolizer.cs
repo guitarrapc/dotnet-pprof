@@ -14,7 +14,7 @@ internal sealed class MacSymbolizer : ISymbolizer
     private readonly HashSet<string> _notes = [];
     private readonly Dictionary<ulong, CodeMapping> _images = [];
 
-    public MacSymbolizer(string? jitDumpPath, string? perfMapPath = null) => _generated = new GeneratedCode(perfMapPath, jitDumpPath, _notes);
+    public MacSymbolizer(string? jitDumpPath, string? perfMapPath = null, JitCodeHistory? jitCode = null) => _generated = new GeneratedCode(perfMapPath, jitDumpPath, _notes, jitCode);
 
     public IReadOnlyCollection<CodeMapping> Mappings => _images.Values;
     public CodeMapping? MainMapping => ImageAt((ulong)MacInterop._dyld_get_image_header(0));
@@ -24,7 +24,7 @@ internal sealed class MacSymbolizer : ISymbolizer
     // one that was have no name.
     public void Snapshot() { }
 
-    public ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = NativeCode.LatestEpoch)
+    public ResolvedFrame Resolve(ulong address, bool returnAddress, long epoch = CodeEpoch.Latest)
     {
         if (SampleSet.MarkerName(address) is { } marker) return new ResolvedFrame(null, marker, marker);
         var lookup = returnAddress && address > 0 ? address - 1 : address;
@@ -61,5 +61,5 @@ internal sealed class MacSymbolizer : ISymbolizer
         return 1;
     }
 
-    public ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch) => _generated.CallTarget(returnAddress, epoch);
+    public ulong? CallTarget(ulong returnAddress, long epoch = CodeEpoch.Latest) => _generated.CallTarget(returnAddress, epoch);
 }

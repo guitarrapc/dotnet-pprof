@@ -23,6 +23,21 @@ internal static class JitDump
         public List<uint> NameOffsets { get; } = [];
         public int Count => Starts.Count;
 
+        /// <summary>Leaves out the methods whose name offset <paramref name="match"/> takes.</summary>
+        public void RemoveAll(Func<uint, bool> match)
+        {
+            var kept = 0;
+            for (var i = 0; i < Starts.Count; i++)
+            {
+                if (match(NameOffsets[i])) continue;
+                (Starts[kept], Sizes[kept], NameOffsets[kept]) = (Starts[i], Sizes[i], NameOffsets[i]);
+                kept++;
+            }
+            Starts.RemoveRange(kept, Starts.Count - kept);
+            Sizes.RemoveRange(kept, Sizes.Count - kept);
+            NameOffsets.RemoveRange(kept, NameOffsets.Count - kept);
+        }
+
         public string Name(int i)
         {
             var bytes = Data.AsSpan((int)NameOffsets[i]);
@@ -45,27 +60,34 @@ internal static class JitDump
         return Parse(data);
     }
 
+    /// <summary>Where the first record of a dump that begins with <paramref name="file"/> is; null when it is no dump.</summary>
+    internal static int? HeaderSize(ReadOnlySpan<byte> file) =>
+        file.Length >= 40 && BinaryPrimitives.ReadUInt32LittleEndian(file) == Magic && (int)BinaryPrimitives.ReadUInt32LittleEndian(file[8..]) is >= 40 and var size ? size : null;
+
+    /// <summary>The code range of a record that loads a method with a name; <paramref name="record"/> may be cut after the name.</summary>
+    internal static bool TryReadMethod(ReadOnlySpan<byte> record, out ulong start, out ulong size)
+    {
+        // id(4) total_size(4) time(8) pid(4) tid(4) vma(8) code_addr(8) code_size(8) code_index(8) name\0 code
+        (start, size) = (0, 0);
+        if (record.Length <= 56 || BinaryPrimitives.ReadUInt32LittleEndian(record) != CodeLoad || record[56..].IndexOf((byte)0) <= 0) return false;
+        start = BinaryPrimitives.ReadUInt64LittleEndian(record[32..]);
+        size = BinaryPrimitives.ReadUInt64LittleEndian(record[40..]);
+        return true;
+    }
+
     internal static Entries Parse(byte[] data)
     {
         var entries = new Entries { Data = data };
-        if (data.Length < 40 || BinaryPrimitives.ReadUInt32LittleEndian(data) != Magic) return entries;
-        var pos = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(8)); // header total_size
-        while (pos >= 40 && pos + 16 <= data.Length)
+        if (HeaderSize(data) is not { } pos) return entries;
+        while (pos + 16 <= data.Length)
         {
-            var id = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos));
             var size = (int)BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos + 4));
             if (size < 16 || pos + size > data.Length) break;
-            if (id == CodeLoad && size > 56)
+            if (TryReadMethod(data.AsSpan(pos, size), out var start, out var codeSize))
             {
-                // header(16) pid(4) tid(4) vma(8) code_addr(8) code_size(8) code_index(8) name\0 code
-                var record = data.AsSpan(pos, size);
-                var end = record[56..].IndexOf((byte)0);
-                if (end > 0)
-                {
-                    entries.Starts.Add(BinaryPrimitives.ReadUInt64LittleEndian(record[32..]));
-                    entries.Sizes.Add(BinaryPrimitives.ReadUInt64LittleEndian(record[40..]));
-                    entries.NameOffsets.Add((uint)(pos + 56));
-                }
+                entries.Starts.Add(start);
+                entries.Sizes.Add(codeSize);
+                entries.NameOffsets.Add((uint)(pos + 56));
             }
             pos += size;
         }

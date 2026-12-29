@@ -21,9 +21,10 @@ internal sealed class CodeMapping
 /// <param name="Osr">A .NET OSR method (JIT): it runs on the frame of its tier-0 version, which the walk shows above it.</param>
 /// <param name="SourceFile">The source file from the file's DWARF line table (NativeAOT code, native libraries with debug info).</param>
 /// <param name="SourceLine">The line in <paramref name="SourceFile"/>.</param>
+/// <param name="Reused">Its memory had another method before or after it (<see cref="JitCodeHistory"/>): the address alone does not tell its line.</param>
 /// <param name="Unnamed">No symbol was found: <paramref name="Function"/> is the mapping's label or the address.</param>
 internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName, bool Osr = false,
-    string? SourceFile = null, int SourceLine = 0, bool Unnamed = false);
+    string? SourceFile = null, int SourceLine = 0, bool Unnamed = false, bool Reused = false);
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses
@@ -38,7 +39,7 @@ internal interface ISymbolizer
     /// Resolves an address. A return address (not the leaf) is looked up one byte earlier, inside the call.
     /// <paramref name="epoch"/>: when the sample was taken, for code memory that was reused (<see cref="NativeCode"/>).
     /// </summary>
-    ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch = NativeCode.LatestEpoch);
+    ResolvedFrame Resolve(ulong address, bool returnAddress, long epoch = CodeEpoch.Latest);
 
     /// <summary>
     /// The start of the method that the call just before <paramref name="returnAddress"/> calls, if the call
@@ -46,7 +47,7 @@ internal interface ISymbolizer
     /// the frames a frame-pointer walk skips in .NET JIT code. Null also when the code there was replaced since
     /// <paramref name="epoch"/> (<see cref="NativeCode"/>).
     /// </summary>
-    ulong? CallTarget(ulong returnAddress, int epoch = NativeCode.LatestEpoch);
+    ulong? CallTarget(ulong returnAddress, long epoch = CodeEpoch.Latest);
 
     /// <summary>The executable of the process, also when no frame is in it; null when it is not known.</summary>
     CodeMapping? MainMapping { get; }
