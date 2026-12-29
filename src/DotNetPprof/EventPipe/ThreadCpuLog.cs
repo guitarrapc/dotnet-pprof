@@ -102,14 +102,15 @@ internal sealed class ThreadCpuLog : IDisposable
         }
         // Above the app's threads: with more busy threads than cores, which is when the readings matter most, a
         // reader of normal priority waits for a core like the others, and the readings come many intervals apart.
-        _reader = new Thread(Loop) { IsBackground = true, Name = "dotnet-pprof cpu time", Priority = ThreadPriority.Highest };
+        var starting = Stopwatch.GetTimestamp();
+        _reader = new Thread(() => Loop(starting)) { IsBackground = true, Name = "dotnet-pprof cpu time", Priority = ThreadPriority.Highest };
         try { _reader.UnsafeStart(); }
         catch (OutOfMemoryException) { _reader = null; } // no thread to be had: the readings at the start and the end remain
     }
 
-    private void Loop()
+    private void Loop(long starting)
     {
-        var thread = ProfilerThreads.AddCurrent();
+        var thread = ProfilerThreads.AddCurrent(starting);
         ReaderThreadId = thread.Id;
         try
         {
@@ -118,9 +119,9 @@ internal sealed class ThreadCpuLog : IDisposable
             var wait = IntervalMs;
             while (!_stop.Wait(wait))
             {
-                var before = Stopwatch.GetTimestamp();
-                Read(before);
-                wait = Math.Clamp((int)(Stopwatch.GetElapsedTime(before).TotalMilliseconds * CostFactor), IntervalMs, MaxIntervalMs);
+                var reading = Stopwatch.GetTimestamp();
+                Read(reading);
+                wait = Math.Clamp((int)(Stopwatch.GetElapsedTime(reading).TotalMilliseconds * CostFactor), IntervalMs, MaxIntervalMs);
             }
         }
         finally { ProfilerThreads.Remove(thread); }

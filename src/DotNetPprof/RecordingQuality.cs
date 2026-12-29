@@ -147,7 +147,7 @@ internal static class RuntimeSamplerNote
         "work in pieces of a few milliseconds between waits was at 0.44 to 0.94 of its CPU time when measured, and a native call that blocks at 13 to 27 % of the profile for 1 % of the CPU time. " + ShortCode;
 
     private const string Wall =
-        "How to read this wall profile: trust waits and functions that last 300 ms or more at a stretch. A wait of a millisecond or two can be missing. ";
+        "How to read this wall profile: trust waits and functions that last 300 ms or more at a stretch. A wait of a millisecond or two can be missing, and a longer one shows too short when the sampler itself was held up during it (a long GC, a busy machine). ";
 
     // Measured with twice as many busy processes as cores: 6 to 8 % missing, and long waits and functions 5 to 9 % low.
     private const string WallMissing =

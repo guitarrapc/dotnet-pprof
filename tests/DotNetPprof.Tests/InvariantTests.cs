@@ -156,10 +156,11 @@ public sealed class OutputInvariantTests : IDisposable
         // The runtime's sampler sees every managed thread, on every OS: the reader too, unless it is left out by its id.
         var all = "";
         var withoutOwn = "";
+        using var watch = ProfilerThreads.Watch();
         EventPipeRecording.ConvertHook = (kind, log, lines, window) =>
         {
             all = Text(ProfileConverter.Convert(kind, log, lines, window));
-            withoutOwn = Text(ProfileConverter.Convert(kind, log, lines, window, [.. ProfilerThreads.Running]));
+            withoutOwn = Text(ProfileConverter.Convert(kind, log, lines, window, watch.Threads));
             return new ProfileBuilder();
         };
         // A reader that waits for the whole recording, as one of a quiet app does.

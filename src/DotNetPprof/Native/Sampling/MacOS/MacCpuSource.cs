@@ -52,7 +52,9 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private readonly SampleSet _set;
     private readonly Action? _onDrain;
     private readonly Dictionary<ulong, ThreadState> _threads = [];
+    private readonly ProfilerThreadWatch _ownThreads = ProfilerThreads.Watch();
     private readonly HashSet<int> _profiler = []; // the profiler's threads, also the ones that have ended: their last records come later
+    private int _profilerSeen;
     private readonly ulong[] _buffer = new ulong[BufferWords];
     // No spinning before the wait: the reader waits here again and again, and nothing is in a hurry.
     private readonly ManualResetEventSlim _done = new(false, spinCount: 0);
@@ -100,10 +102,13 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         _reader = new Thread(() =>
         {
             var thread = ProfilerThreads.AddCurrent();
-            _profiler.Add(thread.Id);
             ready.Set();
             try { Read(); }
-            finally { ProfilerThreads.Remove(thread); }
+            finally
+            {
+                ProfilerThreads.Remove(thread);
+                _ownThreads.Dispose();
+            }
         }) { IsBackground = true, Name = "dotnet-pprof reader", Priority = ThreadPriority.Highest };
         _reader.UnsafeStart();
         ready.Wait();
@@ -153,7 +158,9 @@ internal sealed unsafe class MacCpuSource : ISampleSource
 
     private void Drain()
     {
-        _profiler.UnionWith(ProfilerThreads.Ids);
+        var own = _ownThreads.Threads;
+        for (var i = _profilerSeen; i < own.Count; i++) _profiler.Add(own[i].Id); // the list only grows
+        _profilerSeen = own.Count;
         while (true)
         {
             uint bytes;
