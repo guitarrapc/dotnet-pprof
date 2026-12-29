@@ -8,6 +8,8 @@ namespace DotNetPprof.Native;
 /// (<c>Program.&lt;Main&gt;$</c>) and not under ten rows of <c>[libcoreclr.so]</c>:
 /// <list type="bullet">
 /// <item>the frames that start a thread or the app, at the root, when other code follows: the host, the runtime, libc;</item>
+/// <item>the stubs that the runtime puts between a method and the one it calls (<c>stub ReportStubBlock&lt;MethodCallThunk&gt;</c>
+/// in the jitdump), which would stand between any two functions of the app;</item>
 /// <item>of several frames in a row without a name in the same library of the runtime, all but the innermost.</item>
 /// </list>
 /// The leaf stays, so no time moves: flat and the cum of every function that is left are the same.
@@ -29,6 +31,7 @@ internal static class RuntimeFrames
         for (var i = 1; i < end; i++)
         {
             var (inner, f) = (frame(stack[i - 1], i > 1), frame(stack[i], true));
+            if (f.SystemName.StartsWith("stub ", StringComparison.Ordinal)) continue;
             if (f.Unnamed && inner.Unnamed && f.Function == inner.Function && IsIn(f.Mapping, Runtime)) continue;
             kept.Add(stack[i]);
         }

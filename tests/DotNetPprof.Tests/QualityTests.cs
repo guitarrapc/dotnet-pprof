@@ -384,12 +384,12 @@ public sealed class QualityTests : IDisposable
         // "libc!start [libcoreclr.so] Main": root first. A name in brackets has no symbols and is its file's; "file!name" has one; the rest is JIT code.
         var mappings = new Dictionary<string, CodeMapping>();
         CodeMapping Mapping(string file) => mappings.TryGetValue(file, out var m) ? m : mappings[file] = new CodeMapping { Start = 0, Limit = 1, FileOffset = 0, File = "/usr/lib/" + file };
-        var frames = stack.Split(' ').Reverse().Select(name =>
+        var frames = stack.Split(' ').Reverse().Select(name => name.Replace('~', ' ')).Select(name =>
             name.StartsWith('[') ? new ResolvedFrame(Mapping(name[1..^1]), name, name, Unnamed: true)
             : name.Contains('!') ? new ResolvedFrame(Mapping(name.Split('!')[0]), name, name)
             : new ResolvedFrame(null, name, name)).ToArray();
         var kept = RuntimeFrames.Remove([.. Enumerable.Range(0, frames.Length).Select(i => (ulong)i)], (address, _) => frames[address], main is null ? null : Mapping(main));
-        return string.Join(' ', kept.Reverse().Select(i => frames[i].Function));
+        return string.Join(' ', kept.Reverse().Select(i => frames[i].Function.Replace(' ', '~')));
     }
 
     [Theory]
@@ -405,6 +405,8 @@ public sealed class QualityTests : IDisposable
     // The outer callers are missing: nothing says that this is the start.
     [InlineData("[truncated] Work [libcoreclr.so] [libcoreclr.so]", "dotnet", "[truncated] Work [libcoreclr.so]")]
     [InlineData("[libcoreclr.so]", "dotnet", "[libcoreclr.so]")]
+    // A stub between two methods goes; time in the stub itself stays where it is.
+    [InlineData("Main stub~Thunk Work stub~Thunk", "dotnet", "Main Work stub~Thunk")]
     public void TheRuntimesOwnFramesDoNotHideTheApp(string stack, string main, string left) => Assert.Equal(left, FrameNamesLeft(stack, main));
 
     [Fact]
