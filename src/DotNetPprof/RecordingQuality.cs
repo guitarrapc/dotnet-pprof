@@ -250,6 +250,9 @@ public sealed class RecordingQuality
 
     public IReadOnlyList<QualityIssue> Issues => _issues;
 
+    /// <summary>What the reader can do for a more useful profile. Nothing is wrong with the values.</summary>
+    internal string? Hint { get; set; }
+
     internal void Add(QualityIssue issue)
     {
         if (!_issues.Exists(i => i.Kind == issue.Kind && i.Message == issue.Message)) _issues.Add(issue);

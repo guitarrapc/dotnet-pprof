@@ -17,32 +17,71 @@ The flame graph and the call graph above are `go tool pprof -http=:` on a 5 seco
 
 <br clear="right">
 
-## Usage
+## Your first profile
+
+You need an app on .NET 10 or later, and one of these to look at the result:
+
+- [Go](https://go.dev/dl/) 1.26 or later, for `go tool pprof` (`winget install GoLang.Go`, `brew install go`). You need no knowledge of Go.
+- Or nothing: drop the profile file on <https://www.speedscope.app> in a browser (the file is read in the browser, it is not uploaded), and choose **Left Heavy**.
+
+### Console app
 
 ```bash
 dotnet add package DotNetPprof
-dotnet add package DotNetPprof.AspNetCore
 ```
 
-**Console app** (like `runtime/pprof`): the files are written when the `using` ends.
+Put this at the top of `Program.cs`. The files are written when the program ends.
 
 ```csharp
+using DotNetPprof;
+
 using var _ = Pprof.Start(new() { Cpu = "cpu.pb.gz", Allocs = "allocs.pb.gz", Mutex = "mutex.pb.gz", Heap = "heap.pb.gz" });
 ```
 
+Run it in Release, as your users do, and open the file:
+
 ```console
+$ dotnet run -c Release
 $ go tool pprof -http=: cpu.pb.gz
 ```
 
-**ASP.NET Core** (like `net/http/pprof`):
+### ASP.NET Core
+
+```bash
+dotnet add package DotNetPprof.AspNetCore
+```
 
 ```csharp
+using DotNetPprof;
+// ...
+var app = builder.Build();
 app.MapPprof(); // protect it in production: RequireAuthorization(), a separate port, ...
 ```
 
+Start the app, and **send it requests while it records**: an app without requests has nothing to show. Use the address that the app prints (`Now listening on: http://localhost:5123`) in place of `5000`:
+
 ```console
-$ go tool pprof -http=: 'http://127.0.0.1:5000/debug/pprof/profile?seconds=30'
+$ go tool pprof -http=: "http://localhost:5000/debug/pprof/profile?seconds=30"
 ```
+
+It says `Fetching profile` for those 30 seconds, and then opens the browser. For `https://localhost`, write `https+insecure://localhost`: Go does not trust the development certificate. Without Go, open `http://localhost:5000/debug/pprof/` in a browser and click `profile`.
+
+### Find the slow function
+
+The flame graph opens first. Every box is a function, and the box under it is what it called. **Wide means slow**: follow the widest boxes down from `Main` or your endpoint to the last one that is your own code. That is the function to look at.
+
+The same in the terminal: the functions with the most time, their callees included, and then the lines of one of them.
+
+```console
+$ go tool pprof -top -cum cpu.pb.gz
+$ go tool pprof -list "MyClass.MyMethod" cpu.pb.gz
+```
+
+- `-top` without `-cum` shows the time in each function itself. The first entries are often .NET's own, such as `List.Contains`: your code is their caller.
+- `[libcoreclr.so]`, `[libclrjit.so]` (`.dylib` on macOS) are .NET itself, for example the JIT that compiles your code in the first seconds.
+- On Windows the total and long-running functions are right, and the order of short functions is only a guide ([limitations](#limitations)).
+
+## Profiles
 
 | Path | Profile | Default seconds |
 |---|---|---|
@@ -53,7 +92,7 @@ $ go tool pprof -http=: 'http://127.0.0.1:5000/debug/pprof/profile?seconds=30'
 | `/debug/pprof/heap` | Allocations still alive after a full GC at the end (`inuse_space`) | 30 |
 | `/debug/pprof/block` | Off-CPU: where threads block and for how long (Linux, also NativeAOT) | 10 |
 
-**NativeAOT**: the same code works. On Linux the CPU profile is sampled by the OS (`perf_event`) under JIT and NativeAOT: the real CPU time, also of code generated at run time (memfd) and native libraries, with an address per instruction. On macOS dotnet-pprof has a sampler of its own for JIT apps (Apple silicon and Intel), with the same kind of values and without administrator rights: it stops the threads that are on a CPU for some microseconds, about every millisecond. Elsewhere, or where perf_event is refused, the JIT CPU profile takes its call stacks from the runtime's sampler and its amounts from the CPU time that the OS counted for each thread: the total and long-running functions are right, and the order of short functions is only a guide ([limitations](#limitations)), and native code has no frames of its own. Details: [docs/native.md](docs/native.md).
+**NativeAOT** (Linux): the same code works for `Cpu`, `Wall` and `Block`; leave the other profiles out, they are refused. On Linux the CPU profile is sampled by the OS (`perf_event`) under JIT and NativeAOT: the real CPU time, also of code generated at run time (memfd) and native libraries, with an address per instruction. On macOS dotnet-pprof has a sampler of its own for JIT apps (Apple silicon and Intel), with the same kind of values and without administrator rights: it stops the threads that are on a CPU for some microseconds, about every millisecond. Elsewhere, or where perf_event is refused, the JIT CPU profile takes its call stacks from the runtime's sampler and its amounts from the CPU time that the OS counted for each thread: the total and long-running functions are right, and the order of short functions is only a guide ([limitations](#limitations)), and native code has no frames of its own. Details: [docs/native.md](docs/native.md).
 
 ## Docs
 

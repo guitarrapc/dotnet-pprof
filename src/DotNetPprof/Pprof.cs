@@ -166,13 +166,12 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         {
             // Windows delivers a second signal only after the handler of the first returned.
             Report($"dotnet-pprof: {signal}: the recording ends here, writing the profiles" + (OperatingSystem.IsWindows() ? "" : " (send it again to quit without them)"));
-            foreach (var output in _files.Task.GetAwaiter().GetResult().Outputs.Where(o => o.Written)) Report($"dotnet-pprof: wrote {output.Path}");
             return true;
         });
         _files.Task.Wait();
         var clock = Stopwatch.StartNew();
         messages?.Wait(MessageTimeout);
-        // The stop itself reports the failed and degraded profiles.
+        // The stop itself reports the profiles.
         if (MessageTimeout - clock.Elapsed is var left && left > TimeSpan.Zero) _reported.Task.Wait(left);
     }
 
@@ -224,7 +223,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         _files.SetResult(result);
         // After the release, and on a thread of their own: a stderr that blocks (a full pipe nobody reads) keeps neither
         // the profiler busy nor a caller of Stop waiting, which may be a ProcessExit handler of the app.
-        var messages = result.Outputs.SelectMany(Messages).ToArray();
+        var messages = result.Outputs.SelectMany(Messages).Concat(HowToOpen(result)).ToArray();
         if (messages.Length > 0)
             ProfilerThreads.Run("dotnet-pprof report", () => { foreach (var message in messages) Report(message); return true; }).Wait(MessageTimeout);
         _reported.SetResult(result);
@@ -269,7 +268,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         return new PprofResult(outputs);
     }
 
-    /// <summary>What stderr has to say about an output: nothing when it was written and is not degraded.</summary>
+    /// <summary>What stderr has to say about an output: where it is, and how far to trust it.</summary>
     private static IEnumerable<string> Messages(PprofOutput output)
     {
         var kind = output.Kind.ToString().ToLowerInvariant();
@@ -279,6 +278,16 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
         else if (output.Quality is { Level: QualityLevel.Degraded } quality)
             yield return $"dotnet-pprof: the {kind} profile {output.Path} is written, with limits: " +
                 string.Join("; ", quality.Issues.Where(i => i.Degrades).Select(i => i.Message));
+        else if (output.Written) yield return $"dotnet-pprof: wrote the {kind} profile {output.Path}";
+        if (output.Written && output.Quality?.Hint is { } hint) yield return "dotnet-pprof: " + hint;
+    }
+
+    /// <summary>The next step, for a reader who has never opened a profile.</summary>
+    private static IEnumerable<string> HowToOpen(PprofResult result)
+    {
+        // Double quotes: they work in every shell, cmd too.
+        if (result.Outputs.FirstOrDefault(o => o.Written) is { } first)
+            yield return $"dotnet-pprof: open it with: go tool pprof -http=: \"{first.Path}\"   (without Go: drop the file on https://www.speedscope.app and choose Left Heavy)";
     }
 
     private static void Report(string message)

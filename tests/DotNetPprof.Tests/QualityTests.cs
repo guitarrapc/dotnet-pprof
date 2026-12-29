@@ -5,6 +5,7 @@ using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
 using DotNetPprof.Native.Symbols;
+using DotNetPprof.Proto;
 using Perftools.Profiles;
 
 namespace DotNetPprof.Tests;
@@ -189,8 +190,11 @@ public sealed class QualityTests : IDisposable
         Assert.Contains("mmap", issue.Message);
         AssertSaysTheLimit(output, "How to read this cpu profile: trust the total, "); // the amounts are the OS's CPU time, also after a fallback
         AssertCommentsHaveIssues(output);
-        // One line on stderr says so.
-        var line = Assert.Single(captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        // stderr says so in one line, and then how to open the file.
+        var said = captured.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.Equal(2, said.Length);
+        Assert.Contains($"go tool pprof -http=: \"{path}\"", said[1]);
+        var line = said[0];
         Assert.Contains("is written, with limits: How to read", line);
         Assert.Contains(path, line);
     }
@@ -313,6 +317,50 @@ public sealed class QualityTests : IDisposable
         var symbols = new LinuxSymbolizer(perfMapPath: "/nonexistent/perf.map");
         return NativeProfileConverter.Convert(parts, symbols, "wall", "test").Quality!;
     }
+
+    [Fact]
+    public void AnAppWithLittleToDoIsToldToRecordUnderLoad()
+    {
+        static ProfileBuilder Cpu(double cpuSeconds)
+        {
+            var b = new ProfileBuilder().WithQuality(ProfileSource.Os).AddSampleType("samples", "count").AddSampleType("cpu", "nanoseconds");
+            b.AddSample([b.Location("Work")], [1, (long)(cpuSeconds * 1e9)]);
+            b.SetTime(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(10)).NoteLittleCpu();
+            return b;
+        }
+        Assert.Null(Cpu(2.6).Quality!.Hint);
+        var idle = Cpu(0.4).Quality!;
+        Assert.Contains("only 0.40 s of CPU time in 10.0 s", idle.Hint);
+        Assert.Equal(QualityLevel.Ok, idle.Level); // the values are right
+    }
+
+    private static string FrameNamesLeft(string stack, string? main = null)
+    {
+        // "libc!start [libcoreclr.so] Main": root first. A name in brackets has no symbols and is its file's; "file!name" has one; the rest is JIT code.
+        var mappings = new Dictionary<string, CodeMapping>();
+        CodeMapping Mapping(string file) => mappings.TryGetValue(file, out var m) ? m : mappings[file] = new CodeMapping { Start = 0, Limit = 1, FileOffset = 0, File = "/usr/lib/" + file };
+        var frames = stack.Split(' ').Reverse().Select(name =>
+            name.StartsWith('[') ? new ResolvedFrame(Mapping(name[1..^1]), name, name, Unnamed: true)
+            : name.Contains('!') ? new ResolvedFrame(Mapping(name.Split('!')[0]), name, name)
+            : new ResolvedFrame(null, name, name)).ToArray();
+        var kept = RuntimeFrames.Remove([.. Enumerable.Range(0, frames.Length).Select(i => (ulong)i)], (address, _) => frames[address], main is null ? null : Mapping(main));
+        return string.Join(' ', kept.Reverse().Select(i => frames[i].Function));
+    }
+
+    [Theory]
+    // The start of the app and of a pool thread.
+    [InlineData("[dotnet] libc.so.6!main [dotnet] [libhostfxr.so] libhostpolicy.so!corehost_main [libcoreclr.so] [libcoreclr.so] Main Work", "dotnet", "Main Work")]
+    [InlineData("[dyld] [Shop] [libhostfxr.dylib] [libcoreclr.dylib] Main [libcoreclr.dylib] [libcoreclr.dylib] [libsystem_kernel.dylib]", "Shop", "Main [libcoreclr.dylib] [libsystem_kernel.dylib]")]
+    // The runtime's own threads: one row for each library.
+    [InlineData("libc.so.6!clone3 [libcoreclr.so] [libcoreclr.so] [libclrjit.so] [libclrjit.so] libc.so.6!memset", "dotnet", "libc.so.6!clone3 [libcoreclr.so] [libclrjit.so] libc.so.6!memset")]
+    // Other native code keeps every frame, also when its name begins like libc's or it has no names.
+    [InlineData("libc.so.6!clone3 [libcrypto.so.3] [libcrypto.so.3] Callback", "dotnet", "[libcrypto.so.3] [libcrypto.so.3] Callback")]
+    // A program with names that hosts .NET: its frames are the app's.
+    [InlineData("libc.so.6!start Game!main Game!Update [libcoreclr.so] Script", "Game", "Game!main Game!Update [libcoreclr.so] Script")]
+    // The outer callers are missing: nothing says that this is the start.
+    [InlineData("[truncated] Work [libcoreclr.so] [libcoreclr.so]", "dotnet", "[truncated] Work [libcoreclr.so]")]
+    [InlineData("[libcoreclr.so]", "dotnet", "[libcoreclr.so]")]
+    public void TheRuntimesOwnFramesDoNotHideTheApp(string stack, string main, string left) => Assert.Equal(left, FrameNamesLeft(stack, main));
 
     [Fact]
     public void ExecutableIsTheFirstMappingWithoutASampleInIt()

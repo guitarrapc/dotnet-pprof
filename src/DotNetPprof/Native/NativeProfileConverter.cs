@@ -46,6 +46,7 @@ internal static class NativeProfileConverter
         }
         var stacks = new List<(int Tid, int Epoch, ulong[] Stack, long Count, long Value, string? State)>();
         var repaired = 0;
+        var main = symbols.MainMapping;
         var targets = new Dictionary<(ulong, long), ulong?>();
         ulong? CallTargetAt(ulong returnAddress, int epoch)
         {
@@ -60,6 +61,7 @@ internal static class NativeProfileConverter
                 var stack = WithLeafCaller(raw, Frame);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
                 stack = RepairHiddenCallers(stack, Frame, address => CallTargetAt(address, epoch), ref repaired);
+                stack = RuntimeFrames.Remove(stack, Frame, main);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
                 stacks.Add((tid, epoch, stack, count, value, state));
             }
@@ -68,7 +70,6 @@ internal static class NativeProfileConverter
         // pprof takes the first mapping as the main binary, for "File:" and the name it saves a fetched profile under:
         // the executable, also when no sample is in it (a web app's main thread only waits), then by address.
         var mappingIds = new Dictionary<CodeMapping, ulong>();
-        var main = symbols.MainMapping;
         if (main is not null) mappingIds[main] = b.AddMapping(main.Start, main.Limit, main.FileOffset, main.File, main.BuildId);
         foreach (var m in symbols.Mappings.Where(m => m != main).OrderBy(m => m.File == main?.File ? 0 : 1).ThenBy(m => m.Start))
             mappingIds[m] = b.AddMapping(m.Start, m.Limit, m.FileOffset, m.File, m.BuildId);

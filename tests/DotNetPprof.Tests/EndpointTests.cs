@@ -64,7 +64,20 @@ public sealed class EndpointTests
         Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync(target, Token)).StatusCode);
         var shown = address.TrimEnd('/');
         Assert.Contains($"<title>{shown}</title>", page);
-        Assert.Contains($"http://HOST{shown}/profile?seconds=30", page);
+        Assert.Contains($"&quot;http://localhost{shown}/profile?seconds=30&quot;", page);
+    }
+
+    [Fact]
+    public async Task ShutdownDoesNotWaitForTheRecording()
+    {
+        await using var app = await App(null);
+        using var client = app.GetTestClient();
+        var request = client.GetAsync("/debug/pprof/allocs?seconds=60", Token);
+        await Task.Delay(1000, Token);
+        app.Lifetime.StopApplication();
+        var response = await request.WaitAsync(TimeSpan.FromSeconds(20), Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal("the app is shutting down\n", await response.Content.ReadAsStringAsync(Token));
     }
 
     [Fact]
