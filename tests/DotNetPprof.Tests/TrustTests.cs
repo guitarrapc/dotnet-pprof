@@ -147,21 +147,25 @@ public sealed class KnownWorkloadTests : IDisposable
         Thread? waiter = null;
         try
         {
-            var held = TimeSpan.Zero;
+            TimeSpan atLeast = default, atMost = default;
             var p = Mutex(_ =>
             {
-                // The clock starts on the waiting thread, right before it waits: on a busy machine a new thread began to
-                // run 0.37 s after its start (a macOS runner), and the wait is that much shorter than the time since then.
+                // The wait begins between two clocks: one that the waiting thread starts before it, and one from when it is
+                // seen waiting. A busy machine (macOS runners) let 0.3 s pass before a new thread ran, and between that
+                // thread's own clock and its wait.
                 Stopwatch? clock = null;
                 using var started = new ManualResetEventSlim();
                 waiter = Run(() => { clock = Stopwatch.StartNew(); started.Set(); if (newLock) WaitOnLock(gate); else Wait(monitor); });
                 started.Wait();
-                Thread.Sleep(500); // at least: a busy machine sleeps longer, so the clock is the reference
-                held = clock!.Elapsed;
+                Assert.True(SpinWait.SpinUntil(() => waiter.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 10_000));
+                var waiting = Stopwatch.StartNew();
+                Thread.Sleep(500); // at least: a busy machine sleeps longer, so the clocks are the reference
+                atLeast = waiting.Elapsed;
+                atMost = clock!.Elapsed;
             }, out var quality);
             var wait = Assert.Single(WaitsIn(p, newLock ? nameof(WaitOnLock) : "KnownWorkloadTests.Wait"));
             Assert.Equal(1, wait.Value[0]);
-            Assert.InRange(wait.Value[1] / 1e6, held.TotalMilliseconds - 100, held.TotalMilliseconds + 50);
+            Assert.InRange(wait.Value[1] / 1e6, atLeast.TotalMilliseconds - 100, atMost.TotalMilliseconds + 50);
             Assert.True(wait.Value[1] <= p.DurationNanos);
             Assert.Equal("unfinished", Label(p, wait, "contention"));
             Assert.False(Assert.Single(quality.Issues, i => i.Kind == QualityIssueKind.LockWaitsUnfinished).Degrades);
