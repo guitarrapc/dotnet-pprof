@@ -327,6 +327,7 @@ internal sealed class ProfileRecording
                         {
                             var profile = _native!.Convert(kind, _eventPipe?.Lines);
                             profile.SetTime(window.StartTime, window.Duration);
+                            if (kind == ProfileKind.Cpu) profile.NoteLittleCpu();
                             if (_linesMissing is not null)
                                 profile.AddIssue(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + _linesMissing, degrades: false);
                             result[kind] = profile;

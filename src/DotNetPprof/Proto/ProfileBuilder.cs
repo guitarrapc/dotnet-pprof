@@ -63,6 +63,21 @@ public sealed class ProfileBuilder
     /// </summary>
     public RecordingQuality? Quality { get; private set; }
 
+    /// <summary>Less CPU time than this share of one core, and the cpu profile says so: a profile of an app without load is mostly the runtime's own work.</summary>
+    internal const double LittleCpu = 0.25;
+
+    /// <summary>After the samples and the time: says so when a cpu profile (its second value is the CPU time) has little to show.</summary>
+    internal void NoteLittleCpu()
+    {
+        if (Quality is null || _durationNanos <= 0) return;
+        var cpu = _samples.Sum(s => s.Values[1]);
+        if (cpu >= _durationNanos * LittleCpu) return;
+        Quality.Hint = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"the app used only {cpu / 1e9:0.00} s of CPU time in {_durationNanos / 1e9:0.0} s, so this profile shows mostly the .NET runtime itself. ") +
+            "Record while the app does the work that is slow (for a web app: send requests during the recording). If it is slow but uses no CPU, it waits: record a wall profile";
+        AddComment("dotnet-pprof: " + Quality.Hint);
+    }
+
     /// <summary>Stacks cut at the runtime's depth limit (EventPipe profiles).</summary>
     internal long TruncatedStacks { get; set; }
 

@@ -18,8 +18,8 @@ All output on this page was recorded with the samples in this repository (.NET 1
 
 ## What you need
 
-- The .NET 10 SDK.
-- Go, only for `go tool pprof` (`brew install go` on macOS, `winget install GoLang.Go` on Windows, or <https://go.dev/dl/>).
+- The .NET 10 SDK or later.
+- Go 1.26 or later, only for `go tool pprof` (`brew install go` on macOS, `winget install GoLang.Go` on Windows, or <https://go.dev/dl/>). An older Go works too, but its web UI opens with the graph, which needs Graphviz: choose VIEW > Flame Graph. Without Go, drop the file on <https://www.speedscope.app> in a browser and choose Left Heavy (its Time Order view does not show the order in time for these files).
 - Graphviz, only for the graph view of the web UI (`brew install graphviz`, `apt install graphviz`, `winget install Graphviz.Graphviz`). The flame graph, `top` and `peek` work without it.
 
 No agent, no `dotnet-trace`, no conversion step. The app writes pprof files (or serves them over HTTP) and `go tool pprof` opens them directly.
@@ -49,7 +49,7 @@ Console.WriteLine($"lock count: {Work.Contend(8, 1000)}");     // contention: 8 
 
 Only one profile? `using var _ = Pprof.StartCpuProfile("cpu.pb.gz");` is the same as Go's `pprof.StartCPUProfile`.
 
-Run it, and the files are there when `Main` returns:
+Run it, and the files are there when `Main` returns. The app says on stderr where they are and how to open them:
 
 ![dotnet run, then go tool pprof -top on the written file](images/console-sample.gif)
 

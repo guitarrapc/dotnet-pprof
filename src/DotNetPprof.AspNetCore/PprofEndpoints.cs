@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using DotNetPprof.Proto;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace DotNetPprof;
@@ -119,8 +120,13 @@ public static class PprofEndpoints
 
         ProfileBuilder? profile = null;
         Exception? error = null;
-        try { profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(seconds), ctx.RequestAborted); }
+        using var ended = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted,
+            ctx.RequestServices.GetService<IHostApplicationLifetime>()?.ApplicationStopping ?? CancellationToken.None);
+        try { profile = await PprofCollector.CollectAsync(kind, TimeSpan.FromSeconds(seconds), ended.Token); }
         catch (Exception e) { error = e; }
+        // The app shuts down: the recording ends now, not after its seconds, and the client gets a reason.
+        if (error is OperationCanceledException && !ctx.RequestAborted.IsCancellationRequested)
+            error = new ProfilerUnavailableException("the app is shutting down");
 
         await gate.WaitAsync(CancellationToken.None);
         try
@@ -231,8 +237,8 @@ public static class PprofEndpoints
 
     private static readonly (PprofEndpointProfiles Profile, string Path, int Seconds, string Description)[] IndexRows =
     [
-        (PprofEndpointProfiles.Cpu, "profile", 30, "CPU (Linux: every thread, all code; elsewhere threads running managed code)"),
-        (PprofEndpointProfiles.Wall, "wall", 30, "Wall clock (all managed threads, also waiting)"),
+        (PprofEndpointProfiles.Cpu, "profile", 30, "CPU: where the app computes. Send it requests while this records"),
+        (PprofEndpointProfiles.Wall, "wall", 30, "Wall clock: where threads spend their time, also waiting"),
         (PprofEndpointProfiles.Allocs, "allocs", 10, "Allocations (randomized sampling, estimated objects and bytes)"),
         (PprofEndpointProfiles.Mutex, "mutex", 10, "Lock contention"),
         (PprofEndpointProfiles.Heap, "heap", 30, "Live heap: sampled allocations of the last seconds still alive after a full GC"),
@@ -253,9 +259,12 @@ public static class PprofEndpoints
             var seconds = Math.Min(r.Seconds, maxSeconds);
             return $"""<tr><td><a href="{links}{r.Path}?seconds={seconds}">{r.Path}</a></td><td>{r.Description}, seconds={seconds}</td></tr>""" + "\n";
         }));
+        // https+insecure: the development certificate of ASP.NET Core is one that Go does not trust.
+        var address = (request.IsHttps ? request.Host.Host is "localhost" ? "https+insecure" : "https" : "http") + "://" + HtmlEncoder.Default.Encode(request.Host.ToUriComponent()) + path;
         var example = IndexRows.FirstOrDefault(r => on.HasFlag(r.Profile));
         var use = example.Path is null ? "" :
-            $"<p>Use: <code>go tool pprof -http=: http://HOST{path}/{example.Path}?seconds={Math.Min(example.Seconds, maxSeconds)}</code></p>";
+            $"<p>Use: <code>go tool pprof -http=: &quot;{address}/{example.Path}?seconds={Math.Min(example.Seconds, maxSeconds)}&quot;</code></p>\n" +
+            "<p>Without Go: click a link above, then drop the downloaded file on <a href=\"https://www.speedscope.app\">speedscope.app</a> and choose Left Heavy.</p>";
         return $"""
             <!DOCTYPE html>
             <html><head><title>{path}</title></head><body>

@@ -224,6 +224,7 @@ internal sealed class EventPipeRecording
                 (kind == ProfileKind.Heap ? heapLoss : loss).AddTo(b, kind);
                 loss.AddNamesTo(b);
                 b.SetTime(window.StartTime, window.Duration);
+                if (kind == ProfileKind.Cpu) b.NoteLittleCpu();
                 b.AddComment(timings);
                 if (degraded)
                     b.AddIssue(QualityIssueKind.NoRundown, "stopped at process exit without rundown; the end may be cut and some methods unnamed",
