@@ -12,7 +12,7 @@ namespace DotNetPprof;
 /// One recording behind every entry point (Pprof.Start, the endpoints, the diagnoser). It picks the
 /// source of each profile kind, so the API is the same under JIT and NativeAOT:
 /// <list type="bullet">
-/// <item>JIT: the CPU profile from the OS sampler (Linux, the current process); where it cannot run, from
+/// <item>JIT: the CPU profile from the OS sampler (Linux, macOS, Windows x64; the current process); where it cannot run, from
 /// EventPipe, marked approximate. EventPipe (TraceEvent) for wall, allocs, mutex and heap.</item>
 /// <item>NativeAOT: the CPU profile from the OS sampler, the wall profile from the SampleProfiler read with
 /// our own nettrace reader. Allocs, mutex and heap are refused at the start: in .NET 10 the AOT runtime
@@ -141,7 +141,7 @@ internal sealed class ProfileRecording
             else if (parts.Native is not null)
             {
                 try { parts.EventPipe = EventPipeRecording.Start([], pid); }
-                catch (ProfilerUnavailableException e) { parts.LinesMissing = e.Message; }
+                catch (ProfilerUnavailableException e) when (!parts.Native.NamesFromEvents) { parts.LinesMissing = e.Message; }
             }
         }, cpuFallback: fallback, allowCpuFallback: cpuSampler == CpuSampler.Auto);
     }

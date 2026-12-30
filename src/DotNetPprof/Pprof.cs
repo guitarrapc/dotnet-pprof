@@ -17,7 +17,7 @@ public sealed class PprofOptions
 
     /// <summary>
     /// Who samples the CPU profile. <see cref="CpuSampler.Auto"/>: the OS (Linux under JIT and NativeAOT,
-    /// macOS under JIT); under JIT the runtime (EventPipe) where the OS sampler cannot run, marked approximate.
+    /// macOS and Windows x64 under JIT); under JIT the runtime (EventPipe) where the OS sampler cannot run, marked approximate.
     /// </summary>
     public CpuSampler CpuSampler { get; init; } = CpuSampler.Auto;
 

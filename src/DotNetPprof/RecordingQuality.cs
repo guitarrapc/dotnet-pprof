@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 namespace DotNetPprof;
 
 /// <summary>Whether a profile's values can be taken as they are.</summary>
@@ -34,7 +35,7 @@ public enum QualityIssueKind
     SamplerFallback,
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
-    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows; the wall profile on macOS).
+    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows arm64; the wall profile on macOS and Windows).
     /// It can give the time of short code to a cheap call next to it that runs often (a lock, a clock read): the order of
     /// short functions is only a guide, and the top entry can be wrong, so the profile is always degraded. Right in it are
     /// functions that run for long, and in a cpu profile the total and the time of each thread (the OS's CPU time, where
@@ -97,6 +98,19 @@ public enum QualityIssueKind
     /// Except when the runtime dropped the events that name the methods: different methods are one frame <c>?</c> then.
     /// </summary>
     NamesMissing,
+    /// <summary>
+    /// Threads of the app often began to run at a tick of the system clock (after a <c>Sleep</c>, a timer, a wait with a
+    /// timeout), and the Windows sampler looks at the threads at those same ticks, so it sees such a thread at the same
+    /// few moments after each wait: a function that runs for less than about 1 ms right after the wait can show far too
+    /// little or too much, and the functions that run after it have the difference.
+    /// Functions that run for a millisecond or more at a time are right, and so is the total, so it does not degrade the profile.
+    /// </summary>
+    StartsAtClockTicks,
+    /// <summary>
+    /// Memory of generated code that was collected during the recording (dynamic methods, unloaded assemblies) held
+    /// another method before (Windows): which of them a sample there was in is not known, and it has the name of the last one.
+    /// </summary>
+    CodeMemoryReused,
 }
 
 /// <summary>What a cpu or wall profile from the runtime's SampleProfiler says about itself (<see cref="QualityIssueKind.RuntimeSampler"/>).</summary>
@@ -121,16 +135,18 @@ internal static class RuntimeSamplerNote
         "The share of shorter code is only a guide, the top entry too: a cheap call that runs often (a lock nobody waits for, a clock read) can show the time of the code around it. " +
         "Before you change code, time it with a Stopwatch in a run without the profiler, then remove the Stopwatch";
 
-    // On Windows there is nothing to fix, and the message says so.
-    private static readonly string CpuAdvice = OperatingSystem.IsWindows() ? NothingToFix
-        : ", or use the OS sampler (Linux with perf_event allowed, or macOS)";
+    // On Windows arm64 there is nothing to fix, and the message says so.
+    private static readonly bool NoOsSampler = OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture != Architecture.X64;
+
+    private static readonly string CpuAdvice = NoOsSampler ? NothingToFix
+        : ", or use the OS sampler (Linux with perf_event allowed, macOS, or Windows x64)";
 
     private static readonly string WallAdvice =
-        OperatingSystem.IsWindows() ? NothingToFix
-        : OperatingSystem.IsMacOS() ? ", or look at a cpu profile, which has no such limit"
+        NoOsSampler ? NothingToFix
+        : !OperatingSystem.IsLinux() ? ", or look at a cpu profile, which has no such limit"
         : ", or allow perf_event to see context switches (kernel.perf_event_paranoid 1 or lower): the wall profile of the OS has no such limit";
 
-    private const string NothingToFix = ". This is normal on Windows, not a fault of your setup";
+    private const string NothingToFix = ". This is normal on Windows arm64, not a fault of your setup";
 
     /// <summary>How the message of <see cref="AddCorrected"/> begins. scripts/sampler-check.sh looks for it.</summary>
     private const string Corrected =

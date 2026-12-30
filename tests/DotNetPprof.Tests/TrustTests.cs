@@ -256,7 +256,7 @@ public sealed class KnownWorkloadTests : IDisposable
 
         var p = Read(output.Path);
         Assert.NotEmpty(WaitsIn(p, nameof(Asleep)));
-        string[] loops = ["ThreadCpuLog.Loop", "TraceCopy.Copy", "PerfEventSource.ReaderLoop", "MacCpuSource.Read", .. OperatingSystem.IsWindows() ? [] : new[] { "ProfilerThreads.Remove" }];
+        string[] loops = ["ThreadCpuLog.Loop", "TraceCopy.Copy", "PerfEventSource.ReaderLoop", "MacCpuSource.Read", "WindowsCpuSource.Read", .. OperatingSystem.IsWindows() ? [] : new[] { "ProfilerThreads.Remove" }];
         var own = p.Sample.Where(s => Functions(p, s).Any(f => loops.Any(f.Contains))).ToList();
         Assert.True(own.Count == 0, $"{own.Sum(s => s.Value[^1]) / 1e6:0.0} ms: " + string.Join("; ", own.SelectMany(s => Functions(p, s)).Where(f => loops.Any(f.Contains)).Distinct()));
     }

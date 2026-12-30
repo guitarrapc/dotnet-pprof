@@ -44,7 +44,7 @@ For timing data, prefer the OS over the runtime. Any loss of accuracy is a regre
 
 If dotnet-pprof cannot produce accurate data, it rejects the request or fails the recording. It explains why and how to resolve the problem. It never writes a profile that looks accurate but contains incorrect values.
 
-When a source cannot measure something, dotnet-pprof takes it from one that can (the runtime's sampler knows where a thread was, the OS how much CPU it used) and says in the profile's comments what is still not exact. A profile is marked degraded when a reader could draw a wrong conclusion from it: something could not be measured in that recording, a better source was refused (with the reason and the fix), or its source can put the functions in the wrong order, as the runtime's sampler does (`How to read this cpu profile: ...`). That holds also where the user can do nothing about it, such as on Windows; the message then says so, says which values are right, and how to check the others. If dotnet-pprof cannot attribute a known portion of a value, it preserves that portion in a separate frame. Frames such as `[kernel, not sampled]` and `[truncated]` keep totals accurate.
+When a source cannot measure something, dotnet-pprof takes it from one that can (the runtime's sampler knows where a thread was, the OS how much CPU it used) and says in the profile's comments what is still not exact. A profile is marked degraded when a reader could draw a wrong conclusion from it: something could not be measured in that recording, a better source was refused (with the reason and the fix), or its source can put the functions in the wrong order, as the runtime's sampler does (`How to read this cpu profile: ...`). That holds also where the user can do nothing about it, such as the wall profile on Windows arm64; the message then says so, says which values are right, and how to check the others. If dotnet-pprof cannot attribute a known portion of a value, it preserves that portion in a separate frame. Frames such as `[kernel, not sampled]` and `[truncated]` keep totals accurate.
 
 ### 5. Keep overhead low (DP-LOW-OVERHEAD)
 
@@ -111,7 +111,7 @@ GoのpprofのAPIの形に合わせ、Goのツールを知っている人が新�
 
 正しいデータを出せないとき、dotnet-pprofは理由と対処を示して拒否するか失敗します。正しく見えて正しくないプロファイルは書きません。
 
-ある出どころで測れないものは、測れる出どころから取ります（スレッドがどこにいたかは .NET ランタイムのサンプラー、CPU をどれだけ使ったかは OS）。それでも正確でない点はプロファイルのコメントに書きます。劣化の印は、読んだ人が誤った結論を出しうるときに付けます。その記録で測れなかったものがあるとき、より良い出どころを拒否されたとき（理由と対処つき）、ランタイムのサンプラーのように、出どころが関数の順位を取り違えうるとき（`How to read this cpu profile: ...`）です。Windows のように利用者が解消できない場合も同じで、メッセージに、解消できないこと、正しい値はどれか、それ以外の値の確かめ方を書きます。値の一部が、量はわかるが割り当て先がわからないときは、捨てずに独立したフレームとして示し（`[kernel, not sampled]`、`[truncated]`）、合計を正しく保ちます。
+ある出どころで測れないものは、測れる出どころから取ります（スレッドがどこにいたかは .NET ランタイムのサンプラー、CPU をどれだけ使ったかは OS）。それでも正確でない点はプロファイルのコメントに書きます。劣化の印は、読んだ人が誤った結論を出しうるときに付けます。その記録で測れなかったものがあるとき、より良い出どころを拒否されたとき（理由と対処つき）、ランタイムのサンプラーのように、出どころが関数の順位を取り違えうるとき（`How to read this cpu profile: ...`）です。Windows arm64 のように利用者が解消できない場合も同じで、メッセージに、解消できないこと、正しい値はどれか、それ以外の値の確かめ方を書きます。値の一部が、量はわかるが割り当て先がわからないときは、捨てずに独立したフレームとして示し（`[kernel, not sampled]`、`[truncated]`）、合計を正しく保ちます。
 
 ### 5. オーバーヘッドを低く保つ（DP-LOW-OVERHEAD）
 

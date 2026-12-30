@@ -53,17 +53,28 @@ jobs:
               DOTNET_gcServer=$server limit 180 $app $check || { echo "::error::SamplerStress $check: exit code $? (142: no answer, 2: frozen, or a thread held for over 100 ms)"; exit 1; }
             done
           done
+      - name: Windows CPU sampler, stacks and stress
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          app=samples/WindowsSamplerStress/bin/Release/net10.0/WindowsSamplerStress.exe
+          for check in "unwind" "walk 10" "stress 30" "exit 50" "long 40"; do
+            echo "== $check"
+            timeout -k 5 180 $app $check || { echo "::error::WindowsSamplerStress $check: exit code $? (124: no answer, 2: frozen, 3: wrong stacks, or handles left open)"; exit 1; }
+          done
 
   native:
-    # The native part of the macOS CPU sampler in the repository is what its source gives.
+    # The native parts of the macOS and Windows CPU samplers in the repository are what their sources give.
     name: the native sampler is its source's
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
       - run: |
-          sudo apt-get install -y -q clang-18 lld-18 >/dev/null
+          sudo apt-get install -y -q clang-18 lld-18 llvm-18 >/dev/null
           ./scripts/build-native-macos.sh out
           for file in osx-arm64/libdotnet_pprof_sampler.dylib osx-x64/libdotnet_pprof_sampler.dylib; do
             cmp "out/$file" "src/DotNetPprof/runtimes/${file/\//\/native\/}"
           done
+          ./scripts/build-native-windows.sh out/win-x64
+          cmp out/win-x64/dotnet_pprof_sampler.dll src/DotNetPprof/runtimes/win-x64/native/dotnet_pprof_sampler.dll
