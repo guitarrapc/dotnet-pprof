@@ -1,0 +1,8 @@
+# The sample web app with an accurate cpu profile in Docker: docs/docker.md
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:5199:8080" # this machine only: /debug/pprof has no login in the sample
+    cap_add:
+      - PERFMON # lets the app call perf_event_open, which Docker blocks by default

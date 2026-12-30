@@ -117,7 +117,7 @@ macOS has no sampler that a process may use without administrator rights (Instru
 User-space sampling of your own process is allowed with `kernel.perf_event_paranoid` 2 or lower, the upstream default. When it is refused, `Pprof.Start` throws `ProfilerUnavailableException` with the reason and the fix (the endpoints answer 503 with it):
 
 - `kernel.perf_event_paranoid` above 2 (Debian and Ubuntu ship kernels where 3 or 4 blocks everyone): `sudo sysctl kernel.perf_event_paranoid=2`, or give the process `CAP_PERFMON`.
-- Containers: the default seccomp profile of Docker blocks `perf_event_open`. Run with `--cap-add PERFMON` (Kubernetes: `securityContext.capabilities.add: [PERFMON]`) or a seccomp profile that allows it.
+- Containers: the default seccomp profile of Docker blocks `perf_event_open`. Run with `--cap-add PERFMON` (Kubernetes: `securityContext.capabilities.add: [PERFMON]`) or a seccomp profile that allows it. A sample to run, and what to do when it is still refused: [docker.md](docker.md).
 - macOS: no rights and no entitlement are needed, as the process looks only at itself. The names need the runtime's diagnostics port, or `DOTNET_PerfMapEnabled=1` at the start.
 - Off Linux, there is no OS sampler for NativeAOT yet: the cpu and wall profiles are refused with `ProfilerUnavailableException`.
 - Under JIT the names of .NET methods come from a jitdump that the runtime is asked for through its diagnostics port. With the port off (`DOTNET_EnableDiagnostics=0`) the OS sampler is refused rather than give a profile without names; start the app with `DOTNET_PerfMapEnabled=1` to have the runtime write the names without the port (the source lines of JIT code are missing then, and the profile says so).

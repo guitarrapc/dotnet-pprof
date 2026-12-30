@@ -1,0 +1,57 @@
+# Docker: an accurate cpu profile
+
+Docker blocks `perf_event_open` by default. dotnet-pprof then takes the cpu profile from the .NET runtime's sampler, where the order of short functions is only a guide. One setting gives you the accurate one:
+
+```console
+$ docker run --cap-add PERFMON ...
+```
+
+In Compose, on the service:
+
+```yaml
+cap_add:
+  - PERFMON
+```
+
+Run the app as a non-root user, for example with `USER $APP_UID` in the Dockerfile: Microsoft's .NET images run as root unless you say so. [Why it matters](#what-the-setting-allows).
+
+## Try it
+
+With this repository, Docker and Go ([Dockerfile](../Dockerfile), [compose.yaml](../compose.yaml)):
+
+```console
+$ docker compose up --build -d
+$ while true; do curl -s -o /dev/null http://127.0.0.1:5199/cpu; done &
+$ go tool pprof -top "http://127.0.0.1:5199/debug/pprof/profile?seconds=10"
+$ kill %1; docker compose down
+```
+
+The lines above the table say who recorded it:
+
+| Line | Meaning |
+|---|---|
+| `on-CPU, sampled by the OS` | The accurate one |
+| `cpu from the .NET runtime's SampleProfiler, because ...` | `perf_event_open` was refused; the line has the reason |
+
+In this sample most of the time is SHA-256 in OpenSSL. The accurate profile shows it, in `[libcrypto.so.3]`. Without the setting there is no such entry: the time is at the endpoint that called it, `dynamicClass.lambda_method1`.
+
+## Still refused?
+
+The host has a limit too, and a container cannot change it. See it on the host with `cat /proc/sys/kernel/perf_event_paranoid`:
+
+| Value | With `--cap-add PERFMON` and a non-root user |
+|---|---|
+| 1 or lower | `profile`, `wall` and `block` come from the OS |
+| 2 | `profile` comes from the OS; `wall` from the runtime's sampler; `block` is refused |
+| 3 or 4 (Ubuntu: 4) | Refused. On the host: `sudo sysctl kernel.perf_event_paranoid=2` |
+
+The `sysctl` holds until the host restarts. It applies to the whole host: every user there can then profile their own processes.
+
+## What the setting allows
+
+- **Non-root user:** the app can profile itself. It could not sample the rest of the host when we tried it: the process does not hold the capability, Docker only stops blocking the call.
+- **Root in the container:** the process does hold it, and could sample every process on the host, and the kernel. Do not run a production container like that.
+
+You do not need `--privileged` or `seccomp=unconfined`, which open far more. Protect `/debug/pprof` in production as anywhere else: `RequireAuthorization()`, or a port that is not public.
+
+Tested with Docker Engine 29 on Linux x64. Not tested: Docker Desktop on Windows and macOS, Podman, Kubernetes (there the setting is `securityContext.capabilities.add: ["PERFMON"]`).

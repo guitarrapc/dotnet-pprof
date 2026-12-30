@@ -67,3 +67,44 @@ jobs:
           for file in osx-arm64/libdotnet_pprof_sampler.dylib osx-x64/libdotnet_pprof_sampler.dylib; do
             cmp "out/$file" "src/DotNetPprof/runtimes/${file/\//\/native\/}"
           done
+
+  docker:
+    # The sample of docs/docker.md: with its setting, the cpu profile of a non-root app comes from the OS sampler.
+    name: docker sample
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - run: docker compose up --build -d
+      - name: Exploration (temporary)
+        run: |
+          uname -r; docker version --format '{{.Server.Version}}'
+          img=$(docker compose images -q app)
+          try() { # name, docker args
+            n=$1; shift; c=$(docker run -d --rm -p 5300:8080 "$@" $img)
+            curl -s -o /dev/null --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:5300/cpu
+            (for i in $(seq 15); do curl -s -o /dev/null http://127.0.0.1:5300/cpu; done) &
+            for p in profile wall block; do
+              curl -s -o out.$p "http://127.0.0.1:5300/debug/pprof/$p?seconds=2"
+              echo "## paranoid $(cat /proc/sys/kernel/perf_event_paranoid) $n $p: $(go tool pprof -comments out.$p 2>/dev/null | grep -E 'sampled by the OS|from the OS \(Linux|off-CPU|because' | cut -c1-420 || true) $(head -c 300 out.$p | grep -a refused || true)"
+            done; wait $!; docker stop -t 2 $c >/dev/null
+          }
+          cat /proc/sys/kernel/perf_event_paranoid
+          for level in $(cat /proc/sys/kernel/perf_event_paranoid) 3 2 1; do
+            sudo sysctl -q kernel.perf_event_paranoid=$level
+            try app+cap --cap-add PERFMON
+            try root+cap --cap-add PERFMON --user 0
+          done
+      - name: The cpu profile comes from the OS sampler
+        run: |
+          sudo sysctl kernel.perf_event_paranoid=2 # Ubuntu has 4
+          curl -s -o /dev/null --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:5199/cpu
+          (while true; do curl -s -o /dev/null http://127.0.0.1:5199/cpu; done) &
+          go tool pprof -top "http://127.0.0.1:5199/debug/pprof/profile?seconds=5" | tee top.txt
+          test "$(docker compose exec -T app id -u)" != 0
+          grep -q "on-CPU, sampled by the OS" top.txt
+          grep -q "libcrypto" top.txt

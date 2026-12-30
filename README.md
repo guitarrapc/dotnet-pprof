@@ -99,6 +99,7 @@ $ go tool pprof -list "MyClass.MyMethod" cpu.pb.gz
 
 - [docs/usage.md](docs/usage.md): walkthrough from the code to the flame graph, with GIFs and screenshots, and when to use `perf` instead.
 - [docs/examples.md](docs/examples.md): find, fix and check, step by step with videos. Slow code and memory leaks, console and ASP.NET Core.
+- [docs/docker.md](docs/docker.md): the one setting for an accurate cpu profile in Docker, with a sample to run.
 - [docs/agents.md](docs/agents.md): for coding agents and scripts. Non-interactive commands, and a snippet for `AGENTS.md`.
 - [docs/native.md](docs/native.md): the OS CPU samplers (Linux perf_event, macOS), NativeAOT and generated code.
 - [docs/reference.md](docs/reference.md): details of each entry point, how it works, tested environments, all limitations.
