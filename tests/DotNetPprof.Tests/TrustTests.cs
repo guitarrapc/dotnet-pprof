@@ -258,7 +258,9 @@ public sealed class KnownWorkloadTests : IDisposable
         Assert.NotEmpty(WaitsIn(p, nameof(Asleep)));
         string[] loops = ["ThreadCpuLog.Loop", "TraceCopy.Copy", "PerfEventSource.ReaderLoop", "MacCpuSource.Read", "WindowsCpuSource.Read", .. OperatingSystem.IsWindows() ? [] : new[] { "ProfilerThreads.Remove" }];
         var own = p.Sample.Where(s => Functions(p, s).Any(f => loops.Any(f.Contains))).ToList();
-        Assert.True(own.Count == 0, $"{own.Sum(s => s.Value[^1]) / 1e6:0.0} ms: " + string.Join("; ", own.SelectMany(s => Functions(p, s)).Where(f => loops.Any(f.Contains)).Distinct()));
+        // Windows: a thread's last moment, after it said that it ends, stays in (see ProfilerThread): one sample of 1 ms, seldom.
+        // One that is not left out has 200 ms and more.
+        Assert.True(own.Sum(s => s.Value[^1]) <= (OperatingSystem.IsWindows() ? 5_000_000 : 0), $"{own.Sum(s => s.Value[^1]) / 1e6:0.0} ms: " + string.Join("; ", own.SelectMany(s => Functions(p, s)).Where(f => loops.Any(f.Contains)).Distinct()));
     }
 
     private static void GiveUp(Lock gate) => Assert.False(gate.TryEnter(50));

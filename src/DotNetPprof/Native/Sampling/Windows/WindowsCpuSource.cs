@@ -228,14 +228,17 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         $"the threads were looked at {InWindow.Ticks} times: a function that ran at only a few of those moments can be far off by chance";
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public void OpenWindow(long start)
+    public long OpenWindow(long start)
     {
         lock (_gate)
         {
-            QueryProcessCycleTime(GetCurrentProcess(), out _processCycles);
-            GetSystemTimeAsFileTime(out _opened);
             // Without a list now the threads known so far have their baseline all the same, and List gives the others theirs.
             List();
+            // The window begins only now: the wait for the reader and the list can take long (0.1 s and more where many threads
+            // come and go), and the counters are read now. What the app did meanwhile would be missing in the recording's time.
+            start = Stopwatch.GetTimestamp();
+            QueryProcessCycleTime(GetCurrentProcess(), out _processCycles);
+            GetSystemTimeAsFileTime(out _opened);
             foreach (var thread in _threads.Values)
             {
                 thread.Baseline = Cycles(thread);
@@ -243,6 +246,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             }
             _atOpen = Counters();
             _from = start;
+            return start;
         }
     }
 

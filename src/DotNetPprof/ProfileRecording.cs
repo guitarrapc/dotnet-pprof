@@ -48,9 +48,9 @@ internal sealed class ProfileRecording
         _linesMissing = parts.LinesMissing;
         _gate = gate;
         // Every part runs now: the recording begins here. What the samplers saw before is the start of the others.
-        _startTime = DateTimeOffset.UtcNow;
         _start = Stopwatch.GetTimestamp();
-        _native?.OpenWindow(_start);
+        if (_native is not null) _start = _native.OpenWindow(_start);
+        _startTime = DateTimeOffset.UtcNow - Stopwatch.GetElapsedTime(_start);
         _eventPipe?.OpenWindow();
     }
 

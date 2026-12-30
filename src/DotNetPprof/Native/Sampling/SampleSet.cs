@@ -158,8 +158,12 @@ internal interface ISampleSource : IDisposable
     /// <summary>Starts sampling. Throws <see cref="ProfilerUnavailableException"/> when the OS refuses.</summary>
     void Start();
 
-    /// <summary>The samples from <paramref name="start"/> on count (a <see cref="System.Diagnostics.Stopwatch"/> timestamp): every part of the recording runs now.</summary>
-    void OpenWindow(long start);
+    /// <summary>
+    /// Every part of the recording runs now: the samples count from <paramref name="start"/> on (a
+    /// <see cref="System.Diagnostics.Stopwatch"/> timestamp), or from a little later, if the source is not ready then.
+    /// Returns the time from which they count: the recording begins there.
+    /// </summary>
+    long OpenWindow(long start);
 
     /// <summary>The samples up to <paramref name="end"/> count; <see cref="Stop"/> follows.</summary>
     void CloseWindow(long end);

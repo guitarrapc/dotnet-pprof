@@ -162,11 +162,12 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     public string CpuComment => NativeProfileConverter.OsCpuComment;
 
     /// <summary>The samples from <paramref name="start"/> on count.</summary>
-    public void OpenWindow(long start)
+    public long OpenWindow(long start)
     {
         // The kernel time of the process from the same point (AddUnsampledKernelTime); the reader takes its own.
         _processSystemStart = SystemTimeNanos(thread: false);
         Volatile.Write(ref _from, (ulong)start);
+        return start;
     }
 
     /// <summary>The samples up to <paramref name="end"/> count; <see cref="Stop"/> follows.</summary>

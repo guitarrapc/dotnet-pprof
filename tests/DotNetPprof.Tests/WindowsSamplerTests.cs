@@ -773,6 +773,42 @@ public partial class WindowsSamplerTests
     }
 
     [Fact]
+    public void The_recording_begins_when_the_reader_is_ready_and_not_when_it_is_asked()
+    {
+        SkipElsewhere();
+        var burns = new Spinner(wait: false);
+        using ManualResetEventSlim busy = new(false), go = new(false);
+        var hold = false;
+        using var source = new WindowsCpuSource(1_000_000);
+        // Before the window no sample is taken, so the reader stands still in the change of the list.
+        source.ListHook = () =>
+        {
+            if (!Volatile.Read(ref hold)) return;
+            busy.Set();
+            go.Wait();
+        };
+        source.Start();
+        Volatile.Write(ref hold, true);
+        Assert.True(busy.Wait(10_000));
+        long start = 0;
+        var asked = Stopwatch.GetTimestamp();
+        var open = new Thread(() => start = source.OpenWindow(asked));
+        open.Start();
+        Thread.Sleep(200);
+        Volatile.Write(ref hold, false);
+        go.Set();
+        open.Join();
+        Thread.Sleep(200);
+        var end = Stopwatch.GetTimestamp();
+        source.CloseWindow(end);
+        var set = source.Stop();
+        burns.End();
+        Assert.True(Stopwatch.GetElapsedTime(asked, start).TotalMilliseconds >= 190);
+        var share = set.Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / Stopwatch.GetElapsedTime(start, end).TotalNanoseconds;
+        Assert.InRange(share, 0.5, 1.05); // it used a core all the time, if it had one
+    }
+
+    [Fact]
     public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long()
     {
         SkipElsewhere();

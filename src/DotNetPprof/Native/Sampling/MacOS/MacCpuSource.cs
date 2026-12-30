@@ -133,12 +133,13 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     }
 
     // A record's time is the clock of Stopwatch: mach_absolute_time in nanoseconds.
-    public void OpenWindow(long start)
+    public long OpenWindow(long start)
     {
         _processCpu = ProcessCpuNanos();
         _samplerCpu = (long)dpp_sampler_cpu(_native);
         _lostBefore = dpp_sampler_lost(_native);
         Volatile.Write(ref _from, start);
+        return start;
     }
 
     public void CloseWindow(long end)

@@ -137,13 +137,13 @@ internal sealed class NativeRecording
 
     /// <summary>
     /// Every sampler runs: the samples count from here (a <see cref="System.Diagnostics.Stopwatch"/> timestamp). The
-    /// ones before are of the start itself (the other samplers, the runtime's session).
+    /// ones before are of the start itself (the other samplers, the runtime's session). Returns the time from which they count.
     /// </summary>
-    public void OpenWindow(long start)
+    public long OpenWindow(long start)
     {
         _copySystemNanos = -ProfilerThreads.CopySystemNanos;
-        _cpu?.OpenWindow(start);
-        _switches?.OpenWindow(start);
+        start = _cpu?.OpenWindow(start) ?? start;
+        return _switches?.OpenWindow(start) ?? start;
     }
 
     private readonly Lock _windowGate = new();
