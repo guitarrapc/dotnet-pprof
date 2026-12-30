@@ -732,6 +732,68 @@ public partial class WindowsSamplerTests
         NativeRecording.CheckLoss(ProfileKind.Cpu, set, "CPU samples");
     }
 
+    [Fact]
+    public void What_happens_after_the_end_is_not_the_recording_s_while_the_reader_changes_the_list()
+    {
+        SkipElsewhere();
+        using ManualResetEventSlim work = new(false), busy = new(false), go = new(false);
+        var (hold, stop, id) = (false, false, 0);
+        var worker = new Thread(() =>
+        {
+            id = (int)WindowsInterop.GetCurrentThreadId();
+            work.Wait();
+            while (!Volatile.Read(ref stop)) { }
+        }) { IsBackground = true };
+        worker.Start();
+        using var source = new WindowsCpuSource(1_000_000);
+        source.ListHook = () =>
+        {
+            if (!Volatile.Read(ref hold)) return;
+            busy.Set();
+            go.Wait();
+        };
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        Thread.Sleep(300);
+        Volatile.Write(ref hold, true);
+        Assert.True(busy.Wait(10_000));
+        var close = new Thread(() => source.CloseWindow(Stopwatch.GetTimestamp()));
+        close.Start();
+        var closed = close.Join(5_000);
+        work.Set();
+        Thread.Sleep(120);
+        Volatile.Write(ref hold, false);
+        go.Set();
+        close.Join();
+        var set = source.Stop();
+        Volatile.Write(ref stop, true);
+        worker.Join();
+        Assert.True(closed, "the end of the window waited for the reader");
+        Assert.InRange(set.Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6, 0, 10);
+    }
+
+    [Fact]
+    public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long()
+    {
+        SkipElsewhere();
+        var burns = new Spinner(wait: false);
+        using var source = new WindowsCpuSource(1_000_000);
+        source.CloseHook = () => Thread.Sleep(150); // as when the thread that closes the window loses its core
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        source.FailingLists = int.MaxValue;
+        Thread.Sleep(50); // a list that had begun
+        var unlisted = new Thread(() => { for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 80;) { } });
+        unlisted.Start();
+        unlisted.Join();
+        Thread.Sleep(100);
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        var set = source.Stop();
+        burns.End();
+        // It can have lost its core for some of the 80 ms, but not for most.
+        Assert.InRange(set.Stacks.Where(s => s.Tid == 0).Sum(s => s.Value) / 1e6, 40, 130);
+    }
+
     [LibraryImport("ntdll")] private static partial int LdrLockLoaderLock(uint flags, out uint disposition, out nuint cookie);
     [LibraryImport("ntdll")] private static partial int LdrUnlockLoaderLock(uint flags, nuint cookie);
     [LibraryImport("kernel32")] private static partial uint SuspendThread(nint thread);

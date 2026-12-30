@@ -108,6 +108,64 @@ public class MissingNamesTests
     }
 
     [Fact]
+    public void WhatTheReaderDoesAcrossTheEndCountsUpToTheEnd()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        using ManualResetEventSlim opened = new(false), busy = new(false);
+        void InTheKernel()
+        {
+            if (!opened.IsSet || busy.IsSet) return;
+            busy.Set();
+            Read(TimeSpan.FromMilliseconds(800));
+        }
+        using var source = new Native.Sampling.Linux.PerfEventSource(1_000_000, 16, InTheKernel, Native.Sampling.Linux.PerfMode.Cpu) { WaitForWindow = true };
+        try { source.Start(); }
+        catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); }
+        source.OpenWindow(System.Diagnostics.Stopwatch.GetTimestamp());
+        opened.Set();
+        Assert.True(busy.Wait(10_000));
+        Thread.Sleep(200);
+        source.CloseWindow(System.Diagnostics.Stopwatch.GetTimestamp());
+        source.Stop();
+        Assert.InRange(source.SystemTime.Reader / 1e6, 20, 450); // 200 of the 800 ms, if it had a core all the time
+    }
+
+    private static void Read(TimeSpan time)
+    {
+        using var zero = File.OpenRead("/dev/zero");
+        var buffer = new byte[1 << 20];
+        for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.Elapsed < time;) zero.ReadExactly(buffer);
+    }
+
+    [Fact]
+    public void AWindowThatOpensAndClosesWhileTheReaderSleepsHasNoTimeOfIt()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        // The reader sleeps for 10 ms at a time and scans every 100 ms: some of these are in the sleep right before a scan.
+        for (var after = 86; after <= 104; after += 2)
+        {
+            long scanned = 0;
+            var closed = false;
+            void InTheKernel()
+            {
+                if (Volatile.Read(ref closed)) Read(TimeSpan.FromMilliseconds(50));
+                Volatile.Write(ref scanned, System.Diagnostics.Stopwatch.GetTimestamp());
+            }
+            using var source = new Native.Sampling.Linux.PerfEventSource(1_000_000, 16, InTheKernel, Native.Sampling.Linux.PerfMode.Cpu) { WaitForWindow = true };
+            try { source.Start(); }
+            catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); }
+            Thread.Sleep(20);
+            while (System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref scanned)).TotalMilliseconds < after) Thread.Sleep(1);
+            source.OpenWindow(System.Diagnostics.Stopwatch.GetTimestamp());
+            source.CloseWindow(System.Diagnostics.Stopwatch.GetTimestamp());
+            Volatile.Write(ref closed, true);
+            Thread.Sleep(100); // the thread that stops is late
+            source.Stop();
+            Assert.InRange(source.SystemTime.Reader / 1e6, 0, 10);
+        }
+    }
+
+    [Fact]
     public void WhatTheReaderDoesAfterTheEndIsNotTakenFromTheAppsKernelTime()
     {
         Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
@@ -116,9 +174,7 @@ public class MissingNamesTests
         void InTheKernel()
         {
             if (!Volatile.Read(ref closed)) return;
-            using var zero = File.OpenRead("/dev/zero");
-            var buffer = new byte[1 << 20];
-            for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.ElapsedMilliseconds < 300;) zero.ReadExactly(buffer);
+            Read(TimeSpan.FromMilliseconds(300));
         }
         using var source = new Native.Sampling.Linux.PerfEventSource(1_000_000, 16, InTheKernel, Native.Sampling.Linux.PerfMode.Cpu) { WaitForWindow = true };
         try { source.Start(); }

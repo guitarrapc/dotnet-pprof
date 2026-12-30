@@ -83,9 +83,12 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private readonly ManualResetEvent _stop = new(false), _watchStop = new(false);
     private readonly AutoResetEvent _data = new(false);
     private readonly Lock _gate = new();
-    // For a change of _threads, inside _gate. Never held during anything long (a list from Windows, the walk of a stack):
-    // the end of the window waits for it.
-    private readonly Lock _listGate = new();
+    // The threads of the last list, for the end of the window, which waits for no lock: whoever holds one can lose its core.
+    // CloseWindow sets _to and then takes this array. The reader replaces it, and closes the handles of the threads that are
+    // no longer in it only at the next list, if _to is not set by then: so either CloseWindow has the new array, or the
+    // handles stay open to the end (Dispose).
+    private ThreadState[] _current = [];
+    private readonly List<ThreadState> _ended = []; // without a slot, gone from _threads, handle still open
     private readonly ProfilerThreadWatch _own = ProfilerThreads.Watch();
     private int _running;
     private NativeSampler* _native;
@@ -97,6 +100,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private bool _disposed;
     private uint _loopResult;
     private long _from = long.MaxValue, _to = long.MaxValue; // under _gate
+    private long _closed;          // when the process's cycles were read at the end of the window
     private ulong _processCycles; // of the process: when the window opened, then those in the window
     private long _opened; // the system time at which the window opened, as the creation times of threads have it
     private (ulong Ticks, ulong Lost) _atOpen, _atClose; // the counters of the loop, which counts from its start
@@ -119,6 +123,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     internal IncompleteStack? IncompleteHook;
     internal delegate void RecordTaken(NativeRecord* record);
     internal RecordTaken? RecordHook;
+    /// <summary>For tests: while the reader changes the list of the threads; and between the CPU time of the process and of the threads at the end.</summary>
+    internal Action? ListHook, CloseHook;
 
     /// <param name="periodNanos">The time between two looks at the threads, on average.</param>
     /// <param name="onList">Called about every 100 ms while sampling (the modules, for the symbols).</param>
@@ -245,18 +251,17 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     {
         // All of it now, one after the other, and nothing that waits for the reader, which can be busy with a buffer full of
         // samples: what the app does meanwhile is not the recording's, nor are the samples lost then.
-        Volatile.Write(ref _to, end);
+        Interlocked.Exchange(ref _to, end); // before the read of _current, see there
         Volatile.Write(ref _native->Stopping, 1);
         _atClose = Counters();
         QueryProcessCycleTime(GetCurrentProcess(), out var cycles);
         _processCycles = cycles - _processCycles;
-        lock (_listGate) // the reader has it only while it adds and removes threads
+        _closed = Stopwatch.GetTimestamp();
+        CloseHook?.Invoke();
+        foreach (var thread in _current)
         {
-            foreach (var thread in _threads.Values)
-            {
-                thread.AtClose = Cycles(thread);
-                thread.WokenEnd = Woken(thread);
-            }
+            thread.AtClose = Cycles(thread);
+            thread.WokenEnd = Woken(thread);
         }
         _stop.Set();
     }
@@ -409,6 +414,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool List()
     {
+        if (Volatile.Read(ref _to) != long.MaxValue) return true;
+        foreach (var thread in _ended) CloseHandle(thread.Handle);
+        _ended.Clear();
         // Free: the loop writes no more samples of it, and those that it wrote are taken now, while the thread is known.
         var free = _retiring.FindAll(t => Volatile.Read(ref _native->Slots[t.Slot].State) == NativeSlot.Free);
         Drain();
@@ -426,46 +434,47 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         // another thread only when nobody holds a handle of the first any more, so a listed thread stays the same one.
         var own = _own.Threads;
         var now = Stopwatch.GetTimestamp();
-        lock (_listGate)
+        if (Volatile.Read(ref _to) != long.MaxValue) return true; // closed meanwhile: the threads stay as they were then
+        ListHook?.Invoke();
+        foreach (var tid in _listed)
         {
-            if (Volatile.Read(ref _to) != long.MaxValue) return true; // closed meanwhile: the threads stay as they were then
-            foreach (var tid in _listed)
+            if (_threads.ContainsKey(tid)) continue;
+            var handle = OpenThread(ThreadSuspendResume | ThreadGetContext | ThreadQueryLimitedInformation, 0, (uint)tid);
+            if (handle == 0) continue; // ended meanwhile
+            var thread = new ThreadState { Tid = tid, Handle = handle, Name = ThreadName(handle), Own = own.Did(tid, now) };
+            _threads[tid] = thread;
+            // It ran before the window opened, but no list then had it: what it used until now is not known to be the window's.
+            if (_from != long.MaxValue && (GetThreadTimes(handle, out var created, out _, out _, out _) == 0 || created < _opened)) thread.Baseline = Cycles(thread);
+            if (thread.Own) continue;
+            if (!_freeSlots.TryPop(out var slot))
             {
-                if (_threads.ContainsKey(tid)) continue;
-                var handle = OpenThread(ThreadSuspendResume | ThreadGetContext | ThreadQueryLimitedInformation, 0, (uint)tid);
-                if (handle == 0) continue; // ended meanwhile
-                var thread = new ThreadState { Tid = tid, Handle = handle, Name = ThreadName(handle), Own = own.Did(tid, now) };
-                _threads[tid] = thread;
-                // It ran before the window opened, but no list then had it: what it used until now is not known to be the window's.
-                if (_from != long.MaxValue && (GetThreadTimes(handle, out var created, out _, out _, out _) == 0 || created < _opened)) thread.Baseline = Cycles(thread);
-                if (thread.Own) continue;
-                if (!_freeSlots.TryPop(out var slot))
-                {
-                    if (_native->SlotCount == MaxThreads) { _unlisted++; continue; } // its CPU time is still counted
-                    slot = (int)_native->SlotCount;
-                }
-                thread.Slot = slot;
-                ref var s = ref _native->Slots[slot];
-                s = new NativeSlot { Thread = handle, Tid = (uint)tid };
-                Volatile.Write(ref s.State, NativeSlot.Live);
-                if (slot == _native->SlotCount) Volatile.Write(ref _native->SlotCount, _native->SlotCount + 1);
+                if (_native->SlotCount == MaxThreads) { _unlisted++; continue; } // its CPU time is still counted
+                slot = (int)_native->SlotCount;
             }
-            foreach (var (tid, thread) in _threads)
-            {
-                if (!thread.Own && own.Did(tid, now))
-                {
-                    // It said only after it was listed that it is the profiler's. No sample of it is taken (see Take) any more.
-                    thread.Own = true;
-                    if (thread.Slot >= 0) Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
-                }
-                if (_listed.Contains(tid)) continue;
-                _threads.Remove(tid);
-                Finish(thread);
-                if (thread.Slot < 0) { Count(thread); CloseHandle(thread.Handle); continue; }
-                Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
-                _retiring.Add(thread);
-            }
+            thread.Slot = slot;
+            ref var s = ref _native->Slots[slot];
+            s = new NativeSlot { Thread = handle, Tid = (uint)tid };
+            Volatile.Write(ref s.State, NativeSlot.Live);
+            if (slot == _native->SlotCount) Volatile.Write(ref _native->SlotCount, _native->SlotCount + 1);
         }
+        foreach (var (tid, thread) in _threads)
+        {
+            if (!thread.Own && own.Did(tid, now))
+            {
+                // It said only after it was listed that it is the profiler's. No sample of it is taken (see Take) any more.
+                thread.Own = true;
+                if (thread.Slot >= 0) Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
+            }
+            if (_listed.Contains(tid)) continue;
+            _threads.Remove(tid);
+            thread.End = Cycles(thread); // it had ended before the look at _to above: all of it is in the window
+            Finish(thread);
+            if (thread.Slot < 0) { Count(thread); _ended.Add(thread); continue; }
+            Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
+            _retiring.Add(thread);
+        }
+        // From here on nobody finds the ended threads any more. (Exchange: the look at _to in the next list comes after it.)
+        Interlocked.Exchange(ref _current, [.. _threads.Values]);
         return true;
     }
 
@@ -498,7 +507,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Finish(ThreadState thread)
     {
-        thread.End ??= AtEnd(thread, thread.AtClose ?? Cycles(thread));
+        // Listed just as the window closed, so not among those whose counters were read then: what its samples say. The rest
+        // of its time is in that of the process.
+        thread.End ??= _to == long.MaxValue ? Cycles(thread) : thread.AtClose is { } then ? AtEnd(thread, then) : Math.Max(thread.Last, thread.Baseline);
         thread.Name = ThreadName(thread.Handle) ?? thread.Name;
         thread.Counted = _from != long.MaxValue;
     }
@@ -569,11 +580,13 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         {
             Drain();
             foreach (var thread in _threads.Values.Concat(_retiring)) Share(thread);
-            ulong after = 0; // used from the end of the window until its counters were read
+            // What the threads used from the end of the window until the process's cycles were read is in those. Their own
+            // counters were read after that, so they can have used more since: no thread used more than one core.
+            ulong after = 0, most = _to == long.MaxValue ? 0 : (ulong)(Stopwatch.GetElapsedTime(_to, Math.Max(_to, _closed)).TotalNanoseconds / s_nanosPerCycle.Value);
             foreach (var thread in _threads.Values)
             {
                 Finish(thread);
-                if (thread.AtClose is { } then && then > thread.End) after += then - thread.End.Value;
+                if (thread.AtClose is { } then && then > thread.End) after += Math.Min(then - thread.End.Value, most);
             }
             _processCycles -= Math.Min(_processCycles, after);
             Statistics = *_native;
@@ -610,7 +623,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
         _own.Dispose();
         foreach (var thread in _threads.Values) CloseHandle(thread.Handle);
-        foreach (var thread in _retiring) CloseHandle(thread.Handle);
+        foreach (var thread in _retiring.Concat(_ended)) CloseHandle(thread.Handle);
+        _ended.Clear();
         _threads.Clear();
         _retiring.Clear();
         if (_process != 0) CloseHandle(_process);
