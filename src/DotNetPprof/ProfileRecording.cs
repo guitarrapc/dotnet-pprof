@@ -347,7 +347,7 @@ internal sealed class ProfileRecording
                 // The better profile can be had: this says why it was not, and the fix.
                 if (kind == ProfileKind.Cpu && _cpuFallback is not null)
                     profile.AddIssue(QualityIssueKind.SamplerFallback, "cpu from the .NET runtime's SampleProfiler, because " + _cpuFallback.TrimEnd('.') +
-                        ". Native code has no frames of its own in it, and short functions can be misplaced.", degrades: true);
+                        ". Native code has no frames of its own in it.", degrades: true);
                 if (kind == ProfileKind.Wall && _wallFallback is not null)
                     profile.AddIssue(QualityIssueKind.SamplerFallback, WallFallbackMessage(_wallFallback), degrades: true);
                 result[kind] = profile;
