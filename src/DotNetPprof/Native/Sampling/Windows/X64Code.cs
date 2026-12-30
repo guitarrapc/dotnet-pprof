@@ -54,13 +54,21 @@ internal static class X64Code
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static bool JumpsAway(ReadOnlySpan<byte> code)
     {
-        var i = (code[0] & 0xF0) == 0x40 ? 1 : 0;
+        var i = code.Length > 0 && (code[0] & 0xF0) == 0x40 ? 1 : 0;
         return code.Length > i + 1 && code[i] == 0xFF && (code[i + 1] & 0x38) == 0x20;
     }
 
     /// <summary>The length of the instruction at the start of <paramref name="code"/>, 0 when it is none that a compiler makes, or is cut off.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static int Length(ReadOnlySpan<byte> code)
+    {
+        var length = Told(code);
+        return length <= code.Length ? length : 0;
+    }
+
+    // The length that the bytes there are tell, also where the end is not among them.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int Told(ReadOnlySpan<byte> code)
     {
         var i = 0;
         bool operand16 = false, wide = false;
@@ -121,7 +129,6 @@ internal static class X64Code
         };
     }
 
-    // The slices the caller gives are longer than any instruction, except at the end of the memory.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int Fits(int length) => length;
 
@@ -151,6 +158,51 @@ internal static class X64Code
         }
         else if (mode == 0 && rm == 5) length += 4;
         return length + (mode == 1 ? 1 : mode == 2 ? 4 : 0) + immediate;
+    }
+
+    /// <summary>
+    /// The frame of a method that never returns (it only throws), from its beginning: pushes and <c>sub rsp</c>. Methods
+    /// begin at a multiple of 16, and the instructions from there must come to the address exactly.
+    /// </summary>
+    /// <param name="bytes">The code before the address and some of it after, if there is any.</param>
+    /// <param name="from">The address of the first byte.</param>
+    /// <param name="end">Where in it the address is.</param>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static Frame? FrameFromStart(ReadOnlySpan<byte> bytes, ulong from, int end)
+    {
+        Span<byte> pops = stackalloc byte[8];
+        for (var start = end - 1; start > 0; start--)
+        {
+            // A method begins at a multiple of 16; a funclet right behind a return, a jump or an int3.
+            if (((from + (ulong)start) & 15) != 0 && bytes[start - 1] is not (0xC3 or 0xCC)) continue;
+            if (!BeginsFrame(bytes[start..])) continue;
+            // The JIT pushes in one order: r15 .. r12, rdi, rsi, rbp, rbx, or rbp first.
+            int i = start, count = 0, previous = 99;
+            var ordered = true;
+            while (i < end && count < 8 && bytes[i..] is [>= 0x50 and <= 0x57, ..] or [0x41, >= 0x54 and <= 0x57, ..])
+            {
+                var extended = bytes[i] == 0x41;
+                var register = (bytes[extended ? i + 1 : i] & 7) + (extended ? 8 : 0);
+                if (!(register == 5 && count == 0))
+                {
+                    ordered &= register < previous && register is 3 or 5 or 6 or 7 or >= 12;
+                    previous = register;
+                }
+                pops[7 - count++] = (byte)register;
+                i += extended ? 2 : 1;
+            }
+            // A method that calls has room for the arguments of the callee, and the stack is aligned then. (The code can end
+            // in the middle of an instruction: at the end of its memory, or what looked like the beginning was none.)
+            int allocated;
+            if (bytes[i..] is [0x48, 0x83, 0xEC, var small, ..]) allocated = (sbyte)small;
+            else if (bytes[i..] is [0x48, 0x81, 0xEC, _, _, _, _, ..]) allocated = BinaryPrimitives.ReadInt32LittleEndian(bytes[(i + 3)..]);
+            else continue;
+            if (!ordered || allocated < 32 || (allocated + count * 8 + 8) % 16 != 0) continue;
+            // (Two int3 in a row are the gap between two methods.)
+            while (i < end && bytes[i..] is not [0xCC, 0xCC, ..] && Length(bytes[i..]) is var length and > 0) i += length;
+            if (i == end) return new Frame(false, allocated, pops[(8 - count)..].ToArray());
+        }
+        return null;
     }
 
     /// <summary>True when the bytes before a return address, which are at the end of <paramref name="before"/>, can be a call.</summary>

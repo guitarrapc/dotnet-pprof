@@ -31,8 +31,8 @@ internal static unsafe partial class WindowsInterop
     [LibraryImport("kernel32")] public static partial int QueryProcessCycleTime(nint process, out ulong cycles);
     [LibraryImport("kernel32")] public static partial int GetThreadTimes(nint thread, out long created, out long ended, out long kernel, out long user);
     [LibraryImport("kernel32")] public static partial void GetSystemTimeAsFileTime(out long time);
-    [LibraryImport("kernel32")] public static partial int GetThreadDescription(nint thread, out char* description);
-    [LibraryImport("kernel32")] public static partial nint LocalFree(nint memory);
+    [LibraryImport("kernel32")] private static partial nint LocalFree(nint memory);
+    [LibraryImport("kernel32", SetLastError = true)] private static partial nint CreateWaitableTimerExW(void* attributes, char* name, uint flags, uint access);
     [LibraryImport("kernel32", SetLastError = true)] public static partial void* VirtualAlloc(void* address, nuint size, uint type, uint protect);
     [LibraryImport("kernel32")] public static partial int VirtualFree(void* address, nuint size, uint type);
     [LibraryImport("kernel32", SetLastError = true)] public static partial int ReadProcessMemory(nint process, ulong address, void* buffer, nuint size, nuint* read);
@@ -43,6 +43,34 @@ internal static unsafe partial class WindowsInterop
     [LibraryImport("kernel32")] public static partial int PssWalkMarkerCreate(nint allocator, out nint marker);
     [LibraryImport("kernel32")] public static partial int PssWalkMarkerFree(nint marker);
     [LibraryImport("kernel32")] public static partial int PssWalkSnapshot(nint snapshot, int kind, nint marker, byte* buffer, int length);
+
+    /// <summary>A timer that ends within about half a millisecond of its time (Windows 10 1803, Windows Server 2019), or 0.</summary>
+    public static nint HighResolutionTimer()
+    {
+        const uint highResolution = 2, allAccess = 0x1F0003;
+        return CreateWaitableTimerExW(null, null, highResolution, allAccess);
+    }
+
+    // Windows Server 2016 and Windows 10 1607 have it in KernelBase.dll only.
+    private static readonly delegate* unmanaged[Stdcall]<nint, char**, int> s_getThreadDescription =
+        (delegate* unmanaged[Stdcall]<nint, char**, int>)Export("GetThreadDescription", "kernel32.dll", "KernelBase.dll");
+
+    /// <summary>The address of a function in the first of the libraries that has it, or 0.</summary>
+    internal static nint Export(string function, params ReadOnlySpan<string> libraries)
+    {
+        foreach (var library in libraries)
+            if (NativeLibrary.TryLoad(library, out var handle) && NativeLibrary.TryGetExport(handle, function, out var address)) return address;
+        return 0;
+    }
+
+    /// <summary>The name that a thread was given, or null.</summary>
+    public static string? ThreadName(nint handle)
+    {
+        char* text;
+        if (s_getThreadDescription == null || s_getThreadDescription(handle, &text) < 0 || text == null) return null;
+        try { return new string(text) is { Length: > 0 } name ? name : null; }
+        finally { LocalFree((nint)text); }
+    }
 
     /// <summary>
     /// Copies memory of this process. False, not an access violation, where it is not mapped (any more): code that was
@@ -83,7 +111,7 @@ internal struct NativeSlot
 internal unsafe struct NativeRecord
 {
     public const uint Wrap = 0xFFFFFFFF;
-    public const uint StackCut = 1, StackUnreadable = 2;
+    public const uint StackCut = 1, StackUnreadable = 2, NotStopped = 4;
     public uint Size;
     public uint Tid;
     public long Time;
@@ -101,6 +129,7 @@ internal unsafe struct NativeSampler
     public nint Stop;
     public nint WatchStop;
     public nint Data;
+    public nint Timer;
     public NativeSlot* Slots;
     public byte* Ring;
     public ulong RingSize;

@@ -27,11 +27,9 @@ IMPORT int WINAPI ReadProcessMemory(HANDLE, const void *, void *, u64, u64 *);
 IMPORT int WINAPI QueryThreadCycleTime(HANDLE, u64 *);
 IMPORT int WINAPI QueryPerformanceCounter(i64 *);
 IMPORT u64 WINAPI VirtualQuery(const void *, void *, u64);
-IMPORT HANDLE WINAPI CreateWaitableTimerExW(void *, const void *, u32, u32);
 IMPORT int WINAPI SetWaitableTimer(HANDLE, const i64 *, int, void *, void *, int);
 IMPORT u32 WINAPI WaitForMultipleObjects(u32, const HANDLE *, int, u32);
 IMPORT u32 WINAPI WaitForSingleObject(HANDLE, u32);
-IMPORT int WINAPI CloseHandle(HANDLE);
 IMPORT int WINAPI SetEvent(HANDLE);
 IMPORT int WINAPI SetThreadPriority(HANDLE, int);
 IMPORT u32 WINAPI SetThreadIdealProcessor(HANDLE, u32);
@@ -41,8 +39,6 @@ IMPORT int WINAPI QueryPerformanceFrequency(i64 *);
 #define CURRENT_PROCESS ((HANDLE)(i64)-1)
 #define CURRENT_THREAD ((HANDLE)(i64)-2)
 #define THREAD_PRIORITY_TIME_CRITICAL 15
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 2
-#define TIMER_ALL_ACCESS 0x1F0003
 
 #if defined(_M_X64)
 #define CONTEXT_SIZE 1232
@@ -83,7 +79,7 @@ typedef struct
     u64 regs[REG_COUNT];
 } Record;
 enum { WRAP = 0xFFFFFFFFu };
-enum { STACK_CUT = 1, STACK_UNREADABLE = 2 };
+enum { STACK_CUT = 1, STACK_UNREADABLE = 2, NOT_STOPPED = 4 }; // NOT_STOPPED: no stack and no registers
 
 typedef struct
 {
@@ -91,6 +87,7 @@ typedef struct
     HANDLE stop;         // manual-reset event: ends the loop
     HANDLE watch_stop;   // manual-reset event: ends the watcher. Set once the loop has ended: it may hold a thread, and be stuck, to its end
     HANDLE data;         // auto-reset event: set when the buffer is half full
+    HANDLE timer;        // high resolution, made by the managed side: a Windows without it is refused before the start
     Slot *slots;
     u8 *ring;
     u64 ring_size;       // a power of two
@@ -198,9 +195,26 @@ static u8 *reserve(Sampler *s, u64 bytes)
 // ExitProcess ends every other thread first, and only then the thread that called it. If this loop ended right after it had
 // suspended that thread, nobody would be left to resume it, and the process would stay for ever (2 of 1000 exits did). It
 // has the loader lock while it ends the threads, so a thread is only suspended by who has that lock. The lock is only
-// tried: this loop never waits for it, and leaves the sample out instead.
+// tried: this loop never waits for it, and says instead that it has no sample (not_stopped).
 #define LOCK_TRY_ONLY 2
 #define LOCK_TAKEN 1
+
+// The thread was on a CPU, but where is not known. It must be said: without this record the time until its next sample,
+// however long (a library that takes half a second to load has the lock all the while), would be given to that sample's stack.
+static void not_stopped(Sampler *s, Record *record, const Slot *slot, u64 cycles, i64 interval)
+{
+    u32 i;
+    s->failed++;
+    QueryPerformanceCounter(&record->time);
+    record->tid = slot->tid;
+    record->cycles = cycles;
+    record->interval = interval;
+    record->stack_bytes = 0;
+    record->flags = NOT_STOPPED;
+    for (i = 0; i < REG_COUNT; i++) record->regs[i] = 0;
+    record->size = sizeof(Record);
+    __atomic_store_n(&s->written, s->written + record->size, __ATOMIC_RELEASE);
+}
 
 static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context)
 {
@@ -215,10 +229,10 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
         u32 disposition = 0;
         u64 cookie = 0;
         int taken;
-        if (s->lock_loader(LOCK_TRY_ONLY, &disposition, &cookie) < 0 || disposition != LOCK_TAKEN) { s->failed++; return; }
+        if (s->lock_loader(LOCK_TRY_ONLY, &disposition, &cookie) < 0 || disposition != LOCK_TAKEN) { not_stopped(s, record, slot, cycles, interval); return; }
         taken = capture(s, slot, context, (u8 *)(record + 1), &record->stack_bytes, &record->flags, &record->time);
         s->unlock_loader(0, cookie);
-        if (!taken) { s->failed++; return; }
+        if (!taken) { not_stopped(s, record, slot, cycles, interval); return; }
         // The first sample of a thread, or one that runs on another stack now (a fiber).
         if (regs[REG_SP] >= slot->stack_low && regs[REG_SP] < slot->stack_high) break;
         if (!find_stack(slot, regs[REG_SP])) break;
@@ -282,12 +296,10 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
     if (share < MOST_SHARE) share = MOST_SHARE;
     QueryPerformanceFrequency(&frequency);
     QueryThreadCycleTime(CURRENT_THREAD, &used);
-    HANDLE timer = CreateWaitableTimerExW(0, 0, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (!timer) return GetLastError();
     // The suspended thread must not wait for this one to get a core back.
     SetThreadPriority(CURRENT_THREAD, THREAD_PRIORITY_TIME_CRITICAL);
     handles[0] = s->stop;
-    handles[1] = timer;
+    handles[1] = s->timer;
     for (;;)
     {
         i64 due, before, now, period = s->period;
@@ -301,7 +313,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         due = -due;
         // Every time on another core: where all are busy, the thread that has to make room is not always the same one.
         SetThreadIdealProcessor(CURRENT_THREAD, (u32)(s->ticks % s->processors));
-        if (!SetWaitableTimer(timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
+        if (!SetWaitableTimer(s->timer, &due, 0, 0, 0, 0)) { result = GetLastError(); break; }
         woke = WaitForMultipleObjects(2, handles, 0, 0xFFFFFFFFu);
         if (woke != 1) { if (woke != 0) result = GetLastError(); break; }
         QueryPerformanceCounter(&before);
@@ -334,7 +346,6 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         busy += ((i64)(own - used) - busy) / 16;
         used = own;
     }
-    CloseHandle(timer);
     return result;
 }
 

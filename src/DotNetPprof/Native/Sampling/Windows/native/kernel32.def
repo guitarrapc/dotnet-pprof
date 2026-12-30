@@ -7,11 +7,9 @@ ReadProcessMemory
 QueryThreadCycleTime
 QueryPerformanceCounter
 VirtualQuery
-CreateWaitableTimerExW
 SetWaitableTimer
 WaitForMultipleObjects
 WaitForSingleObject
-CloseHandle
 SetEvent
 SetThreadPriority
 GetLastError

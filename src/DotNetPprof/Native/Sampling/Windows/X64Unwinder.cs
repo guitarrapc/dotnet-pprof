@@ -29,6 +29,11 @@ internal sealed unsafe class X64Unwinder
         public Function? Parent; // chained unwind info
     }
 
+    // There is an entry, or a table, but it could not be read, or has a form that is not known. That is not "no entry": a
+    // function without one has its return address on top of the stack, and taking this one for it could end the walk at
+    // some zero there as if it had come to the thread's start.
+    private static readonly Function s_unknown = new();
+
     // Per address looked up, dropped every second: code can be freed and other code take its place.
     private readonly Dictionary<ulong, Function?> _byAddress = [];
     private readonly Dictionary<(ulong Image, int Entry), Function?> _byEntry = [];
@@ -43,6 +48,9 @@ internal sealed unsafe class X64Unwinder
     private readonly Stack<ulong> _ways = new();
     private readonly List<ulong> _switches = [];
     private long _cleared = Environment.TickCount64;
+
+    /// <summary>Stacks given up because reading their code failed in a way that was not foreseen: for tests.</summary>
+    internal long Faults { get; private set; }
 
     private byte* _stack;
     private ulong _low, _high;
@@ -75,7 +83,16 @@ internal sealed unsafe class X64Unwinder
             var leaf = count == 0;
             frames[count++] = pc;
             var sp = registers[Rsp];
-            if (!Step(registers, leaf) || registers[Rsp] <= sp) break;
+            try
+            {
+                if (!Step(registers, leaf) || registers[Rsp] <= sp) break;
+            }
+            // Code that nobody has seen here yet must cost the outer callers of one stack at most, and never the app.
+            catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException or OverflowException)
+            {
+                Faults++;
+                break;
+            }
         }
         return count;
     }
@@ -91,6 +108,7 @@ internal sealed unsafe class X64Unwinder
         if (region.Table is null) return StepGenerated(r, pc, region, leaf);
         // A function without a table keeps the stack pointer where it was at the call.
         if (Find(lookup, region) is not { } f) return Pop(r, Rip);
+        if (f == s_unknown) return false;
         return StepWith(f, r, leaf);
     }
 
@@ -323,6 +341,7 @@ internal sealed unsafe class X64Unwinder
         return region;
     }
 
+    private const uint MaxTable = 256 << 20;
     private string _moduleError = "";
     private bool _behind;
 
@@ -344,8 +363,9 @@ internal sealed unsafe class X64Unwinder
         if (!_tables.TryGetValue((image, stamp), out var table))
         {
             uint rva = BinaryPrimitives.ReadUInt32LittleEndian(pe[(24 + 112 + 3 * 8)..]), bytes = BinaryPrimitives.ReadUInt32LittleEndian(pe[(24 + 112 + 3 * 8 + 4)..]);
-            table = new byte[bytes is > 0 and < 64 << 20 ? bytes / 12 * 12 : 0];
-            if (table.Length > 0 && !TryRead(image + rva, table)) table = [];
+            if (bytes > MaxTable) { _moduleError = $"a table of {bytes} bytes"; return null; }
+            table = new byte[bytes / 12 * 12];
+            if (table.Length > 0 && !TryRead(image + rva, table)) { _moduleError = $"table at {rva:x} unreadable"; return null; } // the next look tries again
             _tables[(image, stamp)] = table;
         }
         return new Region(image, image + size, true, table);
@@ -553,10 +573,7 @@ internal sealed unsafe class X64Unwinder
         return false;
     }
 
-    /// <summary>
-    /// The frame of a method that never returns (it only throws), from its beginning: pushes and <c>sub rsp</c>. Methods
-    /// begin at a multiple of 16, and the instructions from there must come to the address exactly.
-    /// </summary>
+    /// <summary><see cref="X64Code.FrameFromStart"/> of the method that the address is in.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private X64Code.Frame? FrameFromStart(ulong pc, Region region)
     {
@@ -564,39 +581,7 @@ internal sealed unsafe class X64Unwinder
         var from = Math.Max(region.Start, pc - Back);
         var bytes = _before.AsSpan(0, (int)Math.Min(Back + 32, region.End - from));
         if (!TryRead(from, bytes)) return null;
-        var end = (int)(pc - from);
-        Span<byte> pops = stackalloc byte[8];
-        for (var start = end - 1; start > 0; start--)
-        {
-            // A method begins at a multiple of 16; a funclet right behind a return, a jump or an int3.
-            if (((from + (ulong)start) & 15) != 0 && bytes[start - 1] is not (0xC3 or 0xCC)) continue;
-            if (!X64Code.BeginsFrame(bytes[start..])) continue;
-            // The JIT pushes in one order: r15 .. r12, rdi, rsi, rbp, rbx, or rbp first.
-            int i = start, count = 0, previous = 99;
-            var ordered = true;
-            while (i < end && count < 8 && (bytes[i] is >= 0x50 and <= 0x57 || (bytes[i] == 0x41 && bytes[i + 1] is >= 0x54 and <= 0x57)))
-            {
-                var extended = bytes[i] == 0x41;
-                var register = (bytes[extended ? i + 1 : i] & 7) + (extended ? 8 : 0);
-                if (!(register == 5 && count == 0))
-                {
-                    ordered &= register < previous && register is 3 or 5 or 6 or 7 or >= 12;
-                    previous = register;
-                }
-                pops[7 - count++] = (byte)register;
-                i += extended ? 2 : 1;
-            }
-            // A method that calls has room for the arguments of the callee, and the stack is aligned then.
-            int allocated;
-            if (bytes[i..] is [0x48, 0x83, 0xEC, var small, ..]) allocated = (sbyte)small;
-            else if (bytes[i..] is [0x48, 0x81, 0xEC, ..]) allocated = BinaryPrimitives.ReadInt32LittleEndian(bytes[(i + 3)..]);
-            else continue;
-            if (!ordered || allocated < 32 || (allocated + count * 8 + 8) % 16 != 0) continue;
-            // (Two int3 in a row are the gap between two methods.)
-            while (i < end && !(bytes[i] == 0xCC && bytes[i + 1] == 0xCC) && X64Code.Length(bytes[i..]) is var length and > 0) i += length;
-            if (i == end) return new X64Code.Frame(false, allocated, pops[(8 - count)..].ToArray());
-        }
-        return null;
+        return X64Code.FrameFromStart(bytes, from, (int)(pc - from));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -613,11 +598,11 @@ internal sealed unsafe class X64Unwinder
     internal bool StepByEntry(ulong* r, ulong image, uint* entry, bool leaf)
     {
         Span<byte> raw = stackalloc byte[12];
-        return TryRead((ulong)entry, raw) && Read(image, raw, 0) is { } f && StepWith(f, r, leaf);
+        return TryRead((ulong)entry, raw) && Read(image, raw, 0) is { } f && f != s_unknown && StepWith(f, r, leaf);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static Function? Read(ulong image, ReadOnlySpan<byte> entry, int depth)
+    private static Function Read(ulong image, ReadOnlySpan<byte> entry, int depth)
     {
         var f = new Function
         {
@@ -627,23 +612,23 @@ internal sealed unsafe class X64Unwinder
         var unwind = BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]);
         Span<byte> parent = stackalloc byte[12];
         if ((unwind & 1) != 0) // the entry of another function, which has the information
-            return depth < 32 && TryRead(image + (unwind & ~1u), parent) && Read(image, parent, depth + 1) is { } other
+            return depth < 32 && TryRead(image + (unwind & ~1u), parent) && Read(image, parent, depth + 1) is var other && other != s_unknown
                 ? new Function { Begin = f.Begin, End = f.End, Prolog = other.Prolog, FrameRegister = other.FrameRegister, FrameOffset = other.FrameOffset, Codes = other.Codes, Parent = other.Parent }
-                : null;
+                : s_unknown;
         Span<byte> header = stackalloc byte[4];
-        if (!TryRead(image + unwind, header)) return null;
+        if (!TryRead(image + unwind, header)) return s_unknown;
         int version = header[0] & 7, flags = header[0] >> 3, count = header[2];
-        if (version is not (1 or 2)) return null; // 3 is for code with Intel APX
+        if (version is not (1 or 2)) return s_unknown; // 3 is for code with Intel APX
         f.Prolog = header[1];
         f.FrameRegister = header[3] & 15;
         f.FrameOffset = (ulong)(header[3] >> 4) * 16;
         f.Codes = new ushort[count];
-        if (count > 0 && !TryRead(image + unwind + 4, System.Runtime.InteropServices.MemoryMarshal.AsBytes(f.Codes.AsSpan()))) return null;
+        if (count > 0 && !TryRead(image + unwind + 4, System.Runtime.InteropServices.MemoryMarshal.AsBytes(f.Codes.AsSpan()))) return s_unknown;
         if ((flags & 4) != 0)
         {
-            if (depth >= 32 || !TryRead(image + unwind + 4 + (ulong)((count + 1) & ~1) * 2, parent)) return null;
+            if (depth >= 32 || !TryRead(image + unwind + 4 + (ulong)((count + 1) & ~1) * 2, parent)) return s_unknown;
             f.Parent = Read(image, parent, depth + 1);
-            if (f.Parent is null) return null;
+            if (f.Parent == s_unknown) return s_unknown;
         }
         return f;
     }

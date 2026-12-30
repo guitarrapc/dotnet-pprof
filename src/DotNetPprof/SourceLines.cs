@@ -29,7 +29,8 @@ internal sealed class SourceLines
     /// </summary>
     /// <param name="nettrace">The trace file.</param>
     /// <param name="cutOff">The trace has no end (the process ended): what is there before the cut counts.</param>
-    public SourceLines(string nettrace, bool cutOff = false)
+    /// <param name="names">Keeps the name of every method (<see cref="Methods"/>). Some tens of thousands: only for who needs them.</param>
+    public SourceLines(string nettrace, bool cutOff = false, bool names = false)
     {
         var loaded = new Dictionary<long, (ulong Start, ulong Size)>();
         var mapped = new Dictionary<long, (int[] Native, int[] IL)>();
@@ -42,11 +43,11 @@ internal sealed class SourceLines
         {
             loaded[load.MethodID] = (load.MethodStartAddress, (ulong)load.MethodSize);
             methods.Add((load.MethodStartAddress, (ulong)load.MethodSize, load.MethodToken, load.ModuleID));
-            Methods.Add(load.MethodStartAddress, (ulong)load.MethodSize, load.MethodNamespace, load.MethodName, load.MethodSignature);
+            if (names) Methods.Add(load.MethodStartAddress, (ulong)load.MethodSize, load.MethodNamespace, load.MethodName, load.MethodSignature);
         };
         // Code that was freed: the session does not ask for the load events (the runtime sends them at the Verbose level only),
         // and the rundown has only what is there at the end. These come in the order of time, before the rundown.
-        source.Clr.MethodUnloadVerbose += unload =>
+        if (names) source.Clr.MethodUnloadVerbose += unload =>
             Methods.Add(unload.MethodStartAddress, (ulong)unload.MethodSize, unload.MethodNamespace, unload.MethodName, unload.MethodSignature);
         source.Clr.MethodILToNativeMap += map =>
         {
@@ -61,7 +62,7 @@ internal sealed class SourceLines
         {
             if (mapped.Remove(load.MethodID, out var map)) Add((load.MethodStartAddress, (ulong)load.MethodSize), map);
             methods.Add((load.MethodStartAddress, (ulong)load.MethodSize, load.MethodToken, load.ModuleID));
-            Methods.Add(load.MethodStartAddress, (ulong)load.MethodSize, load.MethodNamespace, load.MethodName, load.MethodSignature);
+            if (names) Methods.Add(load.MethodStartAddress, (ulong)load.MethodSize, load.MethodNamespace, load.MethodName, load.MethodSignature);
         };
         rundown.LoaderModuleDCStop += m => modules[m.ModuleID] = m.ModuleILPath;
         try { source.Process(); }
@@ -87,7 +88,7 @@ internal sealed class SourceLines
 
     public SourceLines() { }
 
-    /// <summary>The name of every method in the trace, by its code (<see cref="Native.Symbols.ISymbolizer.Methods"/>).</summary>
+    /// <summary>The name of every method in the trace, by its code (<see cref="Native.Symbols.ISymbolizer.Methods"/>). Empty when it was not asked for.</summary>
     public Native.Symbols.MethodNames Methods { get; } = new();
 
     /// <summary>Source position of a frame.</summary>

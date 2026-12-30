@@ -357,13 +357,7 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
 
     public string? Name(int tid)
     {
-        try
-        {
-            if (!_handles.TryGetValue(tid, out var handle) || GetThreadDescription(handle, out var text) < 0 || text is null) return null;
-            try { return new string(text) is { Length: > 0 } name ? name : null; }
-            finally { LocalFree((nint)text); }
-        }
-        catch (EntryPointNotFoundException) { return null; } // before Windows 10 1607
+        return _handles.TryGetValue(tid, out var handle) ? Native.Sampling.Windows.WindowsInterop.ThreadName(handle) : null;
     }
 
     public void Dispose()
@@ -388,12 +382,6 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
     [LibraryImport("kernel32")]
     private static partial int QueryThreadCycleTime(nint thread, out ulong cycles);
 
-
-    [LibraryImport("kernel32")]
-    private static partial int GetThreadDescription(nint thread, out char* description);
-
-    [LibraryImport("kernel32")]
-    private static partial nint LocalFree(nint memory);
 
     [LibraryImport("kernel32")]
     private static partial int CloseHandle(nint handle);

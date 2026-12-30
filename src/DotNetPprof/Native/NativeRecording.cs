@@ -86,6 +86,9 @@ internal sealed class NativeRecording
     /// </summary>
     public bool NamesFromEvents => !_codeMap && RuntimeFeature.IsDynamicCodeSupported;
 
+    /// <summary>For tests, after <see cref="StopSampling"/>.</summary>
+    internal SampleSet? CpuSamples => _cpuSamples;
+
     public bool HasCpu => _cpu is not null;
     public bool HasSwitches => _switches is not null;
 
@@ -115,6 +118,7 @@ internal sealed class NativeRecording
             source.Dispose();
             // What the runtime throws where the OS gives no thread: another profile can still be made.
             if (e is OutOfMemoryException or ThreadStartException) throw new ProfilerUnavailableException("the OS sampler could not start: no thread or no memory for it.", e);
+            if (e is EntryPointNotFoundException or DllNotFoundException) throw new ProfilerUnavailableException($"this OS does not have what the OS sampler needs: {e.Message}", e);
             throw;
         }
     }
@@ -142,6 +146,31 @@ internal sealed class NativeRecording
         _switches?.OpenWindow(start);
     }
 
+    private readonly Lock _windowGate = new();
+    private bool _windowClosed;
+    private Exception? _windowError; // for the stop, which has a place for it
+
+    /// <summary>
+    /// The samples count up to here. Called at the moment the stop is asked for, on that thread: the stop itself runs on
+    /// another one, which can begin much later on a busy machine, and what the app does until then is not the recording's.
+    /// Only the first call counts.
+    /// </summary>
+    public void CloseWindow(long end)
+    {
+        lock (_windowGate)
+        {
+            if (_windowClosed) return;
+            _windowClosed = true;
+            try
+            {
+                _cpu?.CloseWindow(end);
+                _switches?.CloseWindow(end);
+                _copySystemNanos += ProfilerThreads.CopySystemNanos;
+            }
+            catch (Exception e) { _windowError = e; }
+        }
+    }
+
     /// <summary>
     /// Stops sampling; <see cref="Convert"/> makes the profiles. The samples count up to <paramref name="end"/>, the
     /// same for every sampler, although they stop one after the other.
@@ -150,9 +179,8 @@ internal sealed class NativeRecording
     {
         try
         {
-            _cpu?.CloseWindow(end);
-            _switches?.CloseWindow(end);
-            _copySystemNanos += ProfilerThreads.CopySystemNanos;
+            CloseWindow(end);
+            if (_windowError is not null) throw new InvalidOperationException($"the recording could not be ended: {_windowError.Message}", _windowError);
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
             if (_cpu is PerfEventSource { KernelSampled: false } perf && _cpuSamples is not null) AddUnsampledKernelTime(perf, _cpuSamples);
@@ -216,11 +244,14 @@ internal sealed class NativeRecording
         // Off-CPU intervals whose end may be lost are left out: their share is the error of the values.
         var discarded = set.DiscardedRatio;
         if (set.LossRatio <= MaxLoss && discarded <= MaxLoss) return;
-        var message =
-            $"the {kind.ToString().ToLowerInvariant()} profile is not written: the kernel dropped {set.LossRatio:P1} of the {what} " +
-            $"({set.Lost} of {set.Lost + set.Records}; {discarded:P1} of the off-CPU intervals unknown) because the reader could not keep up, " +
-            "so its values would be wrong. " +
-            "This happens with very many context switches per second; profile a shorter, less switch-heavy stretch, or use the cpu profile.";
+        var name = kind.ToString().ToLowerInvariant();
+        var message = kind == ProfileKind.Cpu
+            ? $"the cpu profile is not written: {set.LossRatio:P1} of the {what} ({set.Lost} of {set.Lost + set.Records}) were lost because the sampler's reader could not keep up, " +
+              "so its values would be wrong. This happens with very many busy threads, deep stacks or no free core; profile while the machine is less busy, or use CpuSampler.Runtime."
+            : $"the {name} profile is not written: the kernel dropped {set.LossRatio:P1} of the {what} " +
+              $"({set.Lost} of {set.Lost + set.Records}; {discarded:P1} of the off-CPU intervals unknown) because the reader could not keep up, " +
+              "so its values would be wrong. " +
+              "This happens with very many context switches per second; profile a shorter, less switch-heavy stretch, or use the cpu profile.";
         throw new ProfileDataLostException(message, Refused(set, QualityIssueKind.RecordsLost, message));
     }
 
@@ -243,6 +274,7 @@ internal sealed class NativeRecording
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_windowGate) _windowClosed = true; // no call goes to a sampler that is gone
         _cpu?.Dispose();
         _switches?.Dispose();
         _jitCode?.Dispose();

@@ -159,6 +159,7 @@ public sealed class JitCodeHistoryTests : IDisposable
             GC.WaitForPendingFinalizers(); // frees the code
         }
         recording.CloseWindow();
+        recording.KeepNames = true;
         recording.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
         var named = recording.Lines!.Methods.All.Count(m => m.EndsWith(".Freed", StringComparison.Ordinal));
         Assert.True(named >= Methods * 0.9, $"{named} of {Methods}");

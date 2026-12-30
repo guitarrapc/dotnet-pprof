@@ -133,6 +133,37 @@ public class MethodNamesTests
 
 public unsafe class X64UnwinderBoundsTests
 {
+    [Theory]
+    [InlineData("4881EC", 3)]         // sub rsp, imm32 without its immediate
+    [InlineData("4881EC001000", 6)]
+    [InlineData("4883EC", 3)]
+    [InlineData("41", 1)]
+    [InlineData("5541", 2)]
+    public void Code_that_ends_in_the_middle_of_an_instruction_has_no_beginning_of_a_method(string code, int end)
+    {
+        var bytes = new byte[16].Concat(Convert.FromHexString(code)).ToArray();
+        Assert.Null(X64Code.FrameFromStart(bytes, 0x10000, 16 + end));
+    }
+
+    [Fact]
+    public void Any_bytes_can_be_read_as_code()
+    {
+        var random = new Random(1);
+        ReadOnlySpan<byte> likely = [0x48, 0x81, 0x83, 0xEC, 0xC4, 0x41, 0x55, 0x5D, 0x0F, 0x38, 0x3A, 0x66, 0xF3, 0xC5, 0xC4, 0x62, 0xFF, 0x25, 0xE8, 0xE9, 0xEB, 0xC3, 0xCC, 0x8D, 0xA5, 0x65, 0x84, 0x04];
+        var bytes = new byte[64];
+        for (var n = 0; n < 300_000; n++)
+        {
+            for (var i = 0; i < bytes.Length; i++) bytes[i] = random.Next(4) == 0 ? (byte)random.Next(256) : likely[random.Next(likely.Length)];
+            var code = bytes.AsSpan(0, random.Next(bytes.Length + 1));
+            Assert.InRange(X64Code.Length(code), 0, code.Length);
+            X64Code.Epilog(code);
+            X64Code.JumpsAway(code);
+            X64Code.BeginsFrame(code);
+            X64Code.EndsWithCall(code);
+            X64Code.FrameFromStart(code, 0x10000, random.Next(code.Length + 1));
+        }
+    }
+
     [Fact]
     public void Nothing_is_read_outside_the_copied_stack_whatever_the_address()
     {
@@ -152,6 +183,91 @@ public unsafe class X64UnwinderBoundsTests
         unwinder.Use(ulong.MaxValue - 15, (byte*)memory, 15);
         Assert.True(unwinder.Load(ulong.MaxValue - 8, out _));
         Assert.False(unwinder.Load(ulong.MaxValue - 7, out _));
+    }
+}
+
+/// <summary>The walk over memory that the test makes up (Windows).</summary>
+public unsafe class X64UnwinderMemoryTests
+{
+    private const uint ExecuteReadWrite = 0x40;
+    private const int Bytes = 64 << 10;
+
+    private static byte* Memory()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64, "Windows x64");
+        var memory = (byte*)WindowsInterop.VirtualAlloc(null, Bytes, WindowsInterop.MemReserve | WindowsInterop.MemCommit, ExecuteReadWrite);
+        Assert.True(memory != null);
+        return memory;
+    }
+
+    private static (int Count, bool Complete) Walk(X64Unwinder unwinder, ulong pc, ulong rsp = 0x1000)
+    {
+        var registers = stackalloc ulong[17];
+        var stack = stackalloc byte[512]; // zeros: what a return address looks like at the thread's start
+        new Span<byte>(stack, 512).Clear();
+        new Span<ulong>(registers, 17).Clear();
+        registers[4] = rsp;
+        registers[16] = pc;
+        var count = unwinder.Walk(registers, stack, 512, new ulong[16], out var complete);
+        return (count, complete);
+    }
+
+    [Fact]
+    public void Half_an_instruction_at_the_end_of_the_memory_stops_the_walk_and_nothing_else()
+    {
+        var memory = Memory();
+        new Span<byte>(memory, Bytes).Fill(0x90);
+        // At a multiple of 16, as a method: sub rsp, and the memory ends before the size. The address is right behind.
+        foreach (var code in new byte[][] { [0x48, 0x81, 0xEC], [0x55, 0x48, 0x81, 0xEC], [0x41], [0x48, 0x83, 0xEC] })
+        {
+            code.CopyTo(new Span<byte>(memory + Bytes - 16, 16));
+            for (var back = 0; back < 20; back++)
+            {
+                var unwinder = new X64Unwinder();
+                Assert.False(Walk(unwinder, (ulong)memory + Bytes - (ulong)back).Complete);
+                Assert.Equal(0, unwinder.Faults);
+            }
+        }
+        new byte[] { 0xCC, 0x48, 0x81, 0xEC }.CopyTo(new Span<byte>(memory + Bytes - 4, 4));
+        for (var back = 1; back < 4; back++)
+        {
+            var unwinder = new X64Unwinder();
+            Walk(unwinder, (ulong)memory + Bytes - (ulong)back);
+            Assert.Equal(0, unwinder.Faults);
+        }
+        WindowsInterop.VirtualFree(memory, 0, WindowsInterop.MemRelease);
+    }
+
+    [Fact]
+    public void Only_a_function_that_has_no_entry_keeps_its_return_address_on_top()
+    {
+        var memory = Memory();
+        var image = (ulong)memory;
+        void U32(int at, uint value) => *(uint*)(memory + at) = value;
+        // A module as the loader lays it out: its header, the table of functions, and their unwind information.
+        memory[0] = (byte)'M'; memory[1] = (byte)'Z';
+        U32(0x3C, 0x80);
+        U32(0x80, 0x4550);                   // PE
+        *(ushort*)(memory + 0x84) = 0x8664;
+        *(ushort*)(memory + 0x98) = 0x20B;   // PE32+
+        U32(0x98 + 56, Bytes);               // size of the image
+        const int table = 0x98 + 112 + 3 * 8;
+        U32(table, 0x400);
+        U32(table + 4, 3 * 12);
+        void Entry(int n, uint begin, uint end, uint unwind) { U32(0x400 + n * 12, begin); U32(0x404 + n * 12, end); U32(0x408 + n * 12, unwind); }
+        Entry(0, 0x1000, 0x1100, 0x500);     // no codes: the return address is on top
+        Entry(1, 0x1100, 0x1200, 0x510);     // of a version that is not known
+        Entry(2, 0x1200, 0x1300, 0x10_0000); // outside the memory
+        memory[0x500] = 1;
+        memory[0x510] = 3;
+        new Span<byte>(memory + 0x1000, 0x1000).Fill(0x90);
+        Assert.Equal((1, true), Walk(new(), image + 0x1010));
+        Assert.Equal((1, false), Walk(new(), image + 0x1110));
+        Assert.Equal((1, false), Walk(new(), image + 0x1210));
+        Assert.Equal((1, true), Walk(new(), image + 0x1310));  // no entry: a leaf
+        U32(table, 0x10_0000);               // the table itself cannot be read
+        Assert.False(Walk(new(), image + 0x1310).Complete);
+        WindowsInterop.VirtualFree(memory, 0, WindowsInterop.MemRelease);
     }
 }
 
@@ -505,6 +621,67 @@ public partial class WindowsSamplerTests
         Assert.Equal(1, s_tries);
     }
 
+    [Fact]
+    public void Time_in_which_no_thread_may_be_stopped_is_not_given_to_what_runs_after_it()
+    {
+        SkipElsewhere();
+        using var source = new WindowsCpuSource(1_000_000);
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        var id = 0;
+        var works = new Thread(() =>
+        {
+            id = (int)WindowsInterop.GetCurrentThreadId();
+            Assert.Equal(0, LdrLockLoaderLock(0, out _, out var cookie)); // as while a library is loaded
+            For(500);
+            LdrUnlockLoaderLock(0, cookie);
+            For(100);
+        });
+        works.Start();
+        works.Join();
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        var mine = source.Stop().Stacks.Where(s => s.Tid == id).ToList();
+        var unknown = mine.Where(s => s.Stack[0] == SampleSet.WithoutSampleFrame).Sum(s => s.Value) / 1e6;
+        var known = mine.Sum(s => s.Value) / 1e6 - unknown;
+        Assert.InRange(unknown, 350, 650);
+        Assert.InRange(known, 20, 200); // before the fix nearly all of the 600 ms
+
+        static void For(int milliseconds) { for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < milliseconds;) { } }
+    }
+
+    [Fact]
+    public void A_Windows_without_the_timer_is_refused_at_the_start()
+    {
+        SkipElsewhere();
+        var watches = ProfilerThreads.WatchCount;
+        var e = Assert.Throws<ProfilerUnavailableException>(() => NativeRecording.Start(new WindowsCpuSource(1_000_000) { WithoutTimer = true }));
+        Assert.Contains("1803", e.Message);
+        Assert.Equal(watches, ProfilerThreads.WatchCount);
+    }
+
+    [Fact]
+    public void A_function_is_found_in_whichever_library_has_it()
+    {
+        SkipElsewhere();
+        Assert.NotEqual(0, WindowsInterop.Export("GetThreadDescription", "KernelBase.dll")); // where Windows Server 2016 has it
+        Assert.NotEqual(0, WindowsInterop.Export("GetThreadDescription", "no-such-library.dll", "KernelBase.dll"));
+        Assert.Equal(0, WindowsInterop.Export("NoSuchFunction", "kernel32.dll", "KernelBase.dll"));
+    }
+
+    [Fact]
+    public void A_failure_of_the_reader_fails_the_recording_and_not_the_app()
+    {
+        SkipElsewhere();
+        using var source = new WindowsCpuSource(1_000_000, () => throw new FormatException("(test)"));
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        Thread.Sleep(100);
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        Assert.Contains("(test)", Assert.Throws<InvalidOperationException>(() => source.Stop()).Message);
+    }
+
+    [LibraryImport("ntdll")] private static partial int LdrLockLoaderLock(uint flags, out uint disposition, out nuint cookie);
+    [LibraryImport("ntdll")] private static partial int LdrUnlockLoaderLock(uint flags, nuint cookie);
     [LibraryImport("kernel32")] private static partial uint SuspendThread(nint thread);
     [LibraryImport("kernel32")] private static partial uint ResumeThread(nint thread);
 

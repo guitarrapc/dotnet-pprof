@@ -144,7 +144,7 @@ internal static class RuntimeSamplerNote
 
     private static readonly string WallAdvice =
         NoOsSampler ? NothingToFix
-        : !OperatingSystem.IsLinux() ? ", or look at a cpu profile, which has no such limit"
+        : !OperatingSystem.IsLinux() ? ", or look at a cpu profile from the OS sampler, which has no such limit (it is the default where it can run; the profile says which sampler it is from)"
         : ", or allow perf_event to see context switches (kernel.perf_event_paranoid 1 or lower): the wall profile of the OS has no such limit";
 
     private const string NothingToFix = ". This is normal on Windows arm64, not a fault of your setup";

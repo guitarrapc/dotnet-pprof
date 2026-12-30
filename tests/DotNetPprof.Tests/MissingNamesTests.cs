@@ -56,7 +56,9 @@ public class MissingNamesTests
     {
         var whole = new EventPipeLoss(100, 0, 0, Complete: true);
         Assert.Null(EventPipeRecording.Incomplete(noRundown: false, whole));
-        Assert.Null(EventPipeRecording.Incomplete(noRundown: false, whole with { Lost = 5 })); // samples or allocations, not names
+        // Which events were lost is not known: the unload event of a method whose memory another one has now can be among them.
+        var perhaps = EventPipeRecording.Incomplete(noRundown: false, whole with { Lost = 5 });
+        Assert.Equal((QualityIssueKind.NamesMissing, true), (perhaps!.Kind, perhaps.Degrades));
         var none = EventPipeRecording.Incomplete(noRundown: true, whole);
         Assert.Equal((QualityIssueKind.NoRundown, true), (none!.Kind, none.Degrades));
         Assert.Equal(QualityIssueKind.NoRundown, EventPipeRecording.Incomplete(noRundown: false, whole with { Complete = false })!.Kind);
@@ -68,6 +70,48 @@ public class MissingNamesTests
         Assert.Same(none, ProfileRecording.MissingFromTrace(names: true, null, none));
         Assert.True(ProfileRecording.MissingFromTrace(names: true, "why", null)!.Degrades);
         Assert.False(ProfileRecording.MissingFromTrace(names: false, "why", null)!.Degrades);
+    }
+
+    [Fact]
+    public void ARefusedCpuProfileIsNotExplainedWithContextSwitches()
+    {
+        var set = new Native.Sampling.SampleSet { PeriodNanos = 1_000_000, Records = 90, Lost = 10 };
+        var e = Assert.Throws<ProfileDataLostException>(() => NativeRecording.CheckLoss(ProfileKind.Cpu, set, "CPU samples"));
+        foreach (var wrong in new[] { "kernel", "switch", "use the cpu profile" }) Assert.DoesNotContain(wrong, e.Message);
+        Assert.Contains("10 of 100", e.Message);
+        Assert.Contains("context switches", Assert.Throws<ProfileDataLostException>(() => NativeRecording.CheckLoss(ProfileKind.Block, set, "context switch records")).Message);
+    }
+
+    [Fact]
+    public void WhatTheAppDoesAfterTheStopWasAskedForIsNotInTheProfile()
+    {
+        Assert.SkipUnless(NativeRecording.CpuUnavailable is null, "no OS sampler");
+        NativeRecording recording;
+        try
+        {
+            recording = NativeRecording.Create(cpu: true);
+            recording.StartCpu();
+        }
+        catch (ProfilerUnavailableException e)
+        {
+            Assert.Skip(e.Message);
+            throw;
+        }
+        try
+        {
+            static void Burn(int milliseconds) { for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.ElapsedMilliseconds < milliseconds;) { } }
+            var id = ProfilerThreads.CurrentId();
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            recording.OpenWindow(start);
+            Burn(200);
+            var stop = System.Diagnostics.Stopwatch.GetTimestamp();
+            recording.CloseWindow(stop);
+            Burn(400); // the thread that stops is late
+            recording.StopSampling(System.Diagnostics.Stopwatch.GetTimestamp()); // and the first end counts
+            var time = recording.CpuSamples!.Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6;
+            Assert.InRange(time, 50, System.Diagnostics.Stopwatch.GetElapsedTime(start, stop).TotalMilliseconds + 3);
+        }
+        finally { recording.Dispose(); }
     }
 
     [Fact]
