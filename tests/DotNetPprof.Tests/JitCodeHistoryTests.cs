@@ -144,6 +144,26 @@ public sealed class JitCodeHistoryTests : IDisposable
         return clock.Elapsed.TotalMilliseconds;
     }
 
+    /// <summary>Where the names come from the runtime's events (Windows), code that was freed before the end needs its own.</summary>
+    [Fact]
+    public void CollectedMethodsHaveTheirNamesInTheEvents()
+    {
+        const int Methods = 200;
+        var recording = EventPipeRecording.Start([], Environment.ProcessId);
+        recording.OpenWindow();
+        var start = Stopwatch.GetTimestamp();
+        for (var n = 0; n < Methods; n++) Run("Freed", OpCodes.Add, 1);
+        for (var n = 0; n < 3; n++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers(); // frees the code
+        }
+        recording.CloseWindow();
+        recording.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
+        var named = recording.Lines!.Methods.All.Count(m => m.EndsWith(".Freed", StringComparison.Ordinal));
+        Assert.True(named >= Methods * 0.9, $"{named} of {Methods}");
+    }
+
     [Fact]
     public void TheTimeOfCollectedMethodsIsNotGivenToLaterOnes()
     {

@@ -42,6 +42,10 @@ internal sealed class SourceLines
             methods.Add((load.MethodStartAddress, (ulong)load.MethodSize, load.MethodToken, load.ModuleID));
             Methods.Add(load.MethodStartAddress, (ulong)load.MethodSize, load.MethodNamespace, load.MethodName, load.MethodSignature);
         };
+        // Code that was freed: the session does not ask for the load events (the runtime sends them at the Verbose level only),
+        // and the rundown has only what is there at the end. These come in the order of time, before the rundown.
+        source.Clr.MethodUnloadVerbose += unload =>
+            Methods.Add(unload.MethodStartAddress, (ulong)unload.MethodSize, unload.MethodNamespace, unload.MethodName, unload.MethodSignature);
         source.Clr.MethodILToNativeMap += map =>
         {
             if (map.MethodExtent == 0 && loaded.Remove(map.MethodID, out var block)) Add(block, Read(map));

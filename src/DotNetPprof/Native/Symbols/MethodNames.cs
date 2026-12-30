@@ -1,7 +1,7 @@
 namespace DotNetPprof.Native.Symbols;
 
 /// <summary>
-/// The code of .NET methods and their names, from the runtime's method events: each method compiled during the
+/// The code of .NET methods and their names, from the runtime's method events: each method freed during the
 /// recording, and at its end every method there is (the rundown), JIT and ReadyToRun code. For Windows, where the
 /// names do not come from the jitdump.
 /// </summary>
@@ -13,6 +13,9 @@ internal sealed class MethodNames
     private ulong[]? _highest; // the highest end of the methods up to each one, once sorted
 
     public int Count => _methods.Count;
+
+    /// <summary>Tests: the name of every method.</summary>
+    internal IEnumerable<string> All => _methods.Select(m => $"{m.Type}.{m.Name}");
 
     /// <summary>Adds a method. Of two at the same place the later one wins: the code before it was freed.</summary>
     public void Add(ulong start, ulong size, string type, string name, string signature)
