@@ -27,7 +27,9 @@ internal sealed class SourceLines
     /// while recording, the runtime sends a method's map right after its load event; in the rundown at the end,
     /// right before it. A method can have several code blocks (tier 0, OSR, tier 1), each with its own map.
     /// </summary>
-    public SourceLines(string nettrace)
+    /// <param name="nettrace">The trace file.</param>
+    /// <param name="cutOff">The trace has no end (the process ended): what is there before the cut counts.</param>
+    public SourceLines(string nettrace, bool cutOff = false)
     {
         var loaded = new Dictionary<long, (ulong Start, ulong Size)>();
         var mapped = new Dictionary<long, (int[] Native, int[] IL)>();
@@ -62,7 +64,8 @@ internal sealed class SourceLines
             Methods.Add(load.MethodStartAddress, (ulong)load.MethodSize, load.MethodNamespace, load.MethodName, load.MethodSignature);
         };
         rundown.LoaderModuleDCStop += m => modules[m.ModuleID] = m.ModuleILPath;
-        source.Process();
+        try { source.Process(); }
+        catch (Exception) when (cutOff) { }
         _code.Sort((a, b) => a.Start.CompareTo(b.Start));
         foreach (var m in methods)
             if (modules.TryGetValue(m.Module, out var path) && !string.IsNullOrEmpty(path))

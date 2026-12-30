@@ -16,11 +16,16 @@ public class MissingNamesTests
         EventPipeRecording.StopHook = () => throw failure;
         try
         {
-            var recording = ProfileRecording.Start([ProfileKind.Cpu]);
+            ProfileRecording recording;
+            try { recording = ProfileRecording.Start([ProfileKind.Cpu], cpuSampler: CpuSampler.Os); }
+            catch (ProfilerUnavailableException e)
+            {
+                Assert.Skip(e.Message);
+                throw;
+            }
             for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.ElapsedMilliseconds < 300;) { }
             var profile = (await recording.StopAsync())[ProfileKind.Cpu];
-            Assert.SkipUnless(profile.Quality!.Source == ProfileSource.Os, "the OS sampler cannot run here");
-            return profile.Quality;
+            return profile.Quality!;
         }
         finally { EventPipeRecording.StopHook = null; }
     }
@@ -42,6 +47,7 @@ public class MissingNamesTests
     {
         var quality = await Record(new ServerNotAvailableException("(test)"));
         Assert.Equal(OperatingSystem.IsWindows(), quality.Issues.Any(i => i.Kind == QualityIssueKind.NoRundown && i.Degrades));
+        Assert.DoesNotContain(quality.Issues, i => i.Kind == QualityIssueKind.SourceLinesMissing); // what came before the end is read
         if (OperatingSystem.IsWindows()) Assert.Equal(QualityLevel.Degraded, quality.Level);
     }
 

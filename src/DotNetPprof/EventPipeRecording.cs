@@ -200,7 +200,7 @@ internal sealed class EventPipeRecording
 
             if (_kinds.Length == 0)
             {
-                Lines = new SourceLines(_nettrace);
+                Lines = new SourceLines(_nettrace, cutOff: degraded);
                 NamesIncomplete = Incomplete(degraded, EventPipeLoss.Read(_nettrace, RecordingWindow.All));
                 return ((IReadOnlyDictionary<ProfileKind, ProfileBuilder>)new Dictionary<ProfileKind, ProfileBuilder>(),
                     (IReadOnlyDictionary<ProfileKind, Exception>)new Dictionary<ProfileKind, Exception>());
@@ -214,7 +214,7 @@ internal sealed class EventPipeRecording
 
             var result = new Dictionary<ProfileKind, ProfileBuilder>();
             var errors = new Dictionary<ProfileKind, Exception>();
-            var lines = Lines = new SourceLines(_nettrace);
+            var lines = Lines = new SourceLines(_nettrace, cutOff: degraded);
             var own = _ownThreads?.Threads ?? [];
             if (counted != window) own = [.. own.Select(t => new ProfilerThread(t.Id, long.MinValue))]; // times of another clock: by the id alone
             // One failed conversion must not take the other profiles of the same trace with it.
