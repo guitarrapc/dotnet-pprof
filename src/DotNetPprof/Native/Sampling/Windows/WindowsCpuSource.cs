@@ -492,7 +492,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             _set.Note(QualityIssueKind.ThreadsNotSampled, $"{_unlisted} threads were not sampled (more than {MaxThreads} at once): their CPU time is in the frame [cpu time without a sample]", degrades: true);
         if (without > total / 10 && Nanos(without) > 10_000_000)
             _set.Note(QualityIssueKind.ThreadsNotSampled,
-                $"{100.0 * without / total:0} % of the CPU time has no sample (threads that end within some milliseconds, libraries being loaded, or a very short recording): it is in the frame [cpu time without a sample]", degrades: true);
+                $"{100.0 * without / total:0} % of the CPU time has no sample (more busy threads than processors, threads that end within some milliseconds, libraries being loaded, or a very short recording): it is in the frame [cpu time without a sample]", degrades: true);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
