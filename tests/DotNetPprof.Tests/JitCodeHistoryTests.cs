@@ -169,6 +169,14 @@ public sealed class JitCodeHistoryTests : IDisposable
         Assert.True(output.Written, output.Error?.Message);
         Assert.SkipUnless(output.Quality!.Source == ProfileSource.Os, "the OS sampler cannot run here");
 
+        if (OperatingSystem.IsWindows())
+        {
+            // No jitdump with times there: the last method at an address has the time of all of them, and the profile has to say so.
+            var issue = Assert.Single(output.Quality.Issues, i => i.Kind == QualityIssueKind.CodeMemoryReused);
+            Assert.True(issue.Degrades);
+            return;
+        }
+
         var p = KnownWorkloadTests.Read(path);
         Assert.Contains(p.Comment, c => p.StringTable[(int)c].Contains("shared their memory", StringComparison.Ordinal)); // it did happen
         double Of(string name) => p.Sample.Where(s => KnownWorkloadTests.Functions(p, s).First().EndsWith("." + name, StringComparison.Ordinal)).Sum(s => s.Value[^1]) / 1e6;
