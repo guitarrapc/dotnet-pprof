@@ -195,7 +195,9 @@ public unsafe class X64UnwinderMemoryTests
     private static byte* Memory()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64, "Windows x64");
-        var memory = (byte*)WindowsInterop.VirtualAlloc(null, Bytes, WindowsInterop.MemReserve | WindowsInterop.MemCommit, ExecuteReadWrite);
+        // What follows it is reserved only: no memory of anyone else.
+        var memory = (byte*)WindowsInterop.VirtualAlloc(null, 2 << 20, WindowsInterop.MemReserve, ExecuteReadWrite);
+        memory = (byte*)WindowsInterop.VirtualAlloc(memory, Bytes, WindowsInterop.MemCommit, ExecuteReadWrite);
         Assert.True(memory != null);
         return memory;
     }
@@ -598,6 +600,7 @@ public partial class WindowsSamplerTests
         sampler->SlotCount = (uint)burns.Length;
         sampler->Stop = stop.SafeWaitHandle.DangerousGetHandle();
         sampler->Data = data.SafeWaitHandle.DangerousGetHandle();
+        sampler->Timer = WindowsInterop.HighResolutionTimer();
         sampler->RingSize = 1 << 20;
         sampler->Ring = (byte*)NativeMemory.AlignedAlloc(1 << 20, 16);
         sampler->MaxStack = 1024;
@@ -615,6 +618,7 @@ public partial class WindowsSamplerTests
         Assert.True(loop.Join(10_000), "the loop goes on");
         foreach (var b in burns) b.End();
         for (var i = 0; i < burns.Length; i++) WindowsInterop.CloseHandle(slots[i].Thread);
+        WindowsInterop.CloseHandle(sampler->Timer);
         NativeMemory.AlignedFree(sampler->Ring);
         NativeMemory.Free(slots);
         NativeMemory.Free(sampler);
