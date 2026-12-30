@@ -104,6 +104,7 @@ jobs:
           sudo sysctl kernel.perf_event_paranoid=2 # Ubuntu has 4
           curl -s -o /dev/null --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:5199/cpu
           (while true; do curl -s -o /dev/null http://127.0.0.1:5199/cpu; done) &
+          trap "kill $!" EXIT
           go tool pprof -top "http://127.0.0.1:5199/debug/pprof/profile?seconds=5" | tee top.txt
           test "$(docker compose exec -T app id -u)" != 0
           grep -q "on-CPU, sampled by the OS" top.txt
