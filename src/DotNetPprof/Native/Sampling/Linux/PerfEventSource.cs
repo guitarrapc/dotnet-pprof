@@ -139,8 +139,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     public void Start()
     {
-        _reader = new Thread(ReaderLoop) { IsBackground = true, Name = "dotnet-pprof perf reader" };
-        _reader.Start();
+        var reader = new Thread(ReaderLoop) { IsBackground = true, Name = "dotnet-pprof perf reader" };
+        reader.Start();
+        _reader = reader;
         _started.Wait();
         if (_startError is not null)
         {
@@ -209,6 +210,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     public void Dispose()
     {
         if (!_stopping) Stop();
+        _ownThreads.Dispose(); // where the start failed, there may be no reader that did it
     }
 
     private void ReaderLoop()

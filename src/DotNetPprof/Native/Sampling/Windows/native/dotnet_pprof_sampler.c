@@ -88,7 +88,8 @@ enum { STACK_CUT = 1, STACK_UNREADABLE = 2 };
 typedef struct
 {
     // Set by the managed side before the start.
-    HANDLE stop;         // manual-reset event
+    HANDLE stop;         // manual-reset event: ends the loop
+    HANDLE watch_stop;   // manual-reset event: ends the watcher. Set once the loop has ended: it may hold a thread, and be stuck, to its end
     HANDLE data;         // auto-reset event: set when the buffer is half full
     Slot *slots;
     u8 *ring;
@@ -97,6 +98,7 @@ typedef struct
     u32 max_stack;
     volatile u32 slot_count;
     u32 processors;
+    volatile u32 stopping; // set before the stop event: no thread is suspended any more, also in the middle of a round
     i64 cycles_per_ms;   // of QueryThreadCycleTime
     // LdrLockLoaderLock and LdrUnlockLoaderLock of ntdll.dll.
     int (WINAPI *lock_loader)(u32 flags, u32 *disposition, u64 *cookie);
@@ -208,6 +210,7 @@ static void sample(Sampler *s, Slot *slot, u64 cycles, i64 interval, u8 *context
     if (!record) { s->lost++; return; } // the CPU time goes to the next sample of the thread
     for (attempt = 0; attempt < 2; attempt++)
     {
+        if (__atomic_load_n(&s->stopping, __ATOMIC_ACQUIRE)) return;
         u64 *regs = (u64 *)(context + CONTEXT_REGS);
         u32 disposition = 0;
         u64 cookie = 0;
@@ -304,7 +307,7 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
         QueryPerformanceCounter(&before);
         s->ticks++;
         count = __atomic_load_n(&s->slot_count, __ATOMIC_ACQUIRE);
-        for (i = 0; i < count; i++)
+        for (i = 0; i < count && !__atomic_load_n(&s->stopping, __ATOMIC_ACQUIRE); i++)
         {
             Slot *slot = &s->slots[i];
             u64 first, second, seen;
@@ -337,13 +340,13 @@ EXPORT u32 dpp_sampler_run(Sampler *s)
 
 // The watcher, on a thread of its own: no sample takes this long, so a thread that is still suspended after a whole
 // round means that the loop above is stuck (another program's hook in one of its system calls, waiting for a lock that
-// the suspended thread has). It resumes the thread, and the loop with it.
+// the suspended thread has). It resumes the thread, and the loop with it. So it must outlive the loop: it has its own event.
 EXPORT u32 dpp_sampler_watch(Sampler *s, u32 milliseconds)
 {
     u64 last = 0;
     HANDLE thread = 0;
     SetThreadPriority(CURRENT_THREAD, THREAD_PRIORITY_TIME_CRITICAL);
-    while (WaitForSingleObject(s->stop, milliseconds) == 0x102)
+    while (WaitForSingleObject(s->watch_stop, milliseconds) == 0x102)
     {
         HANDLE held = __atomic_load_n(&s->held, __ATOMIC_SEQ_CST);
         u64 holds = __atomic_load_n(&s->holds, __ATOMIC_SEQ_CST);

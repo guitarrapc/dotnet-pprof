@@ -1,0 +1,86 @@
+using Microsoft.Diagnostics.NETCore.Client;
+using DotNetPprof.EventPipe;
+using DotNetPprof.Native;
+using DotNetPprof.Native.Sampling.MacOS;
+using DotNetPprof.Native.Sampling.Windows;
+
+namespace DotNetPprof.Tests;
+
+/// <summary>What an OS-sampled profile says when the runtime's trace, which has the lines and on Windows the names, is not whole.</summary>
+[Collection(nameof(LifecycleState))]
+public class MissingNamesTests
+{
+    private static async Task<RecordingQuality> Record(Exception failure)
+    {
+        Assert.SkipUnless(NativeRecording.CpuUnavailable is null, "no OS sampler");
+        EventPipeRecording.StopHook = () => throw failure;
+        try
+        {
+            var recording = ProfileRecording.Start([ProfileKind.Cpu]);
+            for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.ElapsedMilliseconds < 300;) { }
+            var profile = (await recording.StopAsync())[ProfileKind.Cpu];
+            Assert.SkipUnless(profile.Quality!.Source == ProfileSource.Os, "the OS sampler cannot run here");
+            return profile.Quality;
+        }
+        finally { EventPipeRecording.StopHook = null; }
+    }
+
+    [Fact]
+    public async Task AProfileWhoseTraceCannotBeReadIsDegradedWhereItsNamesComeFromIt()
+    {
+        var quality = await Record(new IOException("(test)"));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Contains(quality.Issues, i => i.Kind == QualityIssueKind.NamesMissing && i.Degrades && i.Message.Contains("(test)"));
+            Assert.Equal(QualityLevel.Degraded, quality.Level);
+        }
+        else Assert.Contains(quality.Issues, i => i.Kind == QualityIssueKind.SourceLinesMissing && !i.Degrades && i.Message.Contains("(test)"));
+    }
+
+    [Fact]
+    public async Task AProfileWithoutTheRundownIsDegradedWhereItsNamesComeFromIt()
+    {
+        var quality = await Record(new ServerNotAvailableException("(test)"));
+        Assert.Equal(OperatingSystem.IsWindows(), quality.Issues.Any(i => i.Kind == QualityIssueKind.NoRundown && i.Degrades));
+        if (OperatingSystem.IsWindows()) Assert.Equal(QualityLevel.Degraded, quality.Level);
+    }
+
+    [Fact]
+    public void MissingNamesDegradeAndMissingLinesDoNot()
+    {
+        var whole = new EventPipeLoss(100, 0, 0, Complete: true);
+        Assert.Null(EventPipeRecording.Incomplete(noRundown: false, whole));
+        Assert.Null(EventPipeRecording.Incomplete(noRundown: false, whole with { Lost = 5 })); // samples or allocations, not names
+        var none = EventPipeRecording.Incomplete(noRundown: true, whole);
+        Assert.Equal((QualityIssueKind.NoRundown, true), (none!.Kind, none.Degrades));
+        Assert.Equal(QualityIssueKind.NoRundown, EventPipeRecording.Incomplete(noRundown: false, whole with { Complete = false })!.Kind);
+        var some = EventPipeRecording.Incomplete(noRundown: false, whole with { LostRundown = 5 });
+        Assert.Equal((QualityIssueKind.NamesMissing, true), (some!.Kind, some.Degrades));
+
+        Assert.Null(ProfileRecording.MissingFromTrace(names: true, null, null));
+        Assert.Null(ProfileRecording.MissingFromTrace(names: false, null, none)); // the names come from elsewhere
+        Assert.Same(none, ProfileRecording.MissingFromTrace(names: true, null, none));
+        Assert.True(ProfileRecording.MissingFromTrace(names: true, "why", null)!.Degrades);
+        Assert.False(ProfileRecording.MissingFromTrace(names: false, "why", null)!.Degrades);
+    }
+
+    [Fact]
+    public void WindowsIsNotToldOfFilesThatItDoesNotRead()
+    {
+        Assert.DoesNotContain("/tmp", NativeProfileConverter.UnnamedReason(windows: true));
+        Assert.DoesNotContain("install", NativeProfileConverter.UnnamedReason(windows: true));
+        Assert.Contains("/tmp/perf-<pid>.map", NativeProfileConverter.UnnamedReason(windows: false));
+    }
+
+    [Fact]
+    public void ASamplerThatDoesNotStartIsForgotten()
+    {
+        // Without its library, as in an app that was published without it.
+        var watches = ProfilerThreads.WatchCount;
+        if (!OperatingSystem.IsWindows())
+            Assert.Throws<ProfilerUnavailableException>(() => NativeRecording.Start(new WindowsCpuSource(1_000_000)));
+        if (!OperatingSystem.IsMacOS())
+            Assert.Throws<ProfilerUnavailableException>(() => NativeRecording.Start(new MacCpuSource(1_000_000)));
+        Assert.Equal(watches, ProfilerThreads.WatchCount);
+    }
+}

@@ -102,15 +102,28 @@ internal sealed class NativeRecording
             ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true, JitCode = _jitCode }
             : OperatingSystem.IsWindows() ? new WindowsCpuSource((long)Interval.TotalNanoseconds, Snapshot)
             : new MacCpuSource((long)Interval.TotalNanoseconds, Snapshot) { JitCode = _jitCode };
-        source.Start();
+        Start(source);
         _cpu = source;
+    }
+
+    /// <summary>Starts the sampler. One that does not start leaves nothing behind: nobody else would dispose it.</summary>
+    internal static void Start(ISampleSource source)
+    {
+        try { source.Start(); }
+        catch (Exception e)
+        {
+            source.Dispose();
+            // What the runtime throws where the OS gives no thread: another profile can still be made.
+            if (e is OutOfMemoryException or ThreadStartException) throw new ProfilerUnavailableException("the OS sampler could not start: no thread or no memory for it.", e);
+            throw;
+        }
     }
 
     /// <summary>Starts the context-switch sampler; <paramref name="wall"/> also keeps the preempted intervals, for the wall profile.</summary>
     public void StartSwitches(bool wall)
     {
         var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall, minDataPages: MinSwitchBufferPages) { WaitForWindow = true, JitCode = _jitCode };
-        source.Start();
+        Start(source);
         _switches = source;
         _wall = wall;
     }

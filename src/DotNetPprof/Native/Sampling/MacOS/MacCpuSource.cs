@@ -62,6 +62,8 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private Thread? _reader;
     private long _from = long.MaxValue, _to = long.MaxValue;
     private long _processCpu, _samplerCpu;
+    private ulong _lostBefore;
+    private ulong? _lostAtEnd; // the loop counts from its start: the records are those of the window
     private long _seen, _without; // CPU time in the window: of the threads that were seen, and the part of it without a sample
     private long _own;    // CPU time in the window of the profiler's managed threads
     private long _unseen; // CPU time in the window of threads that ended before they were seen
@@ -99,7 +101,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         _native = dpp_sampler_start((uint)_periodNanos);
         if (_native == 0) throw new ProfilerUnavailableException("the OS CPU sampler could not start: no memory or no thread for it.");
         using var ready = new ManualResetEventSlim();
-        _reader = new Thread(() =>
+        var reader = new Thread(() =>
         {
             var thread = ProfilerThreads.AddCurrent();
             ready.Set();
@@ -110,7 +112,8 @@ internal sealed unsafe class MacCpuSource : ISampleSource
                 _ownThreads.Dispose();
             }
         }) { IsBackground = true, Name = "dotnet-pprof reader", Priority = ThreadPriority.Highest };
-        _reader.UnsafeStart();
+        reader.UnsafeStart();
+        _reader = reader;
         ready.Wait();
     }
 
@@ -134,6 +137,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     {
         _processCpu = ProcessCpuNanos();
         _samplerCpu = (long)dpp_sampler_cpu(_native);
+        _lostBefore = dpp_sampler_lost(_native);
         Volatile.Write(ref _from, start);
     }
 
@@ -141,6 +145,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     {
         _processCpu = ProcessCpuNanos() - _processCpu;
         _samplerCpu = (long)dpp_sampler_cpu(_native) - _samplerCpu;
+        _lostAtEnd = dpp_sampler_lost(_native);
         Volatile.Write(ref _to, end);
     }
 
@@ -288,7 +293,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
                 $"{_set.Truncated} of {_set.Samples} stacks have the root [truncated]: they are deeper than 1000 frames, or a function on them keeps no frame pointer. " +
                 "Their outer callers are missing", degrades: false);
         // A sample that found no room leaves its CPU time to the next one of its thread: the total is right, the shares less so.
-        _set.Lost = (long)Statistics.Lost;
+        _set.Lost = (long)((_lostAtEnd ?? Statistics.Lost) - _lostBefore);
         if (_set.LossRatio > 0)
             _set.Note(QualityIssueKind.RecordsLost,
                 $"{_set.Lost} records ({_set.LossRatio:P2}) found no room, because the reader could not keep up: their CPU time is with the next sample of the thread", degrades: _set.LossRatio > 0.01);
@@ -334,8 +339,9 @@ internal sealed unsafe class MacCpuSource : ISampleSource
 
     public void Dispose()
     {
+        if (_native != 0 && !_stopped) StopThreads();
+        _ownThreads.Dispose(); // where the start failed, there is no reader that did it
         if (_native == 0) return;
-        if (!_stopped) StopThreads();
         dpp_sampler_free(_native);
         _native = 0;
         _done.Dispose();

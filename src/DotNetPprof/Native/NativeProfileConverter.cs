@@ -155,8 +155,7 @@ internal static class NativeProfileConverter
                 $"this process may not read its own memory (process_vm_readv: {(errno == 1 ? "EPERM" : "errno " + errno)}; a seccomp profile or a sandbox " +
                 "refuses it): callers that the frame-pointer walk skips are not put back. " +
                 "Allow process_vm_readv for the app (Docker: a seccomp profile that permits it) to have them", degrades: false, Prefix);
-        b.Names.AddTo(b, "they show as their library or memory area, because it has no symbols for them (native libraries: install their debug symbols; " +
-            "generated code: write its names to /tmp/perf-<pid>.map)", degrades: false, Prefix);
+        b.Names.AddTo(b, UnnamedReason(OperatingSystem.IsWindows()), degrades: false, Prefix);
         foreach (var note in symbols.Notes) b.AddComment(Prefix + note);
         foreach (var note in Summarize(parts.SelectMany(p => p.Samples.Notes))) b.AddIssue(note, Prefix);
         return b;
@@ -168,6 +167,12 @@ internal static class NativeProfileConverter
             return null;
         }
     }
+
+    internal static string UnnamedReason(bool windows) => windows
+        ? "they show as their library, because dotnet-pprof does not read the symbols of native libraries on Windows (debug symbols change nothing), " +
+          "or as [generated code], where the runtime named no method (its own helpers, code that a library generates)"
+        : "they show as their library or memory area, because it has no symbols for them (native libraries: install their debug symbols; " +
+          "generated code: write its names to /tmp/perf-<pid>.map)";
 
     /// <summary>The most notes of one kind a profile has: a note per thread can be thousands.</summary>
     internal const int MaxNotesPerKind = 10;

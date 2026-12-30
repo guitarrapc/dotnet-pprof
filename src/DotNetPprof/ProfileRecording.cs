@@ -311,9 +311,10 @@ internal sealed class ProfileRecording
                     (eventPipeProfiles, var failed) = _eventPipe.Stop(window);
                     foreach (var (kind, e) in failed) errors.TryAdd(kind, e);
                 }
-                catch (Exception e) when (_eventPipe.LinesOnly) { _linesMissing = e.Message; } // only the source lines are missing then
                 catch (Exception e)
                 {
+                    // The OS-sampled profiles go on without what the trace has for them: see AddMissing.
+                    _linesMissing = e.Message;
                     foreach (var kind in _eventPipe.Kinds) errors.TryAdd(kind, e);
                 }
             }
@@ -328,8 +329,7 @@ internal sealed class ProfileRecording
                             var profile = _native!.Convert(kind, _eventPipe?.Lines);
                             profile.SetTime(window.StartTime, window.Duration);
                             if (kind == ProfileKind.Cpu) profile.NoteLittleCpu();
-                            if (_linesMissing is not null)
-                                profile.AddIssue(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + _linesMissing, degrades: false);
+                            if (MissingFromTrace(_native.NamesFromEvents, _linesMissing, _eventPipe?.NamesIncomplete) is { } missing) profile.AddIssue(missing);
                             result[kind] = profile;
                         }
                         catch (ProfileDataLostException e)
@@ -375,6 +375,16 @@ internal sealed class ProfileRecording
             if (release) Release();
         }
     }
+
+    /// <summary>
+    /// What an OS-sampled profile lacks from the runtime's trace. Source lines are a bonus. The names of the methods are
+    /// not: where they come from the trace too (Windows), a profile without them does not say what the app did.
+    /// </summary>
+    internal static QualityIssue? MissingFromTrace(bool names, string? error, QualityIssue? incomplete) =>
+        !names ? error is null ? null : new(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + error, degrades: false)
+        : error is null ? incomplete
+        : new(QualityIssueKind.NamesMissing,
+            $"no .NET method has its name or source line, because the runtime's events could not be read ({error.TrimEnd('.')}): each shows as its library or [generated code]. Record again", degrades: true);
 
     private static string WallFallbackMessage(string reason) =>
         "wall from the .NET runtime's SampleProfiler, because the OS sampler could not run: " + reason.TrimEnd('.') +

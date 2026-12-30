@@ -68,6 +68,9 @@ internal static partial class ProfilerThreads
         return watch;
     }
 
+    /// <summary>For tests: the watches that nobody has disposed.</summary>
+    internal static int WatchCount { get { lock (Gate) return Watches.Count; } }
+
     internal static void Unwatch(ProfilerThreadWatch watch)
     {
         lock (Gate) Watches.Remove(watch);

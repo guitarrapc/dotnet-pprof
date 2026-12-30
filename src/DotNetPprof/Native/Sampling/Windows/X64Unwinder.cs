@@ -243,9 +243,10 @@ internal sealed unsafe class X64Unwinder
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool Load(ulong address, out ulong value)
+    internal bool Load(ulong address, out ulong value)
     {
-        if (address < _low || address + 8 > _high) { value = 0; return false; }
+        // The address is whatever a register had: the end is not computed from it, as that can wrap around.
+        if (address < _low || address > _high || _high - address < 8) { value = 0; return false; }
         value = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(_stack + (address - _low));
         return true;
     }

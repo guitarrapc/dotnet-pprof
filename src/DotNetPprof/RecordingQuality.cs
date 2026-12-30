@@ -96,6 +96,7 @@ public enum QualityIssueKind
     /// Some frames have no function name (<see cref="RecordingQuality.UnnamedRatio"/>): they show as their module, library or address.
     /// The values are right, so it does not degrade the profile; native libraries without symbols are common.
     /// Except when the runtime dropped the events that name the methods: different methods are one frame <c>?</c> then.
+    /// And except on Windows when the names of the .NET methods themselves could not be read from the runtime's events.
     /// </summary>
     NamesMissing,
     /// <summary>

@@ -28,6 +28,8 @@ internal static unsafe partial class WindowsInterop
     [LibraryImport("kernel32")] public static partial int CloseHandle(nint handle);
     [LibraryImport("kernel32")] public static partial int QueryThreadCycleTime(nint thread, out ulong cycles);
     [LibraryImport("kernel32")] public static partial int QueryProcessCycleTime(nint process, out ulong cycles);
+    [LibraryImport("kernel32")] public static partial int GetThreadTimes(nint thread, out long created, out long ended, out long kernel, out long user);
+    [LibraryImport("kernel32")] public static partial void GetSystemTimeAsFileTime(out long time);
     [LibraryImport("kernel32")] public static partial int GetThreadDescription(nint thread, out char* description);
     [LibraryImport("kernel32")] public static partial nint LocalFree(nint memory);
     [LibraryImport("kernel32", SetLastError = true)] public static partial void* VirtualAlloc(void* address, nuint size, uint type, uint protect);
@@ -96,6 +98,7 @@ internal unsafe struct NativeRecord
 internal unsafe struct NativeSampler
 {
     public nint Stop;
+    public nint WatchStop;
     public nint Data;
     public NativeSlot* Slots;
     public byte* Ring;
@@ -104,6 +107,7 @@ internal unsafe struct NativeSampler
     public uint MaxStack;
     public uint SlotCount;
     public uint Processors;
+    public uint Stopping;
     public long CyclesPerMillisecond;
     public nint LockLoader, UnlockLoader;
     public ulong Written, Read;

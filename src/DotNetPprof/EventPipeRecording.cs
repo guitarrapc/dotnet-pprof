@@ -112,6 +112,15 @@ internal sealed class EventPipeRecording
     /// <summary>Tests only: runs after the full GC of the heap profile, while the session still records.</summary>
     internal static Action? AfterFullGcHook;
 
+    /// <summary>Tests only: runs right before the session is stopped; what it throws stands for the runtime's failure.</summary>
+    internal static Action? StopHook;
+
+    /// <summary>
+    /// After <see cref="Stop"/>: what kept the runtime from naming all its methods in the trace, or null. A profile whose
+    /// names come from the trace (<see cref="Native.NativeRecording.NamesFromEvents"/>) has to say it.
+    /// </summary>
+    public QualityIssue? NamesIncomplete { get; private set; }
+
     /// <summary>Tests only: the size of the runtime's event buffer, to make it drop events.</summary>
     internal static int? TestBufferMB;
 
@@ -164,6 +173,7 @@ internal sealed class EventPipeRecording
                         AfterFullGcHook?.Invoke();
                     }
                     // Nothing here is asynchronous: the thread pool may run nothing (ProfilerThreads.Run).
+                    StopHook?.Invoke();
                     _session.Stop();
                     _copy.Completion.GetAwaiter().GetResult();
                 }
@@ -191,6 +201,7 @@ internal sealed class EventPipeRecording
             if (_kinds.Length == 0)
             {
                 Lines = new SourceLines(_nettrace);
+                NamesIncomplete = Incomplete(degraded, EventPipeLoss.Read(_nettrace, RecordingWindow.All));
                 return ((IReadOnlyDictionary<ProfileKind, ProfileBuilder>)new Dictionary<ProfileKind, ProfileBuilder>(),
                     (IReadOnlyDictionary<ProfileKind, Exception>)new Dictionary<ProfileKind, Exception>());
             }
@@ -213,6 +224,7 @@ internal sealed class EventPipeRecording
                 catch (Exception e) { errors[kind] = e; }
             }
             var loss = EventPipeLoss.Read(_nettrace, counted);
+            NamesIncomplete = Incomplete(degraded, loss);
             // The heap profile also reads the full GC that follows the recording, to the end of the trace.
             var heapLoss = result.ContainsKey(ProfileKind.Heap) ? EventPipeLoss.Read(_nettrace, counted with { Stop = long.MaxValue }) : loss;
             var tConverted = sw.Elapsed;
@@ -242,6 +254,14 @@ internal sealed class EventPipeRecording
             if (etlx is not null) TryDelete(etlx);
         }
     }
+
+    internal static QualityIssue? Incomplete(bool noRundown, EventPipeLoss loss) =>
+        noRundown || !loss.Complete ? new(QualityIssueKind.NoRundown,
+            "stopped at process exit, when the runtime no longer names its methods: .NET methods show as their library or [generated code]. " +
+            "Stop the recording before the process ends to have their names", degrades: true)
+        : loss.LostRundown > 0 ? new(QualityIssueKind.NamesMissing,
+            $"the .NET runtime dropped {loss.LostRundown} of the events that name its methods (its event buffer was full): such a method shows as its library or [generated code]", degrades: true)
+        : null;
 
     /// <summary>
     /// Ends the session and deletes its trace without converting it: no full GC (heap), no ETLX, no profile.

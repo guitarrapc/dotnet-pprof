@@ -49,13 +49,15 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         public int Slot = -1;
         public bool Own;            // the profiler's: not sampled, and its CPU time is not the app's
         // Cycles since the start of the thread:
-        public ulong Baseline;      // when the window opened, or 0 for a thread that started in it
+        public ulong Baseline;      // when the window opened (or it was first seen, if that was later), or 0 for a thread that started in it
         public ulong Last;          // at its last sample in the window
         public ulong? End;          // when the window closed, or the thread ended
         public ulong Sampled;       // those that samples in the window have
         public ulong Total => End.GetValueOrDefault() is var end && end > Baseline ? end - Baseline : 0;
         public string? Name;
         public long Looks;          // samples taken of it
+        public ulong WokenBefore;   // looks that left it out before the window opened (NativeSlot.Woken),
+        public ulong? WokenEnd;     // and until it closed
         public bool Counted;        // it ended, or the recording did, while the window was open: its CPU time is the window's
 
         // The samples whose values are not given yet.
@@ -76,7 +78,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private readonly Stack<int> _freeSlots = new();
     private readonly List<ThreadState> _retiring = [];
     private readonly HashSet<int> _listed = [];
-    private readonly ManualResetEvent _stop = new(false);
+    private readonly ManualResetEvent _stop = new(false), _watchStop = new(false);
     private readonly AutoResetEvent _data = new(false);
     private readonly Lock _gate = new();
     private readonly ProfilerThreadWatch _own = ProfilerThreads.Watch();
@@ -85,14 +87,23 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private nint _process;
     private Thread? _loop, _watch, _reader;
     private volatile bool _done;
+    private bool _disposed;
     private uint _loopResult;
     private long _from = long.MaxValue, _to = long.MaxValue; // under _gate
     private ulong _processCycles; // of the process: when the window opened, then those in the window
+    private long _opened; // the system time at which the window opened, as the creation times of threads have it
+    private (ulong Ticks, ulong Lost) _atOpen, _atClose; // the counters of the loop, which counts from its start
     private int _unlisted;
     private readonly Action? _onList;
 
     /// <summary>Statistics for tests and measurements.</summary>
     internal NativeSampler Statistics { get; private set; }
+    /// <summary>The looks in the window, and the samples in it that found no room.</summary>
+    internal (ulong Ticks, ulong Lost) InWindow { get; private set; }
+    /// <summary>For tests: so many of the next snapshots of the threads fail.</summary>
+    internal int FailingLists;
+    /// <summary>For tests: starting this one of the three threads fails (1 to 3).</summary>
+    internal int FailingThread;
     internal long Incomplete { get; private set; }
     internal long Walked { get; private set; }
     internal delegate void IncompleteStack(ReadOnlySpan<ulong> frames, NativeRecord* record);
@@ -130,7 +141,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native = (NativeSampler*)NativeMemory.AllocZeroed((nuint)sizeof(NativeSampler));
         _native->Slots = (NativeSlot*)NativeMemory.AllocZeroed(MaxThreads, (nuint)sizeof(NativeSlot));
         _native->Ring = (byte*)VirtualAlloc(null, RingBytes, MemReserve | MemCommit, PageReadWrite);
-        if (_native->Ring == null) { Dispose(); throw new ProfilerUnavailableException("no memory for the sampler's buffer."); }
+        if (_native->Ring == null) throw new ProfilerUnavailableException("no memory for the sampler's buffer.");
         _native->RingSize = RingBytes;
         _native->MaxStack = MaxStackBytes;
         _native->Processors = s_processors;
@@ -139,18 +150,47 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _native->UnlockLoader = unlockLoader;
         _native->Period = _periodNanos / 100;
         _native->Stop = _stop.SafeWaitHandle.DangerousGetHandle();
+        _native->WatchStop = _watchStop.SafeWaitHandle.DangerousGetHandle();
         _native->Data = _data.SafeWaitHandle.DangerousGetHandle();
 
         using var ready = new CountdownEvent(3);
-        _watch = Run("dotnet-pprof watch", ready, () => dpp_sampler_watch(_native, WatchMilliseconds));
-        _reader = Run("dotnet-pprof reader", ready, Read);
-        _loop = Run("dotnet-pprof sampler", ready, () => _loopResult = dpp_sampler_run(_native));
-        ready.Wait();
+        try
+        {
+            _watch = Run("dotnet-pprof watch", ready, () => dpp_sampler_watch(_native, WatchMilliseconds));
+            _reader = Run("dotnet-pprof reader", ready, Read);
+            _loop = Run("dotnet-pprof sampler", ready, () => _loopResult = dpp_sampler_run(_native));
+            ready.Wait();
+            // Refused now, the profile can still come from the runtime's sampler.
+            var listed = false;
+            for (var attempt = 0; attempt < 3 && !listed; attempt++)
+                lock (_gate) listed = List();
+            if (!listed) throw new ProfilerUnavailableException("the threads of this process could not be listed, which the OS CPU sampler needs.");
+        }
+        catch
+        {
+            EndThreads(); // those that did start, while what they use is there
+            throw;
+        }
+    }
+
+    // The loop first: it may hold a thread to its end, and only the watcher gets it out where it is stuck with one.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void EndThreads()
+    {
+        Volatile.Write(ref _native->Stopping, 1);
+        _stop.Set();
+        _loop?.Join();
+        _watchStop.Set();
+        _watch?.Join();
+        _done = true;
+        _data.Set();
+        _reader?.Join();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Thread Run(string name, CountdownEvent ready, Action body)
     {
+        if (FailingThread > 0 && --FailingThread == 0) throw new OutOfMemoryException("(test)");
         var thread = new Thread(() =>
         {
             var own = ProfilerThreads.AddCurrent();
@@ -167,7 +207,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         "dotnet-pprof: on-CPU, sampled by the OS (Windows): at random moments the threads that are on a CPU are stopped for some microseconds; " +
         "CPU time of each thread from its cycle counter, user and kernel mode; stacks by unwind tables; " +
         "a function that runs for less than about 1 ms at a time right after a Sleep or a timer is approximate (every look is right after an interrupt of the clock, which also wakes such threads); " +
-        $"the threads were looked at {Statistics.Ticks} times: a function that ran at only a few of those moments can be far off by chance";
+        $"the threads were looked at {InWindow.Ticks} times: a function that ran at only a few of those moments can be far off by chance";
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void OpenWindow(long start)
@@ -175,7 +215,15 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         lock (_gate)
         {
             QueryProcessCycleTime(GetCurrentProcess(), out _processCycles);
-            List(baseline: true);
+            GetSystemTimeAsFileTime(out _opened);
+            // Without a list now the threads known so far have their baseline all the same, and List gives the others theirs.
+            List();
+            foreach (var thread in _threads.Values)
+            {
+                thread.Baseline = Cycles(thread);
+                thread.WokenBefore = Woken(thread);
+            }
+            _atOpen = Counters();
             _from = start;
         }
     }
@@ -186,11 +234,23 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         lock (_gate)
         {
             _to = end;
-            foreach (var thread in _threads.Values) thread.End = Cycles(thread);
+            _atClose = Counters();
+            foreach (var thread in _threads.Values)
+            {
+                thread.End = Cycles(thread);
+                thread.WokenEnd = Woken(thread);
+            }
             QueryProcessCycleTime(GetCurrentProcess(), out var cycles);
             _processCycles = cycles - _processCycles;
         }
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal (ulong Ticks, ulong Lost) Counters() => (Volatile.Read(ref _native->Ticks), Volatile.Read(ref _native->Lost));
+
+    // While the slot is the thread's.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private ulong Woken(ThreadState thread) => thread.Slot < 0 ? 0 : Volatile.Read(ref _native->Slots[thread.Slot].Woken);
 
     /// <summary>For tests: the threads whose handles are held now (listed, and ended with a slot not yet given back).</summary>
     internal (int Listed, int Retiring) Held { get { lock (_gate) return (_threads.Count, _retiring.Count); } }
@@ -202,7 +262,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private void Read()
     {
         // The other two are the profiler's own as well: they are known once they run.
-        while (Volatile.Read(ref _running) < 3) Thread.Sleep(1);
+        while (Volatile.Read(ref _running) < 3 && !_done) Thread.Sleep(1);
         long listed = 0, snapshot = 0;
         uint turn = 0;
         while (!_done)
@@ -219,7 +279,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
                 Drain();
                 if (_to != long.MaxValue || Stopwatch.GetElapsedTime(listed) < ListInterval) continue;
                 listed = Stopwatch.GetTimestamp();
-                List(baseline: false);
+                List();
             }
         }
     }
@@ -291,9 +351,10 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static long Nanos(ulong cycles) => (long)(cycles * s_nanosPerCycle.Value);
 
-    // Under _gate: takes the threads that are new, and gives back the slots of those that ended.
+    // Under _gate: takes the threads that are new, and gives back the slots of those that ended. False where Windows did
+    // not say which threads there are: then those known so far stay, and the next list has the others.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void List(bool baseline)
+    private bool List()
     {
         // Free: the loop writes no more samples of it, and those that it wrote are taken now, while the thread is known.
         var free = _retiring.FindAll(t => Volatile.Read(ref _native->Slots[t.Slot].State) == NativeSlot.Free);
@@ -307,7 +368,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             _retiring.Remove(thread);
         }
         _listed.Clear();
-        if (!ThreadIds(_listed)) return;
+        if (!ThreadIds(_listed)) return false;
         // The runtime's session reader and the like: the profiler's own work is not the app's. Windows gives an id to
         // another thread only when nobody holds a handle of the first any more, so a listed thread stays the same one.
         var own = _own.Threads;
@@ -319,6 +380,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             if (handle == 0) continue; // ended meanwhile
             var thread = new ThreadState { Tid = tid, Handle = handle, Name = NameOf(handle), Own = own.Did(tid, now) };
             _threads[tid] = thread;
+            // It ran before the window opened, but no list then had it: what it used until now is not known to be the window's.
+            if (_from != long.MaxValue && (GetThreadTimes(handle, out var created, out _, out _, out _) == 0 || created < _opened)) thread.Baseline = Cycles(thread);
             if (thread.Own) continue;
             if (!_freeSlots.TryPop(out var slot))
             {
@@ -333,7 +396,6 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
         foreach (var (tid, thread) in _threads)
         {
-            if (baseline) thread.Baseline = Cycles(thread);
             if (!thread.Own && own.Did(tid, now))
             {
                 // It said only after it was listed that it is the profiler's. No sample of it is taken (see Take) any more.
@@ -347,6 +409,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
             _retiring.Add(thread);
         }
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -357,7 +420,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
                 $"{_set.Truncated} of {_set.Samples} stacks have the root [truncated]: they are deeper than {MaxStackBytes >> 10} KB, or a caller could not be told from the code " +
                 "(it was freed meanwhile, or generated without unwind information). Their outer callers are missing", degrades: false);
         // A sample that found no room leaves its CPU time to the next one of its thread: the total is right, the shares less so.
-        var lost = Statistics.Lost;
+        var lost = InWindow.Lost; // as the records: only those of the window
         _set.Lost = (long)lost;
         if (_set.LossRatio > 0)
             _set.Note(QualityIssueKind.RecordsLost,
@@ -394,7 +457,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         _total += thread.Total;
         _without += thread.Total - Math.Min(thread.Total, thread.Sampled);
         // The slot is still the thread's: the loop has let go of it, or has ended.
-        if (thread.Slot >= 0 && _native->Slots[thread.Slot].Woken is var woken and >= 20 && woken * 20 > woken + (ulong)thread.Looks) _atTicks += thread.Total;
+        if ((thread.WokenEnd ?? Woken(thread)) - thread.WokenBefore is var woken and >= 20 && woken * 20 > woken + (ulong)thread.Looks) _atTicks += thread.Total;
         if (thread.Name is { } name) _set.NameThread(thread.Tid, name);
         if (thread.Total > thread.Sampled && Nanos(thread.Total - thread.Sampled) is var rest and > 0)
             _set.AddMeasured(thread.Tid, [SampleSet.WithoutSampleFrame], 1, rest);
@@ -404,6 +467,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private bool ThreadIds(HashSet<int> ids)
     {
+        if (FailingLists > 0) { FailingLists--; return false; }
         if (PssCaptureSnapshot(_process, PssCaptureThreads, 0, out var snapshot) != 0) return false;
         try
         {
@@ -447,12 +511,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     public SampleSet Stop()
     {
         if (_done) return _set;
-        _stop.Set();
-        _loop!.Join();
-        _watch!.Join();
-        _done = true;
-        _data.Set();
-        _reader!.Join();
+        EndThreads();
         _onList?.Invoke();
         lock (_gate)
         {
@@ -460,6 +519,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             foreach (var thread in _threads.Values.Concat(_retiring)) Share(thread);
             foreach (var thread in _threads.Values) Finish(thread);
             Statistics = *_native;
+            if (_to == long.MaxValue) _atClose = Counters();
+            InWindow = (_atClose.Ticks - _atOpen.Ticks, _atClose.Lost - _atOpen.Lost);
             foreach (var thread in _threads.Values.Concat(_retiring)) Count(thread);
             ulong total = _total, without = _without, listed = _counted;
             // Threads that started and ended from one list to the next are in the time of the process alone.
@@ -478,27 +539,25 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void Dispose()
     {
-        _own.Dispose();
-        if (_native == null) return;
-        if (_loop is not null && !_done)
+        if (_disposed) return;
+        _disposed = true;
+        // Also after a start that failed, at whatever point: nothing of it may stay.
+        if (_native != null)
         {
-            _stop.Set();
-            _loop.Join();
-            _watch?.Join();
-            _done = true;
-            _data.Set();
-            _reader?.Join();
+            if (!_done) EndThreads();
+            if (_native->Ring != null) VirtualFree(_native->Ring, 0, MemRelease);
+            NativeMemory.Free(_native->Slots);
+            NativeMemory.Free(_native);
+            _native = null;
         }
+        _own.Dispose();
         foreach (var thread in _threads.Values) CloseHandle(thread.Handle);
         foreach (var thread in _retiring) CloseHandle(thread.Handle);
         _threads.Clear();
         _retiring.Clear();
-        if (_native->Ring != null) VirtualFree(_native->Ring, 0, MemRelease);
-        NativeMemory.Free(_native->Slots);
-        NativeMemory.Free(_native);
-        _native = null;
         if (_process != 0) CloseHandle(_process);
         _stop.Dispose();
+        _watchStop.Dispose();
         _data.Dispose();
     }
 }

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Windows;
 using DotNetPprof.Native.Symbols;
@@ -111,9 +112,46 @@ public class MethodNamesTests
         Assert.Equal("Global", function);
         foreach (ulong nowhere in new ulong[] { 0, 0xFFF, 0x1080, 0x2100, 0x3000, 0x4010 }) Assert.False(names.TryFind(nowhere, out _, out _, out _));
 
+        // The later one wins wherever it begins: it can take the memory of several, or only a part.
+        names.Add(0x6010, 0x10, "Ns.E", "Small", "");
+        names.Add(0x6000, 0x40, "Ns.E", "Large", "");
+        Assert.True(names.TryFind(0x6011, out function, out _, out var reused));
+        Assert.Equal(("Ns.E.Large", true), (function, reused));
+        Assert.True(names.TryFind(0x6001, out function, out _, out reused));
+        Assert.Equal(("Ns.E.Large", false), (function, reused));
+        names.Add(0x6020, 0x10, "Ns.E", "Third", "");
+        Assert.True(names.TryFind(0x6021, out function, out _, out reused));
+        Assert.Equal(("Ns.E.Third", true), (function, reused));
+        Assert.True(names.TryFind(0x6011, out function, out _, out _));
+        Assert.Equal("Ns.E.Large", function);
+
         names.Add(0x500, 0x10, "Ns.D", "Late", "");
         Assert.True(names.TryFind(0x500, out function, out _, out _));
         Assert.Equal("Ns.D.Late", function);
+    }
+}
+
+public unsafe class X64UnwinderBoundsTests
+{
+    [Fact]
+    public void Nothing_is_read_outside_the_copied_stack_whatever_the_address()
+    {
+        var memory = stackalloc ulong[4] { 1, 2, 3, 4 };
+        const ulong at = 0x10_0000;
+        var unwinder = new X64Unwinder();
+        unwinder.Use(at, (byte*)memory, 32);
+        Assert.True(unwinder.Load(at, out var value));
+        Assert.Equal(1UL, value);
+        Assert.True(unwinder.Load(at + 24, out value)); // exactly 8 bytes are left
+        Assert.Equal(4UL, value);
+        for (var left = 0UL; left < 8; left++) Assert.False(unwinder.Load(at + 32 - left, out _), $"{left} bytes left");
+        // Rbp can have any value: the end of such a read wraps around to a small address.
+        for (var back = 0UL; back < 16; back++) Assert.False(unwinder.Load(ulong.MaxValue - back, out _), $"ulong.MaxValue - {back}");
+        foreach (var address in new ulong[] { 0, 1, at - 8, at - 1, at + 33, 1UL << 63 }) Assert.False(unwinder.Load(address, out _));
+        // The same with a stack at the very end of the address space.
+        unwinder.Use(ulong.MaxValue - 15, (byte*)memory, 15);
+        Assert.True(unwinder.Load(ulong.MaxValue - 8, out _));
+        Assert.False(unwinder.Load(ulong.MaxValue - 7, out _));
     }
 }
 
@@ -302,6 +340,173 @@ public partial class WindowsSamplerTests
         Volatile.Write(ref stop, true);
         foreach (var t in threads) Assert.True(t.Join(10_000), "a thread stands still");
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void A_start_that_fails_half_way_leaves_nothing_behind(int thread)
+    {
+        SkipElsewhere();
+        var watches = ProfilerThreads.WatchCount;
+        for (var i = 0; i < 3; i++)
+            Assert.Throws<ProfilerUnavailableException>(() => NativeRecording.Start(new WindowsCpuSource(1_000_000) { FailingThread = thread }));
+        Assert.Throws<ProfilerUnavailableException>(() => NativeRecording.Start(new WindowsCpuSource(1_000_000) { FailingLists = 100 }));
+        Assert.Equal(watches, ProfilerThreads.WatchCount);
+    }
+
+    [Fact]
+    public void CPU_time_from_before_the_window_is_in_no_sample_when_the_threads_cannot_be_listed_then()
+    {
+        SkipElsewhere();
+        var known = new Spinner(wait: false);
+        using var source = new WindowsCpuSource(1_000_000);
+        source.Start();
+        source.FailingLists = int.MaxValue;
+        var unknown = new Spinner(wait: false); // no list has it before the window
+        Thread.Sleep(1000);
+        var clock = Stopwatch.StartNew();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        source.FailingLists = 0;
+        var late = new Spinner(wait: false); // begins in the window: all of it counts
+        Thread.Sleep(300);
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        var most = clock.Elapsed.TotalMilliseconds + 5;
+        var set = source.Stop();
+        foreach (var spinner in new[] { known, unknown, late })
+        {
+            spinner.End();
+            Assert.InRange(set.Stacks.Where(s => s.Tid == spinner.Id).Sum(s => s.Value) / 1e6, 20, most);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe void BurnWithALargeStack(ref bool stop)
+    {
+        var memory = stackalloc byte[100_000];
+        memory[0] = 1;
+        while (!Volatile.Read(ref stop)) memory[1]++;
+    }
+
+    [Fact]
+    public void Samples_lost_before_the_window_are_not_of_the_recording()
+    {
+        SkipElsewhere();
+        var stop = false;
+        var burns = new Thread(() => BurnWithALargeStack(ref stop)) { IsBackground = true };
+        burns.Start();
+        // The reader stands still in the snapshot of the modules, so the buffer runs full: 64 KB a sample.
+        using var go = new ManualResetEventSlim();
+        using var source = new WindowsCpuSource(1_000_000, () => go.Wait());
+        source.Start();
+        for (var clock = Stopwatch.StartNew(); source.Counters().Lost < 50 && clock.ElapsedMilliseconds < 30_000;) Thread.Sleep(10);
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        go.Set();
+        Thread.Sleep(500);
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        var set = source.Stop();
+        Volatile.Write(ref stop, true);
+        burns.Join();
+        Assert.True(source.Statistics.Lost >= 50, $"{source.Statistics.Lost} lost");
+        Assert.True(set.Records > 0);
+        Assert.Equal(0, set.Lost);
+        Assert.InRange(source.InWindow.Ticks, 1UL, source.Statistics.Ticks - 50);
+        NativeRecording.CheckLoss(ProfileKind.Cpu, set, "CPU samples");
+    }
+
+    [Fact]
+    public unsafe void The_watcher_resumes_a_thread_also_after_the_loop_was_told_to_stop()
+    {
+        SkipElsewhere();
+        long count = 0;
+        var stop = false;
+        var id = 0;
+        using var ready = new ManualResetEventSlim();
+        var burns = new Thread(() => { id = (int)WindowsInterop.GetCurrentThreadId(); ready.Set(); while (!Volatile.Read(ref stop)) Interlocked.Increment(ref count); }) { IsBackground = true };
+        burns.Start();
+        ready.Wait();
+        using ManualResetEvent stopLoop = new(true), stopWatch = new(false);
+        var handle = WindowsInterop.OpenThread(WindowsInterop.ThreadSuspendResume, 0, (uint)id);
+        var sampler = (NativeSampler*)NativeMemory.AllocZeroed((nuint)sizeof(NativeSampler));
+        sampler->Stop = stopLoop.SafeWaitHandle.DangerousGetHandle();
+        sampler->WatchStop = stopWatch.SafeWaitHandle.DangerousGetHandle();
+        sampler->Stopping = 1;
+        // As the loop leaves it when it is stuck: suspended, and held.
+        Assert.Equal(0u, SuspendThread(handle));
+        sampler->Holds = 1;
+        Volatile.Write(ref sampler->Held, handle);
+        var watch = new Thread(() => WindowsInterop.dpp_sampler_watch(sampler, 20)) { IsBackground = true };
+        watch.Start();
+        for (var clock = Stopwatch.StartNew(); Volatile.Read(ref sampler->Rescued) == 0 && clock.ElapsedMilliseconds < 10_000;) Thread.Sleep(5);
+        var rescued = Volatile.Read(ref sampler->Rescued);
+        if (rescued == 0) ResumeThread(handle);
+        var before = Interlocked.Read(ref count);
+        for (var clock = Stopwatch.StartNew(); Interlocked.Read(ref count) == before && clock.ElapsedMilliseconds < 10_000;) Thread.Sleep(5);
+        Assert.NotEqual(before, Interlocked.Read(ref count));
+        stopWatch.Set();
+        Assert.True(watch.Join(10_000), "the watcher goes on");
+        Volatile.Write(ref stop, true);
+        burns.Join();
+        WindowsInterop.CloseHandle(handle);
+        NativeMemory.Free(sampler);
+        Assert.Equal(1UL, rescued);
+    }
+
+    private static unsafe NativeSampler* s_stopped;
+    private static int s_tries;
+
+    // In the place of LdrLockLoaderLock: says that the lock is taken, so no thread is suspended, and stops the loop.
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static unsafe int StopAtTheFirst(uint flags, uint* disposition, ulong* cookie)
+    {
+        Interlocked.Increment(ref s_tries);
+        Volatile.Write(ref s_stopped->Stopping, 1);
+        return -1;
+    }
+
+    [Fact]
+    public unsafe void The_loop_goes_to_no_other_thread_once_it_is_told_to_stop()
+    {
+        SkipElsewhere();
+        var burns = Enumerable.Range(0, 8).Select(_ => new Spinner(wait: false)).ToArray();
+        using ManualResetEvent stop = new(false), data = new(false);
+        var sampler = (NativeSampler*)NativeMemory.AllocZeroed((nuint)sizeof(NativeSampler));
+        var slots = (NativeSlot*)NativeMemory.AllocZeroed((nuint)burns.Length, (nuint)sizeof(NativeSlot));
+        for (var i = 0; i < burns.Length; i++)
+            slots[i] = new NativeSlot
+            {
+                Tid = (uint)burns[i].Id, State = NativeSlot.Live,
+                Thread = WindowsInterop.OpenThread(WindowsInterop.ThreadSuspendResume | WindowsInterop.ThreadGetContext | WindowsInterop.ThreadQueryLimitedInformation, 0, (uint)burns[i].Id),
+            };
+        sampler->Slots = slots;
+        sampler->SlotCount = (uint)burns.Length;
+        sampler->Stop = stop.SafeWaitHandle.DangerousGetHandle();
+        sampler->Data = data.SafeWaitHandle.DangerousGetHandle();
+        sampler->RingSize = 1 << 20;
+        sampler->Ring = (byte*)NativeMemory.AlignedAlloc(1 << 20, 16);
+        sampler->MaxStack = 1024;
+        sampler->Processors = (uint)Environment.ProcessorCount;
+        sampler->CyclesPerMillisecond = 3_000_000;
+        sampler->Period = 10_000;
+        sampler->LockLoader = (nint)(delegate* unmanaged[Stdcall]<uint, uint*, ulong*, int>)&StopAtTheFirst;
+        s_stopped = sampler;
+        s_tries = 0;
+        var loop = new Thread(() => WindowsInterop.dpp_sampler_run(sampler)) { IsBackground = true };
+        loop.Start();
+        for (var clock = Stopwatch.StartNew(); Volatile.Read(ref s_tries) == 0 && clock.ElapsedMilliseconds < 10_000;) Thread.Sleep(5);
+        Thread.Sleep(200); // the rest of the round, and many more, if it went on
+        stop.Set();
+        Assert.True(loop.Join(10_000), "the loop goes on");
+        foreach (var b in burns) b.End();
+        for (var i = 0; i < burns.Length; i++) WindowsInterop.CloseHandle(slots[i].Thread);
+        NativeMemory.AlignedFree(sampler->Ring);
+        NativeMemory.Free(slots);
+        NativeMemory.Free(sampler);
+        Assert.Equal(1, s_tries);
+    }
+
+    [LibraryImport("kernel32")] private static partial uint SuspendThread(nint thread);
+    [LibraryImport("kernel32")] private static partial uint ResumeThread(nint thread);
 
     private static double CpuMilliseconds(nint thread)
     {

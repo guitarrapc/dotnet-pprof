@@ -7,7 +7,7 @@ namespace DotNetPprof.Native.Symbols;
 /// </summary>
 internal sealed class MethodNames
 {
-    private readonly record struct Method(ulong Start, ulong End, string Type, string Name, string Signature);
+    private readonly record struct Method(ulong Start, ulong End, string Type, string Name, string Signature, int Order);
 
     private readonly List<Method> _methods = [];
     private ulong[]? _highest; // the highest end of the methods up to each one, once sorted
@@ -17,11 +17,11 @@ internal sealed class MethodNames
     /// <summary>Tests: the name of every method.</summary>
     internal IEnumerable<string> All => _methods.Select(m => $"{m.Type}.{m.Name}");
 
-    /// <summary>Adds a method. Of two at the same place the later one wins: the code before it was freed.</summary>
+    /// <summary>Adds a method. Where two have an address the one added later wins, wherever each begins: the code before it was freed.</summary>
     public void Add(ulong start, ulong size, string type, string name, string signature)
     {
         if (size == 0) return;
-        _methods.Add(new Method(start, start + size, type, name, signature));
+        _methods.Add(new Method(start, start + size, type, name, signature, _methods.Count));
         _highest = null;
     }
 
@@ -46,8 +46,9 @@ internal sealed class MethodNames
         for (; at >= 0 && highest[at] > address; at--)
         {
             if (address >= _methods[at].End) continue;
-            if (found is null) found = _methods[at];
-            else if ((found.Value.Type, found.Value.Name, found.Value.Signature) != (_methods[at].Type, _methods[at].Name, _methods[at].Signature)) { reused = true; break; }
+            var other = _methods[at];
+            if (found is { } one && (one.Type, one.Name, one.Signature) != (other.Type, other.Name, other.Signature)) reused = true;
+            if (found is null || other.Order > found.Value.Order) found = other;
         }
         if (found is not { } method) return false;
         function = method.Type.Length == 0 ? method.Name : $"{method.Type}.{method.Name}";
@@ -59,7 +60,6 @@ internal sealed class MethodNames
 
     private ulong[] Sort()
     {
-        // Stable: of the methods at one place the later one stays the last.
         var ordered = _methods.OrderBy(m => m.Start).ToList();
         _methods.Clear();
         _methods.AddRange(ordered);
