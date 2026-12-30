@@ -58,6 +58,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <summary>The kernel time of the whole process while sampling, and of the reader thread (its own cost), in nanoseconds.</summary>
     public (long Process, long Reader) SystemTime { get; private set; }
     private long _processSystemStart, _readerSystemStart;
+    private long? _readerSystemEnd;
     private long? _processSystemEnd;
     private const int CLOCK_MONOTONIC = 1;
     private const uint PERF_RECORD_SWITCH = 14;
@@ -170,8 +171,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <summary>The samples up to <paramref name="end"/> count; <see cref="Stop"/> follows.</summary>
     public void CloseWindow(long end)
     {
+        Volatile.Write(ref _to, (ulong)end); // first: the reader takes nothing from after it
         _processSystemEnd = SystemTimeNanos(thread: false);
-        Volatile.Write(ref _to, (ulong)end);
     }
 
     private bool InWindow(ulong time) => time >= Volatile.Read(ref _from) && time <= Volatile.Read(ref _to);
@@ -249,15 +250,18 @@ internal sealed unsafe class PerfEventSource : ISampleSource
                 }
                 // Sleeps up to the drain interval, less when a buffer fills up.
                 fixed (PollFd* fds = poll) Poll(fds, (nuint)poll.Length, (int)DrainInterval.TotalMilliseconds);
+                NoteEnd();
                 DrainAll();
+                NoteEnd();
                 if (Environment.TickCount64 - lastScan >= RescanInterval.TotalMilliseconds)
                 {
                     lastScan = Environment.TickCount64;
                     Rescan(first: false);
                 }
             }
+            NoteEnd();
             DrainAll(final: true);
-            SystemTime = ((_processSystemEnd ?? SystemTimeNanos(thread: false)) - _processSystemStart, SystemTimeNanos(thread: true) - _readerSystemStart);
+            SystemTime = ((_processSystemEnd ?? SystemTimeNanos(thread: false)) - _processSystemStart, (_readerSystemEnd ?? SystemTimeNanos(thread: true)) - _readerSystemStart);
             FlushOffCpu();
             _onRescan?.Invoke();
         }
@@ -274,11 +278,19 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         }
     }
 
+    // Only the reader's thread can read its own kernel time. The process's is taken as the window closes, and what the reader
+    // does from then until the stop, which can come much later, must not be subtracted from it.
+    private void NoteEnd()
+    {
+        if (_readerSystemEnd is null && Volatile.Read(ref _to) != ulong.MaxValue) _readerSystemEnd = SystemTimeNanos(thread: true);
+    }
+
     private void Rescan(bool first)
     {
         if (first) CheckDescriptorBudget();
         foreach (var dir in Directory.EnumerateDirectories("/proc/self/task"))
         {
+            NoteEnd();
             if (!int.TryParse(Path.GetFileName(dir), out var tid) || ProfilerThreads.Contains(tid)) continue;
             // Only the threads of the start are opened: the ones created later inherit their events.
             if (first && OpenThread(tid, throwOnRefusal: _threadsOpened == 0)) _threadsOpened++;
@@ -286,6 +298,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         }
         if (first && _threadsOpened == 0)
             throw new ProfilerUnavailableException("perf_event_open: no thread of this process could be sampled.");
+        NoteEnd();
         _onRescan?.Invoke();
     }
 

@@ -86,19 +86,11 @@ public class MissingNamesTests
     public void WhatTheAppDoesAfterTheStopWasAskedForIsNotInTheProfile()
     {
         Assert.SkipUnless(NativeRecording.CpuUnavailable is null, "no OS sampler");
-        NativeRecording recording;
+        NativeRecording? recording = null;
         try
         {
             recording = NativeRecording.Create(cpu: true);
             recording.StartCpu();
-        }
-        catch (ProfilerUnavailableException e)
-        {
-            Assert.Skip(e.Message);
-            throw;
-        }
-        try
-        {
             static void Burn(int milliseconds) { for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.ElapsedMilliseconds < milliseconds;) { } }
             var id = ProfilerThreads.CurrentId();
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -111,7 +103,33 @@ public class MissingNamesTests
             var time = recording.CpuSamples!.Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6;
             Assert.InRange(time, 50, System.Diagnostics.Stopwatch.GetElapsedTime(start, stop).TotalMilliseconds + 3);
         }
-        finally { recording.Dispose(); }
+        catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); }
+        finally { recording?.Dispose(); } // also where it did not start: it has the runtime's code map
+    }
+
+    [Fact]
+    public void WhatTheReaderDoesAfterTheEndIsNotTakenFromTheAppsKernelTime()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "perf_event is Linux only");
+        var closed = false;
+        // At every scan for threads after the end the reader is busy in the kernel.
+        void InTheKernel()
+        {
+            if (!Volatile.Read(ref closed)) return;
+            using var zero = File.OpenRead("/dev/zero");
+            var buffer = new byte[1 << 20];
+            for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.ElapsedMilliseconds < 300;) zero.ReadExactly(buffer);
+        }
+        using var source = new Native.Sampling.Linux.PerfEventSource(1_000_000, 16, InTheKernel, Native.Sampling.Linux.PerfMode.Cpu) { WaitForWindow = true };
+        try { source.Start(); }
+        catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); }
+        source.OpenWindow(System.Diagnostics.Stopwatch.GetTimestamp());
+        Thread.Sleep(200);
+        source.CloseWindow(System.Diagnostics.Stopwatch.GetTimestamp());
+        Volatile.Write(ref closed, true);
+        Thread.Sleep(500); // the thread that stops is late
+        source.Stop();
+        Assert.InRange(source.SystemTime.Reader / 1e6, 0, 60); // it was in the kernel for some 300 ms after the end
     }
 
     [Fact]

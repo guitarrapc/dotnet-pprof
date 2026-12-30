@@ -219,23 +219,18 @@ public unsafe class X64UnwinderMemoryTests
     {
         var memory = Memory();
         new Span<byte>(memory, Bytes).Fill(0x90);
-        // At a multiple of 16, as a method: sub rsp, and the memory ends before the size. The address is right behind.
-        foreach (var code in new byte[][] { [0x48, 0x81, 0xEC], [0x55, 0x48, 0x81, 0xEC], [0x41], [0x48, 0x83, 0xEC] })
+        // Behind an int3, so as a method: its first instructions, and the memory ends in the middle of one. The address is in it.
+        foreach (var code in new byte[][] { [0x48, 0x81, 0xEC], [0x48, 0x81, 0xEC, 0x00, 0x10], [0x55, 0x48, 0x81, 0xEC], [0x55, 0x41], [0x41], [0x48, 0x83, 0xEC] })
         {
-            code.CopyTo(new Span<byte>(memory + Bytes - 16, 16));
+            new Span<byte>(memory, Bytes).Fill(0x90);
+            memory[Bytes - code.Length - 1] = 0xCC;
+            code.CopyTo(new Span<byte>(memory + Bytes - code.Length, code.Length));
             for (var back = 0; back < 20; back++)
             {
                 var unwinder = new X64Unwinder();
                 Assert.False(Walk(unwinder, (ulong)memory + Bytes - (ulong)back).Complete);
                 Assert.Equal(0, unwinder.Faults);
             }
-        }
-        new byte[] { 0xCC, 0x48, 0x81, 0xEC }.CopyTo(new Span<byte>(memory + Bytes - 4, 4));
-        for (var back = 1; back < 4; back++)
-        {
-            var unwinder = new X64Unwinder();
-            Walk(unwinder, (ulong)memory + Bytes - (ulong)back);
-            Assert.Equal(0, unwinder.Faults);
         }
         WindowsInterop.VirtualFree(memory, 0, WindowsInterop.MemRelease);
     }
@@ -268,7 +263,10 @@ public unsafe class X64UnwinderMemoryTests
         Assert.Equal((1, false), Walk(new(), image + 0x1210));
         Assert.Equal((1, true), Walk(new(), image + 0x1310));  // no entry: a leaf
         U32(table, 0x10_0000);               // the table itself cannot be read
-        Assert.False(Walk(new(), image + 0x1310).Complete);
+        var again = new X64Unwinder();
+        Assert.False(Walk(again, image + 0x1310).Complete);
+        U32(table, 0x400);                   // and then it can: the failure was not kept
+        Assert.Equal((1, true), Walk(again, image + 0x1310));
         WindowsInterop.VirtualFree(memory, 0, WindowsInterop.MemRelease);
     }
 }
@@ -682,6 +680,56 @@ public partial class WindowsSamplerTests
         Thread.Sleep(100);
         source.CloseWindow(Stopwatch.GetTimestamp());
         Assert.Contains("(test)", Assert.Throws<InvalidOperationException>(() => source.Stop()).Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void What_happens_after_the_end_is_not_the_recording_s_while_the_reader_is_busy(bool largeStack)
+    {
+        SkipElsewhere();
+        using ManualResetEventSlim work = new(false), busy = new(false), go = new(false);
+        var hold = false;
+        var stop = false;
+        var id = 0;
+        var worker = new Thread(() =>
+        {
+            id = (int)WindowsInterop.GetCurrentThreadId();
+            work.Wait();
+            if (largeStack) BurnWithALargeStack(ref stop);
+            else while (!Volatile.Read(ref stop)) { }
+        }) { IsBackground = true };
+        worker.Start();
+        var burns = new Spinner(wait: false); // has the samples that the reader is busy with
+        using var source = new WindowsCpuSource(1_000_000);
+        source.RecordHook = _ =>
+        {
+            if (!Volatile.Read(ref hold)) return;
+            busy.Set();
+            go.Wait();
+        };
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        Thread.Sleep(300); // the worker waits: it could have used all of this time
+        Volatile.Write(ref hold, true);
+        Assert.True(busy.Wait(10_000));
+        var lost = source.Counters().Lost;
+        var close = new Thread(() => source.CloseWindow(Stopwatch.GetTimestamp()));
+        close.Start();
+        var closed = close.Join(5_000); // it does not wait for the reader
+        work.Set();
+        Thread.Sleep(largeStack ? 1000 : 120);
+        Volatile.Write(ref hold, false);
+        go.Set();
+        close.Join();
+        var set = source.Stop();
+        Volatile.Write(ref stop, true);
+        worker.Join();
+        burns.End();
+        Assert.True(closed, "the end of the window waited for the reader");
+        Assert.InRange(set.Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6, 0, 10);
+        Assert.Equal((long)lost, set.Lost);
+        NativeRecording.CheckLoss(ProfileKind.Cpu, set, "CPU samples");
     }
 
     [LibraryImport("ntdll")] private static partial int LdrLockLoaderLock(uint flags, out uint disposition, out nuint cookie);

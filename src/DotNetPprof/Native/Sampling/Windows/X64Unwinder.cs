@@ -332,7 +332,7 @@ internal sealed unsafe class X64Unwinder
         // taken for generated code every stack stopped at them, for as long as the region was kept (seen with ntdll.dll).
         // (And ntdll.dll has a page of code behind the size that its header gives: that page is code without tables, and
         // only that page.)
-        if (region is null && info.Type == MemImage && !_behind) { _refused = $"{info.AllocationBase:x}: {_moduleError}"; return null; }
+        if (region is null && !_behind && (info.Type == MemImage || _isModule)) { _refused = $"{info.AllocationBase:x}: {_moduleError}"; return null; }
         var whole = info.Type != MemImage && (info.Protect & 0xF0) != 0;
         region = region
             // (VirtualQuery gives the pages from the address on: the code before it is in the same allocation.)
@@ -343,7 +343,7 @@ internal sealed unsafe class X64Unwinder
 
     private const uint MaxTable = 256 << 20;
     private string _moduleError = "";
-    private bool _behind;
+    private bool _behind, _isModule; // of the last look: the address is behind the module; the header is one, however the memory came to be
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Region? Module(ulong image, ulong address)
@@ -351,12 +351,13 @@ internal sealed unsafe class X64Unwinder
         Span<byte> head = stackalloc byte[0x40];
         Span<byte> pe = stackalloc byte[24 + 112 + 4 * 8];
         _moduleError = "";
-        _behind = false;
+        _behind = _isModule = false;
         if (!TryRead(image, head)) { _moduleError = $"header unreadable, error {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}"; return null; }
         if (head is not [(byte)'M', (byte)'Z', ..]) { _moduleError = "no MZ: " + Convert.ToHexString(head[..8]); return null; }
         var at = BinaryPrimitives.ReadInt32LittleEndian(head[0x3C..]);
         if (at is < 0 or > 4096 || !TryRead(image + (ulong)at, pe)) { _moduleError = $"PE header at {at:x} unreadable"; return null; }
         if (pe is not [(byte)'P', (byte)'E', 0, 0, 0x64, 0x86, ..] || pe[24] != 0x0B || pe[25] != 0x02) { _moduleError = "not PE32+ x64: " + Convert.ToHexString(pe[..26]); return null; }
+        _isModule = true;
         ulong size = BinaryPrimitives.ReadUInt32LittleEndian(pe[(24 + 56)..]);
         if (address >= image + size) { _behind = true; _moduleError = $"address {address:x} behind the image of {size:x}"; return null; }
         var stamp = BinaryPrimitives.ReadUInt32LittleEndian(pe[8..]);

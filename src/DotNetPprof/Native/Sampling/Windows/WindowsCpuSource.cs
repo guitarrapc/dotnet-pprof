@@ -52,7 +52,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         public ulong Baseline;      // when the window opened (or it was first seen, if that was later), or 0 for a thread that started in it
         public ulong Last;          // at its last sample in the window,
         public long LastTime;       // which was then
-        public ulong? End;          // when the window closed, or the thread ended
+        public ulong? AtClose;      // as the window closed, a moment after its end
+        public ulong? End;          // at the end of the window, or of the thread
         public ulong Sampled;       // those that samples in the window have
         public ulong Total => End.GetValueOrDefault() is var end && end > Baseline ? end - Baseline : 0;
         public string? Name;
@@ -82,6 +83,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private readonly ManualResetEvent _stop = new(false), _watchStop = new(false);
     private readonly AutoResetEvent _data = new(false);
     private readonly Lock _gate = new();
+    // For a change of _threads, inside _gate. Never held during anything long (a list from Windows, the walk of a stack):
+    // the end of the window waits for it.
+    private readonly Lock _listGate = new();
     private readonly ProfilerThreadWatch _own = ProfilerThreads.Watch();
     private int _running;
     private NativeSampler* _native;
@@ -239,23 +243,22 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void CloseWindow(long end)
     {
-        // Before the lock: from here on the reader takes no sample from after the end.
+        // All of it now, one after the other, and nothing that waits for the reader, which can be busy with a buffer full of
+        // samples: what the app does meanwhile is not the recording's, nor are the samples lost then.
         Volatile.Write(ref _to, end);
-        lock (_gate)
+        Volatile.Write(ref _native->Stopping, 1);
+        _atClose = Counters();
+        QueryProcessCycleTime(GetCurrentProcess(), out var cycles);
+        _processCycles = cycles - _processCycles;
+        lock (_listGate) // the reader has it only while it adds and removes threads
         {
-            ulong after = 0; // used since the end, up to now
-            _atClose = Counters();
             foreach (var thread in _threads.Values)
             {
-                var now = Cycles(thread);
-                thread.End = AtEnd(thread, now);
-                after += now - thread.End.Value;
+                thread.AtClose = Cycles(thread);
                 thread.WokenEnd = Woken(thread);
             }
-            QueryProcessCycleTime(GetCurrentProcess(), out var cycles);
-            _processCycles = cycles - _processCycles;
-            _processCycles -= Math.Min(_processCycles, after);
         }
+        _stop.Set();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -271,7 +274,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static ulong Cycles(ThreadState thread) => QueryThreadCycleTime(thread.Handle, out var cycles) != 0 ? cycles : thread.Last;
 
-    // The counter of a thread can only be read now, a moment after the window's end (or much later, on a busy machine). A
+    // The counter of a thread was read a moment after the window's end (longer, if the thread that closed it lost its core). A
     // thread uses no more than one core: at the end it had at most its last sample's cycles and the time since then.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private ulong AtEnd(ThreadState thread, ulong cycles)
@@ -423,41 +426,45 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         // another thread only when nobody holds a handle of the first any more, so a listed thread stays the same one.
         var own = _own.Threads;
         var now = Stopwatch.GetTimestamp();
-        foreach (var tid in _listed)
+        lock (_listGate)
         {
-            if (_threads.ContainsKey(tid)) continue;
-            var handle = OpenThread(ThreadSuspendResume | ThreadGetContext | ThreadQueryLimitedInformation, 0, (uint)tid);
-            if (handle == 0) continue; // ended meanwhile
-            var thread = new ThreadState { Tid = tid, Handle = handle, Name = ThreadName(handle), Own = own.Did(tid, now) };
-            _threads[tid] = thread;
-            // It ran before the window opened, but no list then had it: what it used until now is not known to be the window's.
-            if (_from != long.MaxValue && (GetThreadTimes(handle, out var created, out _, out _, out _) == 0 || created < _opened)) thread.Baseline = Cycles(thread);
-            if (thread.Own) continue;
-            if (!_freeSlots.TryPop(out var slot))
+            if (Volatile.Read(ref _to) != long.MaxValue) return true; // closed meanwhile: the threads stay as they were then
+            foreach (var tid in _listed)
             {
-                if (_native->SlotCount == MaxThreads) { _unlisted++; continue; } // its CPU time is still counted
-                slot = (int)_native->SlotCount;
+                if (_threads.ContainsKey(tid)) continue;
+                var handle = OpenThread(ThreadSuspendResume | ThreadGetContext | ThreadQueryLimitedInformation, 0, (uint)tid);
+                if (handle == 0) continue; // ended meanwhile
+                var thread = new ThreadState { Tid = tid, Handle = handle, Name = ThreadName(handle), Own = own.Did(tid, now) };
+                _threads[tid] = thread;
+                // It ran before the window opened, but no list then had it: what it used until now is not known to be the window's.
+                if (_from != long.MaxValue && (GetThreadTimes(handle, out var created, out _, out _, out _) == 0 || created < _opened)) thread.Baseline = Cycles(thread);
+                if (thread.Own) continue;
+                if (!_freeSlots.TryPop(out var slot))
+                {
+                    if (_native->SlotCount == MaxThreads) { _unlisted++; continue; } // its CPU time is still counted
+                    slot = (int)_native->SlotCount;
+                }
+                thread.Slot = slot;
+                ref var s = ref _native->Slots[slot];
+                s = new NativeSlot { Thread = handle, Tid = (uint)tid };
+                Volatile.Write(ref s.State, NativeSlot.Live);
+                if (slot == _native->SlotCount) Volatile.Write(ref _native->SlotCount, _native->SlotCount + 1);
             }
-            thread.Slot = slot;
-            ref var s = ref _native->Slots[slot];
-            s = new NativeSlot { Thread = handle, Tid = (uint)tid };
-            Volatile.Write(ref s.State, NativeSlot.Live);
-            if (slot == _native->SlotCount) Volatile.Write(ref _native->SlotCount, _native->SlotCount + 1);
-        }
-        foreach (var (tid, thread) in _threads)
-        {
-            if (!thread.Own && own.Did(tid, now))
+            foreach (var (tid, thread) in _threads)
             {
-                // It said only after it was listed that it is the profiler's. No sample of it is taken (see Take) any more.
-                thread.Own = true;
-                if (thread.Slot >= 0) Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
+                if (!thread.Own && own.Did(tid, now))
+                {
+                    // It said only after it was listed that it is the profiler's. No sample of it is taken (see Take) any more.
+                    thread.Own = true;
+                    if (thread.Slot >= 0) Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
+                }
+                if (_listed.Contains(tid)) continue;
+                _threads.Remove(tid);
+                Finish(thread);
+                if (thread.Slot < 0) { Count(thread); CloseHandle(thread.Handle); continue; }
+                Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
+                _retiring.Add(thread);
             }
-            if (_listed.Contains(tid)) continue;
-            _threads.Remove(tid);
-            Finish(thread);
-            if (thread.Slot < 0) { Count(thread); CloseHandle(thread.Handle); continue; }
-            Volatile.Write(ref _native->Slots[thread.Slot].State, NativeSlot.Retire);
-            _retiring.Add(thread);
         }
         return true;
     }
@@ -491,7 +498,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Finish(ThreadState thread)
     {
-        thread.End ??= AtEnd(thread, Cycles(thread));
+        thread.End ??= AtEnd(thread, thread.AtClose ?? Cycles(thread));
         thread.Name = ThreadName(thread.Handle) ?? thread.Name;
         thread.Counted = _from != long.MaxValue;
     }
@@ -562,7 +569,13 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         {
             Drain();
             foreach (var thread in _threads.Values.Concat(_retiring)) Share(thread);
-            foreach (var thread in _threads.Values) Finish(thread);
+            ulong after = 0; // used from the end of the window until its counters were read
+            foreach (var thread in _threads.Values)
+            {
+                Finish(thread);
+                if (thread.AtClose is { } then && then > thread.End) after += then - thread.End.Value;
+            }
+            _processCycles -= Math.Min(_processCycles, after);
             Statistics = *_native;
             if (_to == long.MaxValue) _atClose = Counters();
             InWindow = (_atClose.Ticks - _atOpen.Ticks, _atClose.Lost - _atOpen.Lost);

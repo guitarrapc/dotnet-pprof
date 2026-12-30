@@ -247,7 +247,7 @@ internal sealed class NativeRecording
         var name = kind.ToString().ToLowerInvariant();
         var message = kind == ProfileKind.Cpu
             ? $"the cpu profile is not written: {set.LossRatio:P1} of the {what} ({set.Lost} of {set.Lost + set.Records}) were lost because the sampler's reader could not keep up, " +
-              "so its values would be wrong. This happens with very many busy threads, deep stacks or no free core; profile while the machine is less busy, or use CpuSampler.Runtime."
+              "so its values would be wrong. This happens with very many busy threads, deep stacks or no free core; profile while the machine is less busy" + (RuntimeFeature.IsDynamicCodeSupported ? ", or use CpuSampler.Runtime." : ".")
             : $"the {name} profile is not written: the kernel dropped {set.LossRatio:P1} of the {what} " +
               $"({set.Lost} of {set.Lost + set.Records}; {discarded:P1} of the off-CPU intervals unknown) because the reader could not keep up, " +
               "so its values would be wrong. " +
