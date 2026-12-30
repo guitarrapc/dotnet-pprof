@@ -42,10 +42,10 @@ The host has a limit too, and a container cannot change it. See it on the host w
 | Value | With `--cap-add PERFMON` and a non-root user |
 |---|---|
 | 1 or lower | `profile`, `wall` and `block` come from the OS |
-| 2 | `profile` comes from the OS; `wall` from the runtime's sampler; `block` is refused |
-| 3 or 4 (Ubuntu: 4) | Refused. On the host: `sudo sysctl kernel.perf_event_paranoid=2` |
+| 2 (on Ubuntu 3 too) | `profile` comes from the OS; `wall` from the runtime's sampler; `block` is refused |
+| Higher (Ubuntu's default is 4) | Refused. On the host: `sudo sysctl kernel.perf_event_paranoid=2` |
 
-The `sysctl` holds until the host restarts. It applies to the whole host: every user there can then profile their own processes.
+The `sysctl` holds until the host restarts. It applies to the whole host: every user there can then profile their own processes. On a development machine that you cannot change, a root user in the container (`--user 0`) works without it, but see below.
 
 ## What the setting allows
 
@@ -54,4 +54,4 @@ The `sysctl` holds until the host restarts. It applies to the whole host: every 
 
 You do not need `--privileged` or `seccomp=unconfined`, which open far more. Protect `/debug/pprof` in production as anywhere else: `RequireAuthorization()`, or a port that is not public.
 
-Tested with Docker Engine 29 on Linux x64. Not tested: Docker Desktop on Windows and macOS, Podman, Kubernetes (there the setting is `securityContext.capabilities.add: ["PERFMON"]`).
+Tested with Docker Engine 29 on Linux x64, on Ubuntu too. Not tested: Docker Desktop on Windows and macOS, Podman, Kubernetes (there the setting is `securityContext.capabilities.add: ["PERFMON"]`).
