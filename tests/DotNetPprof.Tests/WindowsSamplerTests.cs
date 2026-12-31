@@ -809,6 +809,37 @@ public partial class WindowsSamplerTests
     }
 
     [Fact]
+    public void A_thread_that_works_only_after_the_end_has_no_time_when_the_end_takes_long()
+    {
+        SkipElsewhere();
+        using ManualResetEventSlim work = new(false), done = new(false);
+        var id = 0;
+        var worker = new Thread(() =>
+        {
+            id = (int)WindowsInterop.GetCurrentThreadId();
+            work.Wait();
+            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 100;) { }
+            done.Set();
+        }) { IsBackground = true };
+        worker.Start();
+        var burns = new Spinner(wait: false);
+        using var source = new WindowsCpuSource(1_000_000);
+        // As when the thread that closes the window loses its core, after it read the process's time and before the threads'.
+        source.CloseHook = () => { work.Set(); done.Wait(); };
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        var clock = Stopwatch.StartNew();
+        Thread.Sleep(300);
+        var most = clock.Elapsed.TotalMilliseconds;
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        var set = source.Stop();
+        worker.Join();
+        burns.End();
+        Assert.InRange(set.Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6, 0, 10);
+        Assert.InRange(set.Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / 1e6, 150, most + 5); // and the other keeps its own
+    }
+
+    [Fact]
     public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long()
     {
         SkipElsewhere();

@@ -281,11 +281,13 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     // in the window. (The end is never before the start then, also when both are in the same step.)
     private void NoteKernelTime()
     {
-        // The window's times first: one that is seen here is before now.
-        ulong from = Volatile.Read(ref _from), to = Volatile.Read(ref _to);
+        // The window's times first: one that is seen here is before now. The end before the start: the window can open and
+        // close between the two reads, and with an end there is always a start then.
+        var to = Volatile.Read(ref _to);
+        var from = Volatile.Read(ref _from);
         var (time, used) = ((ulong)System.Diagnostics.Stopwatch.GetTimestamp(), SystemTimeNanos(thread: true));
         if (from != ulong.MaxValue) _readerSystemStart ??= At(from);
-        if (to != ulong.MaxValue) _readerSystemEnd ??= At(to);
+        if (to != ulong.MaxValue && _readerSystemStart is not null) _readerSystemEnd ??= At(to);
         _readerNoted = (time, used);
 
         long At(ulong moment)

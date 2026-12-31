@@ -440,6 +440,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         var now = Stopwatch.GetTimestamp();
         if (Volatile.Read(ref _to) != long.MaxValue) return true; // closed meanwhile: the threads stay as they were then
         ListHook?.Invoke();
+        var changed = false;
         foreach (var tid in _listed)
         {
             if (_threads.ContainsKey(tid)) continue;
@@ -447,6 +448,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             if (handle == 0) continue; // ended meanwhile
             var thread = new ThreadState { Tid = tid, Handle = handle, Name = ThreadName(handle), Own = own.Did(tid, now) };
             _threads[tid] = thread;
+            changed = true;
             // It ran before the window opened, but no list then had it: what it used until now is not known to be the window's.
             if (_from != long.MaxValue && (GetThreadTimes(handle, out var created, out _, out _, out _) == 0 || created < _opened)) thread.Baseline = Cycles(thread);
             if (thread.Own) continue;
@@ -471,6 +473,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             }
             if (_listed.Contains(tid)) continue;
             _threads.Remove(tid);
+            changed = true;
             thread.End = Cycles(thread); // it had ended before the look at _to above: all of it is in the window
             Finish(thread);
             if (thread.Slot < 0) { Count(thread); _ended.Add(thread); continue; }
@@ -478,7 +481,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             _retiring.Add(thread);
         }
         // From here on nobody finds the ended threads any more. (Exchange: the look at _to in the next list comes after it.)
-        Interlocked.Exchange(ref _current, [.. _threads.Values]);
+        if (changed) Interlocked.Exchange(ref _current, [.. _threads.Values]);
         return true;
     }
 
@@ -516,6 +519,25 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         thread.End ??= _to == long.MaxValue ? Cycles(thread) : thread.AtClose is { } then ? AtEnd(thread, then) : Math.Max(thread.Last, thread.Baseline);
         thread.Name = ThreadName(thread.Handle) ?? thread.Name;
         thread.Counted = _from != long.MaxValue;
+    }
+
+    // The threads' counters were read after the process's. If the thread that closes the window loses its core in between, one
+    // that waited all the time can have worked since, and nothing in its own counter tells that from work in the window. But
+    // together the threads used no more than the process: what is over that comes off the time that no sample confirms.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void KeepWithinTheProcess()
+    {
+        ulong listed = _counted, unconfirmed = 0;
+        foreach (var thread in _retiring) if (thread.Counted) listed += thread.Total;
+        foreach (var thread in _threads.Values)
+        {
+            listed += thread.Total;
+            unconfirmed += thread.Total - Math.Min(thread.Total, thread.Sampled);
+        }
+        if (listed <= _processCycles || unconfirmed == 0) return;
+        var share = Math.Min(1, (double)(listed - _processCycles) / unconfirmed);
+        foreach (var thread in _threads.Values)
+            if (thread.Total > thread.Sampled) thread.End -= (ulong)((thread.Total - thread.Sampled) * share);
     }
 
     // Once the samples of the thread have their values.
@@ -593,6 +615,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
                 if (thread.AtClose is { } then && then > thread.End) after += Math.Min(then - thread.End.Value, most);
             }
             _processCycles -= Math.Min(_processCycles, after);
+            if (_to != long.MaxValue) KeepWithinTheProcess();
             Statistics = *_native;
             if (_to == long.MaxValue) _atClose = Counters();
             InWindow = (_atClose.Ticks - _atOpen.Ticks, _atClose.Lost - _atOpen.Lost);

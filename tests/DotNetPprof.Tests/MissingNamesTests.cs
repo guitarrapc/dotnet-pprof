@@ -154,8 +154,9 @@ public class MissingNamesTests
             using var source = new Native.Sampling.Linux.PerfEventSource(1_000_000, 16, InTheKernel, Native.Sampling.Linux.PerfMode.Cpu) { WaitForWindow = true };
             try { source.Start(); }
             catch (ProfilerUnavailableException e) { Assert.Skip(e.Message); }
-            Thread.Sleep(20);
-            while (System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref scanned)).TotalMilliseconds < after) Thread.Sleep(1);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref scanned) != 0, 10_000));
+            var last = Volatile.Read(ref scanned); // this one: the next scan can come before the time is over
+            while (System.Diagnostics.Stopwatch.GetElapsedTime(last).TotalMilliseconds < after) Thread.Sleep(1);
             source.OpenWindow(System.Diagnostics.Stopwatch.GetTimestamp());
             source.CloseWindow(System.Diagnostics.Stopwatch.GetTimestamp());
             Volatile.Write(ref closed, true);
