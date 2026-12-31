@@ -165,8 +165,11 @@ internal interface ISampleSource : IDisposable
     /// </summary>
     long OpenWindow(long start);
 
-    /// <summary>The samples up to <paramref name="end"/> count; <see cref="Stop"/> follows.</summary>
-    void CloseWindow(long end);
+    /// <summary>
+    /// The samples up to <paramref name="end"/> count, which is now, or up to a moment later, if it took the source that long.
+    /// Returns the time up to which they count: the recording ends there. <see cref="Stop"/> follows.
+    /// </summary>
+    long CloseWindow(long end);
 
     /// <summary>How the cpu profile was made, for its comments.</summary>
     string CpuComment { get; }

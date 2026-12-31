@@ -96,10 +96,10 @@ public class MissingNamesTests
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
             recording.OpenWindow(start);
             Burn(200);
-            var stop = System.Diagnostics.Stopwatch.GetTimestamp();
-            recording.CloseWindow(stop);
+            var stop = recording.CloseWindow();
             Burn(400); // the thread that stops is late
-            recording.StopSampling(System.Diagnostics.Stopwatch.GetTimestamp()); // and the first end counts
+            recording.StopSampling();
+            Assert.Equal(stop, recording.CloseWindow()); // the first end counts
             var time = recording.CpuSamples!.Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6;
             Assert.InRange(time, 50, System.Diagnostics.Stopwatch.GetElapsedTime(start, stop).TotalMilliseconds + 3);
         }

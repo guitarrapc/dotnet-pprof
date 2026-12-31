@@ -142,12 +142,13 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         return start;
     }
 
-    public void CloseWindow(long end)
+    public long CloseWindow(long end)
     {
         Volatile.Write(ref _to, end); // first: the reader takes nothing from after it
         _processCpu = ProcessCpuNanos() - _processCpu;
         _samplerCpu = (long)dpp_sampler_cpu(_native) - _samplerCpu;
         _lostAtEnd = dpp_sampler_lost(_native);
+        return end;
     }
 
     private void Read()

@@ -859,9 +859,8 @@ public partial class WindowsSamplerTests
         source.Start();
         var start = source.OpenWindow(Stopwatch.GetTimestamp());
         Thread.Sleep(500);
-        var end = Stopwatch.GetTimestamp();
-        if (heldUp > 0) Thread.Sleep(heldUp);
-        source.CloseWindow(end);
+        if (heldUp > 0) source.EndHook = () => Thread.Sleep(heldUp);
+        var end = source.CloseWindow(Stopwatch.GetTimestamp());
         var set = source.Stop();
         burns.End();
         var notes = set.Notes.Where(n => n.Message.Contains("held up")).ToList();

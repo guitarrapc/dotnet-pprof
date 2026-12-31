@@ -171,10 +171,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     }
 
     /// <summary>The samples up to <paramref name="end"/> count; <see cref="Stop"/> follows.</summary>
-    public void CloseWindow(long end)
+    public long CloseWindow(long end)
     {
         Volatile.Write(ref _to, (ulong)end); // first: the reader takes nothing from after it
         _processSystemEnd = SystemTimeNanos(thread: false);
+        return end;
     }
 
     private bool InWindow(ulong time) => time >= Volatile.Read(ref _from) && time <= Volatile.Read(ref _to);

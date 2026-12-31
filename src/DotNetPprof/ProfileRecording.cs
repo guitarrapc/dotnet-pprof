@@ -218,15 +218,14 @@ internal sealed class ProfileRecording
     }
 
     /// <summary>
-    /// The recording ends at this time, now: for who then stops it on another thread (<see cref="StopPartial"/>).
+    /// The recording ends now, at the time that this returns: for who then stops it on another thread (<see cref="StopPartial"/>).
     /// </summary>
-    public void CloseWindow(long stop) => _native?.CloseWindow(stop);
+    public long CloseWindow() => _native?.CloseWindow() ?? Stopwatch.GetTimestamp();
 
     /// <summary>Stops every part and converts what was recorded. Returns one profile per requested kind.</summary>
     public Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
     {
-        var stop = Stopwatch.GetTimestamp();
-        CloseWindow(stop);
+        var stop = CloseWindow();
         _eventPipe?.CloseWindow();
         return ProfilerThreads.Run("dotnet-pprof stop", () =>
         {
@@ -293,7 +292,7 @@ internal sealed class ProfileRecording
             {
                 try
                 {
-                    _native.StopSampling(window.Stop);
+                    _native.StopSampling();
                     nativeStopped = true;
                 }
                 catch (Exception e)

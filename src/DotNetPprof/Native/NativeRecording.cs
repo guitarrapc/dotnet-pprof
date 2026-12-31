@@ -147,39 +147,41 @@ internal sealed class NativeRecording
     }
 
     private readonly Lock _windowGate = new();
-    private bool _windowClosed;
+    private long? _windowEnd;
     private Exception? _windowError; // for the stop, which has a place for it
 
     /// <summary>
     /// The samples count up to here. Called at the moment the stop is asked for, on that thread: the stop itself runs on
     /// another one, which can begin much later on a busy machine, and what the app does until then is not the recording's.
-    /// Only the first call counts.
+    /// Only the first call counts. Returns the time up to which the samples count.
     /// </summary>
-    public void CloseWindow(long end)
+    public long CloseWindow()
     {
         lock (_windowGate)
         {
-            if (_windowClosed) return;
-            _windowClosed = true;
+            if (_windowEnd is { } closed) return closed;
+            var end = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
-                _cpu?.CloseWindow(end);
+                end = _cpu?.CloseWindow(end) ?? end;
                 _switches?.CloseWindow(end);
                 _copySystemNanos += ProfilerThreads.CopySystemNanos;
             }
             catch (Exception e) { _windowError = e; }
+            _windowEnd = end;
+            return end;
         }
     }
 
     /// <summary>
-    /// Stops sampling; <see cref="Convert"/> makes the profiles. The samples count up to <paramref name="end"/>, the
-    /// same for every sampler, although they stop one after the other.
+    /// Stops sampling; <see cref="Convert"/> makes the profiles. The samples count up to
+    /// <see cref="CloseWindow"/>, the same for every sampler, although they stop one after the other.
     /// </summary>
-    public void StopSampling(long end)
+    public void StopSampling()
     {
         try
         {
-            CloseWindow(end);
+            CloseWindow();
             if (_windowError is not null) throw new InvalidOperationException($"the recording could not be ended: {_windowError.Message}", _windowError);
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
@@ -274,7 +276,7 @@ internal sealed class NativeRecording
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        lock (_windowGate) _windowClosed = true; // no call goes to a sampler that is gone
+        lock (_windowGate) _windowEnd ??= System.Diagnostics.Stopwatch.GetTimestamp(); // no call goes to a sampler that is gone
         _cpu?.Dispose();
         _switches?.Dispose();
         _jitCode?.Dispose();

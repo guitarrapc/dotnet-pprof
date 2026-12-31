@@ -191,8 +191,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private void StartStop()
     {
         if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
-        var stop = Stopwatch.GetTimestamp();
-        _recording.CloseWindow(stop);
+        var stop = _recording.CloseWindow();
         ProfilerThreads.Run("dotnet-pprof stop", () => { StopCore(stop); return true; });
     }
 

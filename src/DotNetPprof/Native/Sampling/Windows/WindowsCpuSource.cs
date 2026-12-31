@@ -123,8 +123,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     internal IncompleteStack? IncompleteHook;
     internal delegate void RecordTaken(NativeRecord* record);
     internal RecordTaken? RecordHook;
-    /// <summary>For tests: while the reader changes the list of the threads; and at the end between the looks at the CPU time of the process and of the threads.</summary>
-    internal Action? ListHook, CloseHook;
+    /// <summary>For tests: while the reader changes the list of the threads; at the end before the look at the CPU time of the process; and between that and the looks at the threads.</summary>
+    internal Action? ListHook, EndHook, CloseHook;
 
     /// <param name="periodNanos">The time between two looks at the threads, on average.</param>
     /// <param name="onList">Called about every 100 ms while sampling (the modules, for the symbols).</param>
@@ -251,12 +251,16 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public void CloseWindow(long end)
+    public long CloseWindow(long end)
     {
         // All of it now, one after the other, and nothing that waits for the reader, which can be busy with a buffer full of
         // samples: what the app does meanwhile is not the recording's, nor are the samples lost then.
+        // The end is now, and not when it was asked for: until here samples were taken, and the counters are read now. (The first
+        // time this method has to be compiled in between.)
+        end = Stopwatch.GetTimestamp();
         Interlocked.Exchange(ref _to, end); // before the read of _current, see there
         Volatile.Write(ref _native->Stopping, 1);
+        EndHook?.Invoke();
         _atClose = Counters();
         // This thread can lose its core between any two of these, and what the app does then cannot be told apart later. So
         // the total comes first, right at the end; the threads after it say only whose time it is (Settle).
@@ -273,6 +277,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         }
         _closing = Stopwatch.GetTimestamp() - _closed;
         _stop.Set();
+        return end;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
