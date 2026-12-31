@@ -421,7 +421,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static long Nanos(ulong cycles) => (long)(cycles * s_nanosPerCycle.Value);
+    internal static long Nanos(ulong cycles) => (long)(cycles * s_nanosPerCycle.Value);
 
     // Under _gate: takes the threads that are new, and gives back the slots of those that ended. False where Windows did
     // not say which threads there are: then those known so far stay, and the next list has the others.
@@ -516,11 +516,12 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
                 "Functions that run for a millisecond or more at a time are right", degrades: false);
         if (_unlisted > 0)
             _set.Note(QualityIssueKind.ThreadsNotSampled, $"{_unlisted} threads were not sampled (more than {MaxThreads} at once): their CPU time is in the frame [cpu time without a sample]", degrades: true);
-        // Work of the app from right after the end cannot be told from work in the window that no sample has (Settle).
-        if (_to != long.MaxValue && Stopwatch.GetElapsedTime(_to, Math.Max(_to, _closed)) is var held && held >= TimeSpan.FromMilliseconds(5))
+        // Work of the app from right after the end cannot be told from work in the window that no sample has (Settle). Only that
+        // time is in doubt, so this explains it, and whether it is much is for the next one to say: with every core busy the
+        // end is often held up, and the values are right all the same.
+        if (_to != long.MaxValue && without > total / 100 && Stopwatch.GetElapsedTime(_to, Math.Max(_to, _closed)) is var held && held >= TimeSpan.FromMilliseconds(5))
             _set.Note(QualityIssueKind.ThreadsNotSampled,
-                $"the thread that ended the recording was held up for {held.TotalMilliseconds:0} ms at that moment: CPU time that the app used right after the end can be in the frame [cpu time without a sample]",
-                degrades: held > Stopwatch.GetElapsedTime(_from, _to) / 10);
+                $"the thread that ended the recording was held up for {held.TotalMilliseconds:0} ms at that moment: CPU time that the app used right after the end can be in the frame [cpu time without a sample]", degrades: false);
         if (without > total / 10 && Nanos(without) > 10_000_000)
             _set.Note(QualityIssueKind.ThreadsNotSampled,
                 $"{100.0 * without / total:0} % of the CPU time has no sample (more busy threads than processors, threads that end within some milliseconds, libraries being loaded, or a very short recording): it is in the frame [cpu time without a sample]", degrades: true);

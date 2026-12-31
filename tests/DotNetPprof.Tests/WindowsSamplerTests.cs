@@ -368,23 +368,28 @@ public partial class WindowsSamplerTests
     public void Threads_too_short_for_a_sample_are_in_the_total()
     {
         SkipElsewhere();
-        using var process = Process.GetCurrentProcess();
         using var source = new WindowsCpuSource(1_000_000);
         source.Start();
+        // Cycles, as Process.TotalProcessorTime counts steps of 15.6 ms: it can be far off for threads this short.
+        WindowsInterop.QueryProcessCycleTime(WindowsInterop.GetCurrentProcess(), out var before);
         source.OpenWindow(Stopwatch.GetTimestamp());
-        process.Refresh();
-        var before = process.TotalProcessorTime;
+        ulong work = 0;
         for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 1000;)
         {
-            var thread = new Thread(() => Thread.SpinWait(20_000));
+            var thread = new Thread(() =>
+            {
+                Thread.SpinWait(20_000);
+                WindowsInterop.QueryThreadCycleTime(WindowsInterop.GetCurrentThread(), out var cycles);
+                work += cycles; // one at a time
+            });
             thread.Start();
             thread.Join();
         }
-        process.Refresh();
-        var used = (process.TotalProcessorTime - before).TotalMilliseconds;
         source.CloseWindow(Stopwatch.GetTimestamp());
-        var total = source.Stop().Stacks.Sum(s => s.Value) / 1e6;
-        Assert.InRange(total, used * 0.75 - 50, used * 1.1 + 50); // less the sampler's own threads; the OS counts steps of 15.6 ms
+        WindowsInterop.QueryProcessCycleTime(WindowsInterop.GetCurrentProcess(), out var after);
+        var total = source.Stop().Stacks.Sum(s => s.Value);
+        // At least what these threads used, and no more than the process, which has the sampler's own threads as well.
+        Assert.InRange(total / 1e6, WindowsCpuSource.Nanos(work) / 1e6 - 5, WindowsCpuSource.Nanos(after - before) / 1e6 + 5);
     }
 
     [Fact]
@@ -848,26 +853,33 @@ public partial class WindowsSamplerTests
     }
 
     [Theory]
-    [InlineData(0, null)]
-    [InlineData(10, false)]
-    [InlineData(150, true)]
-    public void A_recording_whose_end_was_held_up_says_so(int heldUp, bool? degraded)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_end_that_was_held_up_degrades_only_when_the_app_worked_meanwhile(bool worked)
     {
         SkipElsewhere();
+        using ManualResetEventSlim work = new(false), done = new(false);
+        var waits = new Thread(() =>
+        {
+            work.Wait();
+            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 200;) { }
+            done.Set();
+        }) { IsBackground = true };
+        waits.Start();
         var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
+        source.EndHook = () => { if (worked) { work.Set(); done.Wait(); } else Thread.Sleep(200); };
         source.Start();
         var start = source.OpenWindow(Stopwatch.GetTimestamp());
         Thread.Sleep(500);
-        if (heldUp > 0) source.EndHook = () => Thread.Sleep(heldUp);
         var end = source.CloseWindow(Stopwatch.GetTimestamp());
         var set = source.Stop();
         burns.End();
-        var notes = set.Notes.Where(n => n.Message.Contains("held up")).ToList();
-        if (degraded is null) { Assert.True(notes.Count == 0 || !notes[0].Degrades); return; } // the machine can hold it up as well
-        Assert.Equal(degraded, Assert.Single(notes).Degrades);
+        work.Set();
         // What the thread that went on used after the end is not in it.
         Assert.InRange(set.Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / 1e6, 200, Stopwatch.GetElapsedTime(start, end).TotalMilliseconds + 5);
+        if (worked) Assert.Contains(set.Notes, n => n.Message.Contains("held up"));
+        Assert.Equal(worked, set.Notes.Any(n => n is { Kind: QualityIssueKind.ThreadsNotSampled, Degrades: true }));
     }
 
     [Theory]
