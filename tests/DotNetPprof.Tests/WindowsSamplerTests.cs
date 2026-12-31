@@ -928,6 +928,32 @@ public partial class WindowsSamplerTests
         Assert.Contains(set.Notes, n => n.Kind == QualityIssueKind.ThreadsNotSampled);
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 500)] // a thread that waited until then works once the process's time and the clock were read,
+    [InlineData(true, 500)] // or between the two
+    public void Time_of_a_thread_that_no_list_had_is_all_there_whenever_the_end_is_held_up(bool betweenReads, int late)
+    {
+        SkipElsewhere();
+        using var waits = new Waiter();
+        using var source = new WindowsCpuSource(1_000_000);
+        var hold = () => { if (late > 0) waits.Work(late); };
+        if (betweenReads) source.ReadHook = hold; else source.CloseHook = hold;
+        source.Start();
+        source.OpenWindow(Stopwatch.GetTimestamp());
+        source.FailingLists = int.MaxValue;
+        Thread.Sleep(50); // a list that had begun
+        var unlisted = new Thread(() => { for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 80;) { } });
+        unlisted.Start();
+        unlisted.Join();
+        Thread.Sleep(100);
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        var set = source.Stop();
+        // No other thread works, so this is that thread's time alone. It can have lost its core for some of the 80 ms.
+        Assert.InRange(set.Stacks.Where(s => s.Tid == 0).Sum(s => s.Value) / 1e6, 40, 120);
+        Assert.Contains(set.Notes, n => n.Kind == QualityIssueKind.ThreadsNotSampled);
+    }
+
     [LibraryImport("ntdll")] private static partial int LdrLockLoaderLock(uint flags, out uint disposition, out nuint cookie);
     [LibraryImport("ntdll")] private static partial int LdrUnlockLoaderLock(uint flags, nuint cookie);
     [LibraryImport("kernel32")] private static partial uint SuspendThread(nint thread);

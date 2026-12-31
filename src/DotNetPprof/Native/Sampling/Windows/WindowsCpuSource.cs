@@ -100,7 +100,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private bool _disposed;
     private uint _loopResult;
     private long _from = long.MaxValue, _to = long.MaxValue; // under _gate
-    private long _closed, _closing; // when the process's cycles were read at the end of the window, and the ticks until the threads' were
+    private long _closed, _closing; // when the process's cycles had been read at the end of the window, and the ticks from before that until the threads' were
     private ulong _processCycles; // of the process: when the window opened, then those in the window
     private long _opened; // the system time at which the window opened, as the creation times of threads have it
     private (ulong Ticks, ulong Lost) _atOpen, _atClose; // the counters of the loop, which counts from its start
@@ -123,8 +123,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     internal IncompleteStack? IncompleteHook;
     internal delegate void RecordTaken(NativeRecord* record);
     internal RecordTaken? RecordHook;
-    /// <summary>For tests: while the reader changes the list of the threads; at the end before the look at the CPU time of the process; and between that and the looks at the threads.</summary>
-    internal Action? ListHook, EndHook, CloseHook;
+    /// <summary>For tests: while the reader changes the list of the threads; at the end before the look at the CPU time of the process; between that look and the one at the clock; and before the looks at the threads.</summary>
+    internal Action? ListHook, EndHook, ReadHook, CloseHook;
 
     /// <param name="periodNanos">The time between two looks at the threads, on average.</param>
     /// <param name="onList">Called about every 100 ms while sampling (the modules, for the symbols).</param>
@@ -266,7 +266,10 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         // the total comes first, right at the end; the threads after it say only whose time it is (Settle).
         var threads = _current;
         foreach (var thread in threads) if (thread.Own) thread.AtClose = Cycles(thread);
+        // A time on both sides of the read: Settle needs the latest that it can have been, and the longest that it can be ago.
+        var before = Stopwatch.GetTimestamp();
         QueryProcessCycleTime(GetCurrentProcess(), out var cycles);
+        ReadHook?.Invoke();
         _processCycles = cycles - _processCycles;
         _closed = Stopwatch.GetTimestamp();
         CloseHook?.Invoke();
@@ -275,7 +278,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
             thread.AtClose ??= Cycles(thread);
             thread.WokenEnd = Woken(thread);
         }
-        _closing = Stopwatch.GetTimestamp() - _closed;
+        _closing = Stopwatch.GetTimestamp() - before;
         _stop.Set();
         return end;
     }
