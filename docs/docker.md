@@ -38,7 +38,11 @@ In this sample most of the time is SHA-256 in OpenSSL. The accurate profile show
 
 ## Still refused?
 
-The host has a limit too, and a container cannot change it. See it on the host with `cat /proc/sys/kernel/perf_event_paranoid`.
+The host has a limit too, and a container cannot change it. On a Linux host, see it with `cat /proc/sys/kernel/perf_event_paranoid`. With Docker Desktop the limit is that of its Linux VM. Ask the running sample, also from Git Bash:
+
+```console
+$ MSYS_NO_PATHCONV=1 docker compose exec -T app cat /proc/sys/kernel/perf_event_paranoid
+```
 
 With `--cap-add PERFMON` and a non-root user, each profile comes from:
 
@@ -48,7 +52,7 @@ With `--cap-add PERFMON` and a non-root user, each profile comes from:
 | 2 (on Ubuntu 3 too) | OS | runtime's sampler | refused |
 | 4 (Ubuntu's default) | runtime's sampler | runtime's sampler | refused |
 
-For an accurate cpu profile, set it to 2 on the host: `sudo sysctl kernel.perf_event_paranoid=2`.
+For an accurate cpu profile, set it to 2 on the Linux host: `sudo sysctl kernel.perf_event_paranoid=2`. Docker Desktop on Windows had 2 already when we tried it.
 
 This holds until the host restarts. It applies to the whole host: every user there can then profile their own processes. On a development machine that you cannot change, a root user in the container (`--user 0`) works without it, but see below.
 
