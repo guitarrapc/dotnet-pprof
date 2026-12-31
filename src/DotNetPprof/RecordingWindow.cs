@@ -4,7 +4,7 @@ namespace DotNetPprof;
 
 /// <summary>
 /// The time a recording covers: from when every sampler runs (the start is about to return to the app) to when the
-/// stop is asked for. The samplers run a little longer on both sides (starting the others, the runtime's rundown), and
+/// window is closed. The samplers run a little longer on both sides (starting the others, the runtime's rundown), and
 /// that is the profiler's work, not the app's: what they record outside the window is left out of the values, so the
 /// duration and the values are about the same time.
 /// </summary>

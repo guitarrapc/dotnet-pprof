@@ -278,7 +278,42 @@ public partial class WindowsSamplerTests
     private static void SkipElsewhere() =>
         Assert.SkipUnless(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64, "the Windows sampler");
 
-    private sealed class Spinner
+    /// <summary>A thread that waits until it is given work, once, and has ended after the test in any case.</summary>
+    private sealed class Waiter : IDisposable
+    {
+        private readonly ManualResetEventSlim _go = new(false);
+        private readonly Thread _thread;
+        private volatile int _milliseconds;
+        public int Id;
+        public Waiter()
+        {
+            using var ready = new ManualResetEventSlim();
+            _thread = new Thread(() =>
+            {
+                Id = (int)WindowsInterop.GetCurrentThreadId();
+                ready.Set();
+                _go.Wait();
+                for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < _milliseconds;) { }
+            }) { IsBackground = true, Name = "test waiter" };
+            _thread.Start();
+            ready.Wait();
+        }
+        /// <summary>Returns once it is done.</summary>
+        public void Work(int milliseconds)
+        {
+            _milliseconds = milliseconds;
+            _go.Set();
+            _thread.Join();
+        }
+        public void Dispose()
+        {
+            _go.Set();
+            _thread.Join();
+            _go.Dispose();
+        }
+    }
+
+    private sealed class Spinner : IDisposable
     {
         private volatile bool _stop;
         private readonly Thread _thread;
@@ -298,6 +333,7 @@ public partial class WindowsSamplerTests
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void Burn() { while (!_stop) { } }
         public void End() { _stop = true; _thread.Join(); }
+        public void Dispose() => End(); // also when the test fails before
         private static int CurrentId() => (int)WindowsInterop.GetCurrentThreadId();
     }
 
@@ -345,7 +381,7 @@ public partial class WindowsSamplerTests
     public void CPU_time_from_before_the_window_is_in_no_sample()
     {
         SkipElsewhere();
-        var burns = new Spinner(wait: false);
+        using var burns = new Spinner(wait: false);
         Thread.Sleep(1000); // much more than any window below
         for (var i = 0; i < 20; i++)
         {
@@ -705,7 +741,7 @@ public partial class WindowsSamplerTests
             else while (!Volatile.Read(ref stop)) { }
         }) { IsBackground = true };
         worker.Start();
-        var burns = new Spinner(wait: false); // has the samples that the reader is busy with
+        using var burns = new Spinner(wait: false); // has the samples that the reader is busy with
         using var source = new WindowsCpuSource(1_000_000);
         source.RecordHook = _ =>
         {
@@ -781,7 +817,7 @@ public partial class WindowsSamplerTests
     public void The_recording_begins_when_the_reader_is_ready_and_not_when_it_is_asked()
     {
         SkipElsewhere();
-        var burns = new Spinner(wait: false);
+        using var burns = new Spinner(wait: false);
         using ManualResetEventSlim busy = new(false), go = new(false);
         var hold = false;
         using var source = new WindowsCpuSource(1_000_000);
@@ -817,23 +853,13 @@ public partial class WindowsSamplerTests
     public void A_thread_that_works_only_after_the_end_has_no_time_when_the_end_takes_long()
     {
         SkipElsewhere();
-        using ManualResetEventSlim work = new(false), done = new(false);
-        var id = 0;
-        var worker = new Thread(() =>
-        {
-            id = (int)WindowsInterop.GetCurrentThreadId();
-            work.Wait();
-            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 100;) { }
-            done.Set();
-        }) { IsBackground = true };
-        worker.Start();
-        var burns = new Spinner(wait: false);
+        using var waits = new Waiter();
+        using var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
         // As when the thread that closes the window loses its core, once it has read the process's time.
         source.CloseHook = () =>
         {
-            work.Set();
-            done.Wait();
+            waits.Work(100);
             var late = new Thread(() => { for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 100;) { } }); // and a new one
             late.Start();
             late.Join();
@@ -845,9 +871,8 @@ public partial class WindowsSamplerTests
         var most = clock.Elapsed.TotalMilliseconds;
         source.CloseWindow(Stopwatch.GetTimestamp());
         var set = source.Stop();
-        worker.Join();
         burns.End();
-        Assert.InRange(set.Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6, 0, 10);
+        Assert.InRange(set.Stacks.Where(s => s.Tid == waits.Id).Sum(s => s.Value) / 1e6, 0, 10);
         Assert.InRange(set.Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / 1e6, 150, most + 5); // and the other keeps its own
         Assert.InRange(set.Stacks.Where(s => s.Tid == 0).Sum(s => s.Value) / 1e6, 0, 50); // nor is it time that no list had
     }
@@ -858,24 +883,16 @@ public partial class WindowsSamplerTests
     public void An_end_that_was_held_up_degrades_only_when_the_app_worked_meanwhile(bool worked)
     {
         SkipElsewhere();
-        using ManualResetEventSlim work = new(false), done = new(false);
-        var waits = new Thread(() =>
-        {
-            work.Wait();
-            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 200;) { }
-            done.Set();
-        }) { IsBackground = true };
-        waits.Start();
-        var burns = new Spinner(wait: false);
+        using var waits = new Waiter();
+        using var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
-        source.EndHook = () => { if (worked) { work.Set(); done.Wait(); } else Thread.Sleep(200); };
+        source.EndHook = () => { if (worked) waits.Work(200); else Thread.Sleep(200); };
         source.Start();
         var start = source.OpenWindow(Stopwatch.GetTimestamp());
         Thread.Sleep(500);
         var end = source.CloseWindow(Stopwatch.GetTimestamp());
         var set = source.Stop();
         burns.End();
-        work.Set();
         // What the thread that went on used after the end is not in it.
         Assert.InRange(set.Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / 1e6, 200, Stopwatch.GetElapsedTime(start, end).TotalMilliseconds + 5);
         if (worked) Assert.Contains(set.Notes, n => n.Message.Contains("held up"));
@@ -883,23 +900,17 @@ public partial class WindowsSamplerTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)] // and a thread that waited until then works meanwhile
-    public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long(bool late)
+    [InlineData(0)]
+    [InlineData(100)] // and a thread that waited until then works meanwhile,
+    [InlineData(500)] // also for longer than the recording was
+    public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long(int late)
     {
         SkipElsewhere();
-        using ManualResetEventSlim work = new(false), done = new(false);
-        var waits = new Thread(() =>
-        {
-            work.Wait();
-            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 100;) { }
-            done.Set();
-        }) { IsBackground = true };
-        waits.Start();
-        var burns = new Spinner(wait: false);
+        using var waits = new Waiter();
+        using var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
         source.EndHook = () => Thread.Sleep(150); // held up on both sides of the look at the process's time
-        source.CloseHook = () => { Thread.Sleep(150); if (late) { work.Set(); done.Wait(); } }; // as when the thread that closes the window loses its core
+        source.CloseHook = () => { Thread.Sleep(150); if (late > 0) waits.Work(late); }; // as when the thread that closes the window loses its core
         source.Start();
         source.OpenWindow(Stopwatch.GetTimestamp());
         source.FailingLists = int.MaxValue;
@@ -911,8 +922,10 @@ public partial class WindowsSamplerTests
         source.CloseWindow(Stopwatch.GetTimestamp());
         var set = source.Stop();
         burns.End();
-        // It can have lost its core for some of the 80 ms, but not for most.
-        Assert.InRange(set.Stacks.Where(s => s.Tid == 0).Sum(s => s.Value) / 1e6, 40, 150);
+        // It can have lost its core for some of the 80 ms, but not for most. What the burning thread used in the 150 ms before the
+        // look at the process comes off only when it had a core all the time; else some of it stays here.
+        Assert.InRange(set.Stacks.Where(s => s.Tid == 0).Sum(s => s.Value) / 1e6, 40, 270);
+        Assert.Contains(set.Notes, n => n.Kind == QualityIssueKind.ThreadsNotSampled);
     }
 
     [LibraryImport("ntdll")] private static partial int LdrLockLoaderLock(uint flags, out uint disposition, out nuint cookie);

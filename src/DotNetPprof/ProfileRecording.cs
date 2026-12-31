@@ -271,7 +271,7 @@ internal sealed class ProfileRecording
     /// kind that could not (it is missing from the profiles). Every part is stopped and released, also when one fails.
     /// </summary>
     /// <remarks>It uses no thread pool thread, and neither may what it calls (<see cref="ProfilerThreads.Run"/>).</remarks>
-    /// <param name="stop">When the stop was asked for (a <see cref="Stopwatch"/> timestamp): the recording ends there.</param>
+    /// <param name="stop">The end of the recording, as <see cref="CloseWindow"/> returned it (a <see cref="Stopwatch"/> timestamp).</param>
     /// <param name="release">
     /// False when the caller still has to put the profiles in their place (files): the next recording cannot start
     /// before the caller's <see cref="Release"/>, which it must call however this ends.
@@ -280,7 +280,7 @@ internal sealed class ProfileRecording
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
-        // The recording ends when the stop is asked for: what the samplers record while they stop is left out.
+        // The recording ends where its window was closed: what the samplers record while they stop is left out.
         var window = new RecordingWindow(_startTime, _start, stop);
         try
         {

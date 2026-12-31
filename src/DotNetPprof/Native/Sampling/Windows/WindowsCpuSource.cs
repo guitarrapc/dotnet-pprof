@@ -541,18 +541,22 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Settle()
     {
-        // The process's cycles were read a moment after the end. Of the time since then only that of a thread is known that
-        // worked at the end (it has more than it can have had then), for as long as that moment was.
-        ulong after = 0, most = Cycles(_closed - _to);
+        // The process's cycles were read a moment after the end, and only what a thread is sure to have used in that moment
+        // comes off them: what it has over the most that it can have had at the end, less all that it can have used from the
+        // look at the process to the look at the thread (none, for the profiler's own: they were read before the process). More
+        // would take away time of the window that no list had, and with it the word that it is missing.
+        ulong after = 0, most = Cycles(_closed - _to), late = Cycles(_closing);
         foreach (var thread in _threads.Values)
-            if (thread.AtClose is { } then && then > thread.End) after += Math.Min(then - thread.End.Value, most);
+        {
+            var known = thread.End.GetValueOrDefault() + (thread.Own ? 0 : late);
+            if (thread.AtClose is { } then && then > known) after += Math.Min(then - known, most);
+        }
         _processCycles -= Math.Min(_processCycles, after);
 
         // The threads were read after the process. If that took long, a thread that waited all the time can have worked only
         // since, and nothing tells that from work in the window. So time that no sample confirms, and that can be from then,
         // is not said to be the thread's. What of it was in the window is in the total, and is given without a thread.
         if (Stopwatch.GetElapsedTime(0, _closing) < HeldUp) return;
-        var late = Cycles(_closing);
         foreach (var thread in _threads.Values)
             if (!thread.Own && thread.Total > thread.Sampled) thread.End -= Math.Min(thread.Total - thread.Sampled, late);
     }
