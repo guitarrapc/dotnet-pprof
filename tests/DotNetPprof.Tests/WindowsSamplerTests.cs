@@ -808,8 +808,10 @@ public partial class WindowsSamplerTests
         Assert.InRange(share, 0.5, 1.05); // it used a core all the time, if it had one
     }
 
-    [Fact]
-    public void A_thread_that_works_only_after_the_end_has_no_time_when_the_end_takes_long()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_thread_that_works_only_after_the_end_has_no_time_when_the_end_takes_long(bool afterTheProcess)
     {
         SkipElsewhere();
         using ManualResetEventSlim work = new(false), done = new(false);
@@ -824,8 +826,8 @@ public partial class WindowsSamplerTests
         worker.Start();
         var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
-        // As when the thread that closes the window loses its core, after it read the process's time and before the threads'.
-        source.CloseHook = () => { work.Set(); done.Wait(); };
+        // As when the thread that closes the window loses its core, before or after it read the process's time.
+        source.CloseHook = after => { if (after == afterTheProcess) { work.Set(); done.Wait(); } };
         source.Start();
         source.OpenWindow(Stopwatch.GetTimestamp());
         var clock = Stopwatch.StartNew();
@@ -837,15 +839,18 @@ public partial class WindowsSamplerTests
         burns.End();
         Assert.InRange(set.Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6, 0, 10);
         Assert.InRange(set.Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / 1e6, 150, most + 5); // and the other keeps its own
+        Assert.InRange(set.Stacks.Where(s => s.Tid == 0).Sum(s => s.Value) / 1e6, 0, 50); // nor is it time that no list had
     }
 
-    [Fact]
-    public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long(bool afterTheProcess)
     {
         SkipElsewhere();
         var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
-        source.CloseHook = () => Thread.Sleep(150); // as when the thread that closes the window loses its core
+        source.CloseHook = after => { if (after == afterTheProcess) Thread.Sleep(150); }; // as when the thread that closes the window loses its core
         source.Start();
         source.OpenWindow(Stopwatch.GetTimestamp());
         source.FailingLists = int.MaxValue;

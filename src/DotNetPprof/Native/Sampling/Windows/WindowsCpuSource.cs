@@ -53,6 +53,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         public ulong Last;          // at its last sample in the window,
         public long LastTime;       // which was then
         public ulong? AtClose;      // as the window closed, a moment after its end
+        public ulong AfterClose;    // and once the process's cycles were read, right after that
         public ulong? End;          // at the end of the window, or of the thread
         public ulong Sampled;       // those that samples in the window have
         public ulong Total => End.GetValueOrDefault() is var end && end > Baseline ? end - Baseline : 0;
@@ -100,7 +101,7 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     private bool _disposed;
     private uint _loopResult;
     private long _from = long.MaxValue, _to = long.MaxValue; // under _gate
-    private long _closed;          // when the process's cycles were read at the end of the window
+    private long _closing;         // the ticks from the first look at the threads' cycles at the end of the window to that at the process's
     private ulong _processCycles; // of the process: when the window opened, then those in the window
     private long _opened; // the system time at which the window opened, as the creation times of threads have it
     private (ulong Ticks, ulong Lost) _atOpen, _atClose; // the counters of the loop, which counts from its start
@@ -123,8 +124,9 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
     internal IncompleteStack? IncompleteHook;
     internal delegate void RecordTaken(NativeRecord* record);
     internal RecordTaken? RecordHook;
-    /// <summary>For tests: while the reader changes the list of the threads; and between the CPU time of the process and of the threads at the end.</summary>
-    internal Action? ListHook, CloseHook;
+    /// <summary>For tests: while the reader changes the list of the threads; and at the end between the looks at the CPU time of the threads, of the process (false), and of the threads again (true).</summary>
+    internal Action? ListHook;
+    internal Action<bool>? CloseHook;
 
     /// <param name="periodNanos">The time between two looks at the threads, on average.</param>
     /// <param name="onList">Called about every 100 ms while sampling (the modules, for the symbols).</param>
@@ -258,15 +260,21 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         Interlocked.Exchange(ref _to, end); // before the read of _current, see there
         Volatile.Write(ref _native->Stopping, 1);
         _atClose = Counters();
-        QueryProcessCycleTime(GetCurrentProcess(), out var cycles);
-        _processCycles = cycles - _processCycles;
-        _closed = Stopwatch.GetTimestamp();
-        CloseHook?.Invoke();
-        foreach (var thread in _current)
+        // This thread can lose its core between any two of these. So the threads come first, and once more after the process:
+        // what they used in between is known then, and is taken for neither (AfterTheEnd).
+        var threads = _current;
+        var before = Stopwatch.GetTimestamp();
+        foreach (var thread in threads)
         {
             thread.AtClose = Cycles(thread);
             thread.WokenEnd = Woken(thread);
         }
+        CloseHook?.Invoke(false);
+        QueryProcessCycleTime(GetCurrentProcess(), out var cycles);
+        _processCycles = cycles - _processCycles;
+        _closing = Stopwatch.GetTimestamp() - before;
+        CloseHook?.Invoke(true);
+        foreach (var thread in threads) thread.AfterClose = Cycles(thread);
         _stop.Set();
     }
 
@@ -521,23 +529,19 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         thread.Counted = _from != long.MaxValue;
     }
 
-    // The threads' counters were read after the process's. If the thread that closes the window loses its core in between, one
-    // that waited all the time can have worked since, and nothing in its own counter tells that from work in the window. But
-    // together the threads used no more than the process: what is over that comes off the time that no sample confirms.
+    // What the process's cycles have from after the end of the window: what each thread used until its first look, and from
+    // that to the look at the process, which took so long, and in which no thread used more than one core.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void KeepWithinTheProcess()
+    private ulong AfterTheEnd()
     {
-        ulong listed = _counted, unconfirmed = 0;
-        foreach (var thread in _retiring) if (thread.Counted) listed += thread.Total;
+        ulong after = 0, most = (ulong)(Stopwatch.GetElapsedTime(0, _closing).TotalNanoseconds / s_nanosPerCycle.Value);
         foreach (var thread in _threads.Values)
         {
-            listed += thread.Total;
-            unconfirmed += thread.Total - Math.Min(thread.Total, thread.Sampled);
+            if (thread.AtClose is not { } then) continue;
+            if (then > thread.End) after += then - thread.End.Value;
+            if (thread.AfterClose > then) after += Math.Min(thread.AfterClose - then, most);
         }
-        if (listed <= _processCycles || unconfirmed == 0) return;
-        var share = Math.Min(1, (double)(listed - _processCycles) / unconfirmed);
-        foreach (var thread in _threads.Values)
-            if (thread.Total > thread.Sampled) thread.End -= (ulong)((thread.Total - thread.Sampled) * share);
+        return after;
     }
 
     // Once the samples of the thread have their values.
@@ -606,16 +610,8 @@ internal sealed unsafe class WindowsCpuSource : ISampleSource
         {
             Drain();
             foreach (var thread in _threads.Values.Concat(_retiring)) Share(thread);
-            // What the threads used from the end of the window until the process's cycles were read is in those. Their own
-            // counters were read after that, so they can have used more since: no thread used more than one core.
-            ulong after = 0, most = _to == long.MaxValue ? 0 : (ulong)(Stopwatch.GetElapsedTime(_to, Math.Max(_to, _closed)).TotalNanoseconds / s_nanosPerCycle.Value);
-            foreach (var thread in _threads.Values)
-            {
-                Finish(thread);
-                if (thread.AtClose is { } then && then > thread.End) after += Math.Min(then - thread.End.Value, most);
-            }
-            _processCycles -= Math.Min(_processCycles, after);
-            if (_to != long.MaxValue) KeepWithinTheProcess();
+            foreach (var thread in _threads.Values) Finish(thread);
+            if (_to != long.MaxValue) _processCycles -= Math.Min(_processCycles, AfterTheEnd());
             Statistics = *_native;
             if (_to == long.MaxValue) _atClose = Counters();
             InWindow = (_atClose.Ticks - _atOpen.Ticks, _atClose.Lost - _atOpen.Lost);
