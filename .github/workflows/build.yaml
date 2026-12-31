@@ -78,3 +78,27 @@ jobs:
           done
           ./scripts/build-native-windows.sh out/win-x64
           cmp out/win-x64/dotnet_pprof_sampler.dll src/DotNetPprof/runtimes/win-x64/native/dotnet_pprof_sampler.dll
+
+  docker:
+    # The sample of docs/docker.md: with its setting, the cpu profile of a non-root app comes from the OS sampler.
+    name: docker sample
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - run: docker compose up --build -d
+      - name: The cpu profile comes from the OS sampler
+        run: |
+          sudo sysctl kernel.perf_event_paranoid=2 # Ubuntu has 4
+          curl -s -o /dev/null --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:5199/cpu
+          (while true; do curl -s -o /dev/null http://127.0.0.1:5199/cpu; done) &
+          trap "kill $!" EXIT
+          go tool pprof -top "http://127.0.0.1:5199/debug/pprof/profile?seconds=5" | tee top.txt
+          uid=$(docker compose exec -T app id -u)
+          test "$uid" -gt 0
+          grep -q "on-CPU, sampled by the OS" top.txt
+          grep -q "libcrypto" top.txt

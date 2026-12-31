@@ -136,10 +136,7 @@ Run the same end-to-end check locally (needs the .NET 10 SDK and Go; on Windows 
 ./scripts/smoke.sh
 ```
 
-```powershell
-docker build -t dotnet-pprof-sample .
-docker run --rm -p 5199:8080 dotnet-pprof-sample
-```
+The sample web app in a container, with an accurate cpu profile: [docker.md](docker.md).
 
 From Windows, use `127.0.0.1` and not `localhost` to reach a Docker Desktop container: `localhost` tries IPv6 (::1) first and waits about 21 seconds.
 
