@@ -17,7 +17,7 @@ public sealed class PprofOptions
 
     /// <summary>
     /// Who samples the CPU profile. <see cref="CpuSampler.Auto"/>: the OS (Linux under JIT and NativeAOT,
-    /// macOS under JIT); under JIT the runtime (EventPipe) where the OS sampler cannot run, marked approximate.
+    /// macOS and Windows x64 under JIT); under JIT the runtime (EventPipe) where the OS sampler cannot run, marked approximate.
     /// </summary>
     public CpuSampler CpuSampler { get; init; } = CpuSampler.Auto;
 
@@ -191,7 +191,7 @@ public sealed class PprofSession : IDisposable, IAsyncDisposable
     private void StartStop()
     {
         if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
-        var stop = Stopwatch.GetTimestamp();
+        var stop = _recording.CloseWindow();
         ProfilerThreads.Run("dotnet-pprof stop", () => { StopCore(stop); return true; });
     }
 

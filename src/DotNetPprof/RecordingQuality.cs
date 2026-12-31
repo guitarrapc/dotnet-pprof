@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 namespace DotNetPprof;
 
 /// <summary>Whether a profile's values can be taken as they are.</summary>
@@ -34,9 +35,9 @@ public enum QualityIssueKind
     SamplerFallback,
     /// <summary>
     /// The .NET runtime's SampleProfiler took the samples of a cpu or wall profile, whether as a fallback, by choice
-    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows; the wall profile on macOS).
-    /// It can give the time of code that runs for a few milliseconds or less at a time to other code: the order of short
-    /// functions is only a guide, and the top entry can be wrong, so the profile is always degraded. Right in it are
+    /// (<see cref="CpuSampler.Runtime"/>) or because nothing else can (Windows arm64; the wall profile on macOS and Windows).
+    /// It can give the time of short code to a cheap call next to it that runs often (a lock, a clock read): the order of
+    /// short functions is only a guide, and the top entry can be wrong, so the profile is always degraded. Right in it are
     /// functions that run for long, and in a cpu profile the total and the time of each thread (the OS's CPU time, where
     /// the message does not say otherwise), in a wall profile how long threads waited.
     /// </summary>
@@ -95,8 +96,22 @@ public enum QualityIssueKind
     /// Some frames have no function name (<see cref="RecordingQuality.UnnamedRatio"/>): they show as their module, library or address.
     /// The values are right, so it does not degrade the profile; native libraries without symbols are common.
     /// Except when the runtime dropped the events that name the methods: different methods are one frame <c>?</c> then.
+    /// And except on Windows when the names of the .NET methods themselves could not be read from the runtime's events.
     /// </summary>
     NamesMissing,
+    /// <summary>
+    /// Threads of the app often began to run at a tick of the system clock (after a <c>Sleep</c>, a timer, a wait with a
+    /// timeout), and the Windows sampler looks at the threads at those same ticks, so it sees such a thread at the same
+    /// few moments after each wait: a function that runs for less than about 1 ms right after the wait can show far too
+    /// little or too much, and the functions that run after it have the difference.
+    /// Functions that run for a millisecond or more at a time are right, and so is the total, so it does not degrade the profile.
+    /// </summary>
+    StartsAtClockTicks,
+    /// <summary>
+    /// Memory of generated code that was collected during the recording (dynamic methods, unloaded assemblies) held
+    /// another method before (Windows): which of them a sample there was in is not known, and it has the name of the last one.
+    /// </summary>
+    CodeMemoryReused,
 }
 
 /// <summary>What a cpu or wall profile from the runtime's SampleProfiler says about itself (<see cref="QualityIssueKind.RuntimeSampler"/>).</summary>
@@ -110,41 +125,47 @@ internal static class RuntimeSamplerNote
     //   async methods of 0.6 to 1.7 ms on the thread pool: 0.30 to 1.32 (Windows, desktop PC).
     // - of two functions of 0.2 and 0.6 ms called in turn, the first had 0 to 6 % of its CPU time.
     // - three times as many busy threads as cores, pieces of 1.5 ms: 0.25 to 1.67, on a Windows runner up to 3.14.
+    // - one cheap call for each item of about 1 us of work (a lock nobody waits for, Stopwatch.GetTimestamp, UtcNow,
+    //   TickCount64) took 88 to 97 % of the profile (Windows and Linux), in place of that work; once per 100 items it took
+    //   a third to a half, once per 1000 about 5 %. Without such a call the steps of that work, 0.1 to 0.5 us each,
+    //   were within 7 points of their share. The wall profile does the same.
     // The messages say what can be trusted first, then what is only a guide, then what to do: for a reader who sees a
     // profile for the first time. They promise no more than the table in docs/native.md#accuracy shows.
+    // So a Stopwatch that stays in the code spoils the next profile, and the message says that too.
     private const string ShortCode =
-        "The order of shorter functions is only a guide: a slow one can be missing, and the top entry can be wrong " +
-        "(the .NET runtime can stop a thread only at certain points of its code). Before you change code for a short function, time it with a Stopwatch";
+        "The share of shorter code is only a guide, the top entry too: a cheap call that runs often (a lock nobody waits for, a clock read) can show the time of the code around it. " +
+        "Before you change code, time it with a Stopwatch in a run without the profiler, then remove the Stopwatch";
 
-    // On Windows there is nothing to fix, and the message says so.
-    private static readonly string CpuAdvice = OperatingSystem.IsWindows() ? NothingToFix
-        : ", or record with the OS sampler, which does not have this limit (CpuSampler.Auto: Linux with perf_event allowed, or macOS)";
+    // On Windows arm64 there is nothing to fix, and the message says so.
+    private static readonly bool NoOsSampler = OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture != Architecture.X64;
+
+    private static readonly string CpuAdvice = NoOsSampler ? NothingToFix
+        : ", or use the OS sampler (Linux with perf_event allowed, macOS, or Windows x64)";
 
     private static readonly string WallAdvice =
-        OperatingSystem.IsWindows() ? NothingToFix
-        : OperatingSystem.IsMacOS() ? ", or look at a cpu profile of the OS sampler, which does not have this limit (CpuSampler.Auto, the default, uses it where it can run)"
-        : ", or record where perf_event allows context switches (kernel.perf_event_paranoid 1 or lower): the wall profile then comes from the OS and does not have this limit";
+        NoOsSampler ? NothingToFix
+        : !OperatingSystem.IsLinux() ? ", or look at a cpu profile from the OS sampler, which has no such limit (it is the default where it can run; the profile says which sampler it is from)"
+        : ", or allow perf_event to see context switches (kernel.perf_event_paranoid 1 or lower): the wall profile of the OS has no such limit";
 
-    private const string NothingToFix = ". This is normal on Windows and not a fault of your app or its setup";
+    private const string NothingToFix = ". This is normal on Windows arm64, not a fault of your setup";
 
     /// <summary>How the message of <see cref="AddCorrected"/> begins. scripts/sampler-check.sh looks for it.</summary>
     private const string Corrected =
-        "How to read this cpu profile: trust the total, the time of each thread, and functions that run for 300 ms or more at a stretch (measured: within about 15 %). ";
+        "How to read this cpu profile: trust the total, the time of each thread, and functions that run for 300 ms or more at a stretch, callees included. ";
 
     private const string Contested =
-        ". In this recording the threads waited for cores while they used {0:0} % of the CPU time: work in pieces of 1 to 2 ms was at 0.25 to 3.14 times its CPU time when measured with three times as many busy threads as cores";
+        ". Here the threads waited for cores while they used {0:0} % of the CPU time: work in pieces of 1 to 2 ms can then show 0.25 to 3 times its CPU time";
 
     // What was measured without the OS's CPU time (.NET 10): the idle finalizer thread (0 ms of CPU) as the top entry,
     // and three times as many busy threads as cores as 1.9 (Windows) to 3.5 (macOS, Linux) times the CPU time used.
     private const string Uncorrected =
         "How to read this cpu profile: as a rough guide only. It was sampled by the .NET runtime's SampleProfiler, {0}. " +
-        "The share of a function, the top entry included, can be far from the CPU time it used: a thread that only waits can show as busy, " +
-        "with more busy threads than cores the total is too high, and time in native code is missing. " + ShortCode;
+        "A thread that only waits can show as busy, the total can be too high, and time in native code is missing. " + ShortCode;
 
     private const string Sparse =
         "How to read this cpu profile: trust the total, the time of each thread, and functions that run for a long time. " +
-        "The CPU time of the threads could be read only every {0:0} ms on average, not every {1} ms (reading it is slow on this OS or with this many threads, or the cores were busy): " +
-        "work in pieces of a few milliseconds between waits was at 0.44 to 0.94 of its CPU time when measured, and a native call that blocks at 13 to 27 % of the profile for 1 % of the CPU time. " + ShortCode;
+        "The CPU time of the threads could be read only every {0:0} ms on average, not every {1} ms (many threads, or busy cores): " +
+        "work in pieces of a few milliseconds can show half its CPU time, and a native call that blocks far too much. " + ShortCode;
 
     private const string Wall =
         "How to read this wall profile: trust waits and functions that last 300 ms or more at a stretch. A wait of a millisecond or two can be missing, and a longer one shows too short when the sampler itself was held up during it (a long GC, a busy machine). ";

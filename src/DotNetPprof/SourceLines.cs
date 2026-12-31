@@ -27,7 +27,10 @@ internal sealed class SourceLines
     /// while recording, the runtime sends a method's map right after its load event; in the rundown at the end,
     /// right before it. A method can have several code blocks (tier 0, OSR, tier 1), each with its own map.
     /// </summary>
-    public SourceLines(string nettrace)
+    /// <param name="nettrace">The trace file.</param>
+    /// <param name="cutOff">The trace has no end (the process ended): what is there before the cut counts.</param>
+    /// <param name="names">Keeps the name of every method (<see cref="Methods"/>). Some tens of thousands: only for who needs them.</param>
+    public SourceLines(string nettrace, bool cutOff = false, bool names = false)
     {
         var loaded = new Dictionary<long, (ulong Start, ulong Size)>();
         var mapped = new Dictionary<long, (int[] Native, int[] IL)>();
@@ -40,7 +43,12 @@ internal sealed class SourceLines
         {
             loaded[load.MethodID] = (load.MethodStartAddress, (ulong)load.MethodSize);
             methods.Add((load.MethodStartAddress, (ulong)load.MethodSize, load.MethodToken, load.ModuleID));
+            if (names) Methods.Add(load.MethodStartAddress, (ulong)load.MethodSize, load.MethodNamespace, load.MethodName, load.MethodSignature);
         };
+        // Code that was freed: the session does not ask for the load events (the runtime sends them at the Verbose level only),
+        // and the rundown has only what is there at the end. These come in the order of time, before the rundown.
+        if (names) source.Clr.MethodUnloadVerbose += unload =>
+            Methods.Add(unload.MethodStartAddress, (ulong)unload.MethodSize, unload.MethodNamespace, unload.MethodName, unload.MethodSignature);
         source.Clr.MethodILToNativeMap += map =>
         {
             if (map.MethodExtent == 0 && loaded.Remove(map.MethodID, out var block)) Add(block, Read(map));
@@ -54,9 +62,11 @@ internal sealed class SourceLines
         {
             if (mapped.Remove(load.MethodID, out var map)) Add((load.MethodStartAddress, (ulong)load.MethodSize), map);
             methods.Add((load.MethodStartAddress, (ulong)load.MethodSize, load.MethodToken, load.ModuleID));
+            if (names) Methods.Add(load.MethodStartAddress, (ulong)load.MethodSize, load.MethodNamespace, load.MethodName, load.MethodSignature);
         };
         rundown.LoaderModuleDCStop += m => modules[m.ModuleID] = m.ModuleILPath;
-        source.Process();
+        try { source.Process(); }
+        catch (Exception) when (cutOff) { }
         _code.Sort((a, b) => a.Start.CompareTo(b.Start));
         foreach (var m in methods)
             if (modules.TryGetValue(m.Module, out var path) && !string.IsNullOrEmpty(path))
@@ -78,7 +88,8 @@ internal sealed class SourceLines
 
     public SourceLines() { }
 
-
+    /// <summary>The name of every method in the trace, by its code (<see cref="Native.Symbols.ISymbolizer.Methods"/>). Empty when it was not asked for.</summary>
+    public Native.Symbols.MethodNames Methods { get; } = new();
 
     /// <summary>Source position of a frame.</summary>
     public readonly record struct Frame(string? File, long Line);
@@ -112,9 +123,9 @@ internal sealed class SourceLines
     /// <summary>
     /// The same for a bare address (the OS sampler under JIT): the method comes from the trace's load events.
     /// <paramref name="mapping"/> is the file mapping the address is in: precompiled (ReadyToRun) code has no IL
-    /// map in the trace, so its map is read from the image.
+    /// map in the trace, so its map is read from the image. Its file offset is null for an image that the loader placed.
     /// </summary>
-    public Frame Get(ulong address, bool caller, (string File, ulong Start, ulong FileOffset)? mapping = null)
+    public Frame Get(ulong address, bool caller, (string File, ulong Start, ulong? FileOffset)? mapping = null)
     {
         var key = (address, caller);
         if (_addressCache.TryGetValue(key, out var hit)) return hit;
@@ -141,14 +152,14 @@ internal sealed class SourceLines
         return result;
     }
 
-    private void AddReadyToRunMap(ulong start, ulong end, (string File, ulong Start, ulong FileOffset) mapping)
+    private void AddReadyToRunMap(ulong start, ulong end, (string File, ulong Start, ulong? FileOffset) mapping)
     {
         if (!_readyToRunTried.Add(start) || HasMap(start)) return;
         // Lines need the portable PDB next to the assembly: without one (the framework) the image is not read.
         if (!_readyToRun.TryGetValue(mapping.File, out var image))
             _readyToRun[mapping.File] = image = File.Exists(Path.ChangeExtension(mapping.File, ".pdb")) ? ReadyToRunImage.TryOpen(mapping.File) : null;
         if (image is null || start < mapping.Start) return;
-        var rva = image.FileOffsetToRva((long)(start - mapping.Start + mapping.FileOffset));
+        var rva = mapping.FileOffset is { } offset ? image.FileOffsetToRva((long)(start - mapping.Start + offset)) : (long)(start - mapping.Start);
         if (rva < 0 || image.Bounds((uint)rva) is not var (native, il)) return;
         var block = (start, end, native, il);
         var at = _code.FindIndex(c => c.Start > start);

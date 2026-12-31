@@ -84,7 +84,7 @@ internal static class NativeProfileConverter
             else if (lines is not null && frame.Mapping is null) source = lines.Get(address, returnAddress);
             else if (lines is not null && frame.Mapping is { } jm)
                 source = lines.Get(address, returnAddress,
-                    !jm.LoadedImage && IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
+                    jm.LoadedImage ? (jm.File, jm.Start, null) : IsFileBacked(jm.File) ? (jm.File, jm.Start, jm.FileOffset) : null); // file backed: ReadyToRun code
             var mappingId = frame.Mapping is { } m ? mappingIds[m] : 0;
             if (locations.TryGetValue((address, returnAddress, frame.Function, mappingId), out var id)) return id;
             if (source.File is null && frame.SourceFile is not null) source = new SourceLines.Frame(frame.SourceFile, frame.SourceLine);
@@ -93,17 +93,22 @@ internal static class NativeProfileConverter
             return id;
         }
 
+        long uncertain = 0, all = 0;
         foreach (var (tid, epoch, stack, count, value, state) in stacks)
         {
             var ids = new ulong[stack.Length];
+            var reused = false;
             for (var i = 0; i < stack.Length; i++)
             {
                 ids[i] = LocationOf(stack[i], i > 0, epoch);
                 // Not the marker frames ([truncated], [kernel]): they say what is known, or have an issue of their own.
                 if (stack[i] is SampleSet.KernelFrame or SampleSet.TruncatedFrame or SampleSet.UnsampledKernelFrame or SampleSet.WithoutSampleFrame) continue;
                 var frame = frames[(stack[i], i > 0, epoch)];
+                reused |= frame.Reused;
                 b.Names.Count(!frame.Unnamed ? null : frame.Mapping is null ? "unknown addresses" : frame.Function, count);
             }
+            if (reused) uncertain += value;
+            all += value;
             var labels = new List<(string Key, string? Str, long Num)> { ("thread", null, tid) };
             if (ThreadName(tid) is { } name) labels.Add(("thread_name", name, 0));
             if (state is not null) labels.Add(("thread_state", state, 0));
@@ -117,7 +122,7 @@ internal static class NativeProfileConverter
         b.AddComment($"{Prefix}samples={quality.Samples} lost={parts.Sum(p => p.Samples.Lost)} " +
             $"({parts.Max(p => p.Samples.LossRatio):P2} of the records) discarded={parts.Sum(p => p.Samples.Discarded)} throttled={parts.Sum(p => p.Samples.Throttled)}");
         // The texts below are about perf_event and its settings; the source of another OS puts its own into the notes.
-        var perf = source == ProfileSource.Os && !OperatingSystem.IsMacOS();
+        var perf = source == ProfileSource.Os && !OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows();
         if (source == ProfileSource.Os)
         {
             quality.LossRatio = parts.Max(p => Math.Max(p.Samples.LossRatio, p.Samples.DiscardedRatio));
@@ -139,14 +144,18 @@ internal static class NativeProfileConverter
                   "have the root [truncated]: their outer callers are missing. Raise it with: sudo sysctl kernel.perf_event_max_stack=1024"
                 : $"{truncated} of {quality.Samples} stacks deeper than the {ProfileConverter.EventPipeMaxStack} frames the runtime walks have the root [truncated]: their outer callers are missing",
                 degrades: false, Prefix);
+        // Where the names come with the times of their code (the jitdump, JitCodeHistory) every sample has the right one.
+        if (OperatingSystem.IsWindows() && uncertain > all / 100)
+            b.AddIssue(QualityIssueKind.CodeMemoryReused, string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"{100.0 * uncertain / all:0} % of the time is of stacks with code at an address that held more than one generated method during the recording ") +
+                "(dynamic methods or assemblies that were collected): such a frame has the name of the last of them, which can be the wrong one", degrades: true, Prefix);
         // Linux reads the code of this process for the callers the frame-pointer walk skips.
         if (OperatingSystem.IsLinux() && Sampling.Linux.LinuxInterop.ReadMemoryErrno is var errno and not 0)
             b.AddIssue(QualityIssueKind.CodeNotReadable,
                 $"this process may not read its own memory (process_vm_readv: {(errno == 1 ? "EPERM" : "errno " + errno)}; a seccomp profile or a sandbox " +
                 "refuses it): callers that the frame-pointer walk skips are not put back. " +
                 "Allow process_vm_readv for the app (Docker: a seccomp profile that permits it) to have them", degrades: false, Prefix);
-        b.Names.AddTo(b, "they show as their library or memory area, because it has no symbols for them (native libraries: install their debug symbols; " +
-            "generated code: write its names to /tmp/perf-<pid>.map)", degrades: false, Prefix);
+        b.Names.AddTo(b, UnnamedReason(OperatingSystem.IsWindows()), degrades: false, Prefix);
         foreach (var note in symbols.Notes) b.AddComment(Prefix + note);
         foreach (var note in Summarize(parts.SelectMany(p => p.Samples.Notes))) b.AddIssue(note, Prefix);
         return b;
@@ -158,6 +167,12 @@ internal static class NativeProfileConverter
             return null;
         }
     }
+
+    internal static string UnnamedReason(bool windows) => windows
+        ? "they show as their library, because dotnet-pprof does not read the symbols of native libraries on Windows (debug symbols change nothing), " +
+          "or as [generated code], where the runtime named no method (its own helpers, code that a library generates)"
+        : "they show as their library or memory area, because it has no symbols for them (native libraries: install their debug symbols; " +
+          "generated code: write its names to /tmp/perf-<pid>.map)";
 
     /// <summary>The most notes of one kind a profile has: a note per thread can be thousands.</summary>
     internal const int MaxNotesPerKind = 10;

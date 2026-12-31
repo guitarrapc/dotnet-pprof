@@ -144,6 +144,27 @@ public sealed class JitCodeHistoryTests : IDisposable
         return clock.Elapsed.TotalMilliseconds;
     }
 
+    /// <summary>Where the names come from the runtime's events (Windows), code that was freed before the end needs its own.</summary>
+    [Fact]
+    public void CollectedMethodsHaveTheirNamesInTheEvents()
+    {
+        const int Methods = 200;
+        var recording = EventPipeRecording.Start([], Environment.ProcessId);
+        recording.OpenWindow();
+        var start = Stopwatch.GetTimestamp();
+        for (var n = 0; n < Methods; n++) Run("Freed", OpCodes.Add, 1);
+        for (var n = 0; n < 3; n++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers(); // frees the code
+        }
+        recording.CloseWindow();
+        recording.KeepNames = true;
+        recording.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
+        var named = recording.Lines!.Methods.All.Count(m => m.EndsWith(".Freed", StringComparison.Ordinal));
+        Assert.True(named >= Methods * 0.9, $"{named} of {Methods}");
+    }
+
     [Fact]
     public void TheTimeOfCollectedMethodsIsNotGivenToLaterOnes()
     {
@@ -168,6 +189,14 @@ public sealed class JitCodeHistoryTests : IDisposable
         }
         Assert.True(output.Written, output.Error?.Message);
         Assert.SkipUnless(output.Quality!.Source == ProfileSource.Os, "the OS sampler cannot run here");
+
+        if (OperatingSystem.IsWindows())
+        {
+            // No jitdump with times there: the last method at an address has the time of all of them, and the profile has to say so.
+            var issue = Assert.Single(output.Quality.Issues, i => i.Kind == QualityIssueKind.CodeMemoryReused);
+            Assert.True(issue.Degrades);
+            return;
+        }
 
         var p = KnownWorkloadTests.Read(path);
         Assert.Contains(p.Comment, c => p.StringTable[(int)c].Contains("shared their memory", StringComparison.Ordinal)); // it did happen
