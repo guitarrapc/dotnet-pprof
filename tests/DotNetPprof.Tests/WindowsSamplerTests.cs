@@ -808,10 +808,8 @@ public partial class WindowsSamplerTests
         Assert.InRange(share, 0.5, 1.05); // it used a core all the time, if it had one
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void A_thread_that_works_only_after_the_end_has_no_time_when_the_end_takes_long(bool afterTheProcess)
+    [Fact]
+    public void A_thread_that_works_only_after_the_end_has_no_time_when_the_end_takes_long()
     {
         SkipElsewhere();
         using ManualResetEventSlim work = new(false), done = new(false);
@@ -826,8 +824,15 @@ public partial class WindowsSamplerTests
         worker.Start();
         var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
-        // As when the thread that closes the window loses its core, before or after it read the process's time.
-        source.CloseHook = after => { if (after == afterTheProcess) { work.Set(); done.Wait(); } };
+        // As when the thread that closes the window loses its core, once it has read the process's time.
+        source.CloseHook = () =>
+        {
+            work.Set();
+            done.Wait();
+            var late = new Thread(() => { for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 100;) { } }); // and a new one
+            late.Start();
+            late.Join();
+        };
         source.Start();
         source.OpenWindow(Stopwatch.GetTimestamp());
         var clock = Stopwatch.StartNew();
@@ -843,14 +848,46 @@ public partial class WindowsSamplerTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long(bool afterTheProcess)
+    [InlineData(0, null)]
+    [InlineData(10, false)]
+    [InlineData(150, true)]
+    public void A_recording_whose_end_was_held_up_says_so(int heldUp, bool? degraded)
     {
         SkipElsewhere();
         var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
-        source.CloseHook = after => { if (after == afterTheProcess) Thread.Sleep(150); }; // as when the thread that closes the window loses its core
+        source.Start();
+        var start = source.OpenWindow(Stopwatch.GetTimestamp());
+        Thread.Sleep(500);
+        var end = Stopwatch.GetTimestamp();
+        if (heldUp > 0) Thread.Sleep(heldUp);
+        source.CloseWindow(end);
+        var set = source.Stop();
+        burns.End();
+        var notes = set.Notes.Where(n => n.Message.Contains("held up")).ToList();
+        if (degraded is null) { Assert.True(notes.Count == 0 || !notes[0].Degrades); return; } // the machine can hold it up as well
+        Assert.Equal(degraded, Assert.Single(notes).Degrades);
+        // What the thread that went on used after the end is not in it.
+        Assert.InRange(set.Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / 1e6, 200, Stopwatch.GetElapsedTime(start, end).TotalMilliseconds + 5);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // and a thread that waited until then works meanwhile
+    public void Time_of_a_thread_that_no_list_had_stays_when_the_end_takes_long(bool late)
+    {
+        SkipElsewhere();
+        using ManualResetEventSlim work = new(false), done = new(false);
+        var waits = new Thread(() =>
+        {
+            work.Wait();
+            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 100;) { }
+            done.Set();
+        }) { IsBackground = true };
+        waits.Start();
+        var burns = new Spinner(wait: false);
+        using var source = new WindowsCpuSource(1_000_000);
+        source.CloseHook = () => { Thread.Sleep(150); if (late) { work.Set(); done.Wait(); } }; // as when the thread that closes the window loses its core
         source.Start();
         source.OpenWindow(Stopwatch.GetTimestamp());
         source.FailingLists = int.MaxValue;
@@ -863,7 +900,7 @@ public partial class WindowsSamplerTests
         var set = source.Stop();
         burns.End();
         // It can have lost its core for some of the 80 ms, but not for most.
-        Assert.InRange(set.Stacks.Where(s => s.Tid == 0).Sum(s => s.Value) / 1e6, 40, 130);
+        Assert.InRange(set.Stacks.Where(s => s.Tid == 0).Sum(s => s.Value) / 1e6, 40, 150);
     }
 
     [LibraryImport("ntdll")] private static partial int LdrLockLoaderLock(uint flags, out uint disposition, out nuint cookie);
