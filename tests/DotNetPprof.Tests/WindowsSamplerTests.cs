@@ -898,6 +898,7 @@ public partial class WindowsSamplerTests
         waits.Start();
         var burns = new Spinner(wait: false);
         using var source = new WindowsCpuSource(1_000_000);
+        source.EndHook = () => Thread.Sleep(150); // held up on both sides of the look at the process's time
         source.CloseHook = () => { Thread.Sleep(150); if (late) { work.Set(); done.Wait(); } }; // as when the thread that closes the window loses its core
         source.Start();
         source.OpenWindow(Stopwatch.GetTimestamp());
