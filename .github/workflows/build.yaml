@@ -98,6 +98,7 @@ jobs:
           (while true; do curl -s -o /dev/null http://127.0.0.1:5199/cpu; done) &
           trap "kill $!" EXIT
           go tool pprof -top "http://127.0.0.1:5199/debug/pprof/profile?seconds=5" | tee top.txt
-          test "$(docker compose exec -T app id -u)" != 0
+          uid=$(docker compose exec -T app id -u)
+          test "$uid" -gt 0
           grep -q "on-CPU, sampled by the OS" top.txt
           grep -q "libcrypto" top.txt
