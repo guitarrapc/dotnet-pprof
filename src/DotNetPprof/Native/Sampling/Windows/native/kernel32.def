@@ -1,0 +1,17 @@
+LIBRARY kernel32.dll
+EXPORTS
+SuspendThread
+ResumeThread
+GetThreadContext
+ReadProcessMemory
+QueryThreadCycleTime
+QueryPerformanceCounter
+VirtualQuery
+SetWaitableTimer
+WaitForMultipleObjects
+WaitForSingleObject
+SetEvent
+SetThreadPriority
+GetLastError
+QueryPerformanceFrequency
+SetThreadIdealProcessor

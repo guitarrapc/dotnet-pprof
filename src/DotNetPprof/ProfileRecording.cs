@@ -12,7 +12,7 @@ namespace DotNetPprof;
 /// One recording behind every entry point (Pprof.Start, the endpoints, the diagnoser). It picks the
 /// source of each profile kind, so the API is the same under JIT and NativeAOT:
 /// <list type="bullet">
-/// <item>JIT: the CPU profile from the OS sampler (Linux, the current process); where it cannot run, from
+/// <item>JIT: the CPU profile from the OS sampler (Linux, macOS, Windows x64; the current process); where it cannot run, from
 /// EventPipe, marked approximate. EventPipe (TraceEvent) for wall, allocs, mutex and heap.</item>
 /// <item>NativeAOT: the CPU profile from the OS sampler, the wall profile from the SampleProfiler read with
 /// our own nettrace reader. Allocs, mutex and heap are refused at the start: in .NET 10 the AOT runtime
@@ -48,9 +48,9 @@ internal sealed class ProfileRecording
         _linesMissing = parts.LinesMissing;
         _gate = gate;
         // Every part runs now: the recording begins here. What the samplers saw before is the start of the others.
-        _startTime = DateTimeOffset.UtcNow;
         _start = Stopwatch.GetTimestamp();
-        _native?.OpenWindow(_start);
+        if (_native is not null) _start = _native.OpenWindow(_start);
+        _startTime = DateTimeOffset.UtcNow - Stopwatch.GetElapsedTime(_start);
         _eventPipe?.OpenWindow();
     }
 
@@ -141,7 +141,7 @@ internal sealed class ProfileRecording
             else if (parts.Native is not null)
             {
                 try { parts.EventPipe = EventPipeRecording.Start([], pid); }
-                catch (ProfilerUnavailableException e) { parts.LinesMissing = e.Message; }
+                catch (ProfilerUnavailableException e) when (!parts.Native.NamesFromEvents) { parts.LinesMissing = e.Message; }
             }
         }, cpuFallback: fallback, allowCpuFallback: cpuSampler == CpuSampler.Auto);
     }
@@ -217,10 +217,15 @@ internal sealed class ProfileRecording
         }
     }
 
+    /// <summary>
+    /// The recording ends now, at the time that this returns: for who then stops it on another thread (<see cref="StopPartial"/>).
+    /// </summary>
+    public long CloseWindow() => _native?.CloseWindow() ?? Stopwatch.GetTimestamp();
+
     /// <summary>Stops every part and converts what was recorded. Returns one profile per requested kind.</summary>
     public Task<IReadOnlyDictionary<ProfileKind, ProfileBuilder>> StopAsync()
     {
-        var stop = Stopwatch.GetTimestamp();
+        var stop = CloseWindow();
         _eventPipe?.CloseWindow();
         return ProfilerThreads.Run("dotnet-pprof stop", () =>
         {
@@ -266,7 +271,7 @@ internal sealed class ProfileRecording
     /// kind that could not (it is missing from the profiles). Every part is stopped and released, also when one fails.
     /// </summary>
     /// <remarks>It uses no thread pool thread, and neither may what it calls (<see cref="ProfilerThreads.Run"/>).</remarks>
-    /// <param name="stop">When the stop was asked for (a <see cref="Stopwatch"/> timestamp): the recording ends there.</param>
+    /// <param name="stop">The end of the recording, as <see cref="CloseWindow"/> returned it (a <see cref="Stopwatch"/> timestamp).</param>
     /// <param name="release">
     /// False when the caller still has to put the profiles in their place (files): the next recording cannot start
     /// before the caller's <see cref="Release"/>, which it must call however this ends.
@@ -275,7 +280,7 @@ internal sealed class ProfileRecording
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             throw new InvalidOperationException("The recording is already stopped.");
-        // The recording ends when the stop is asked for: what the samplers record while they stop is left out.
+        // The recording ends where its window was closed: what the samplers record while they stop is left out.
         var window = new RecordingWindow(_startTime, _start, stop);
         try
         {
@@ -287,7 +292,7 @@ internal sealed class ProfileRecording
             {
                 try
                 {
-                    _native.StopSampling(window.Stop);
+                    _native.StopSampling();
                     nativeStopped = true;
                 }
                 catch (Exception e)
@@ -308,12 +313,14 @@ internal sealed class ProfileRecording
             {
                 try
                 {
+                    _eventPipe.KeepNames = _native?.NamesFromEvents == true;
                     (eventPipeProfiles, var failed) = _eventPipe.Stop(window);
                     foreach (var (kind, e) in failed) errors.TryAdd(kind, e);
                 }
-                catch (Exception e) when (_eventPipe.LinesOnly) { _linesMissing = e.Message; } // only the source lines are missing then
                 catch (Exception e)
                 {
+                    // The OS-sampled profiles go on without what the trace has for them: see AddMissing.
+                    _linesMissing = e.Message;
                     foreach (var kind in _eventPipe.Kinds) errors.TryAdd(kind, e);
                 }
             }
@@ -328,8 +335,7 @@ internal sealed class ProfileRecording
                             var profile = _native!.Convert(kind, _eventPipe?.Lines);
                             profile.SetTime(window.StartTime, window.Duration);
                             if (kind == ProfileKind.Cpu) profile.NoteLittleCpu();
-                            if (_linesMissing is not null)
-                                profile.AddIssue(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + _linesMissing, degrades: false);
+                            if (MissingFromTrace(_native.NamesFromEvents, _linesMissing, _eventPipe?.NamesIncomplete) is { } missing) profile.AddIssue(missing);
                             result[kind] = profile;
                         }
                         catch (ProfileDataLostException e)
@@ -375,6 +381,16 @@ internal sealed class ProfileRecording
             if (release) Release();
         }
     }
+
+    /// <summary>
+    /// What an OS-sampled profile lacks from the runtime's trace. Source lines are a bonus. The names of the methods are
+    /// not: where they come from the trace too (Windows), a profile without them does not say what the app did.
+    /// </summary>
+    internal static QualityIssue? MissingFromTrace(bool names, string? error, QualityIssue? incomplete) =>
+        !names ? error is null ? null : new(QualityIssueKind.SourceLinesMissing, "no source lines for JIT code: " + error, degrades: false)
+        : error is null ? incomplete
+        : new(QualityIssueKind.NamesMissing,
+            $"no .NET method has its name or source line, because the runtime's events could not be read ({error.TrimEnd('.')}): each shows as its library or [generated code]. Record again", degrades: true);
 
     private static string WallFallbackMessage(string reason) =>
         "wall from the .NET runtime's SampleProfiler, because the OS sampler could not run: " + reason.TrimEnd('.') +

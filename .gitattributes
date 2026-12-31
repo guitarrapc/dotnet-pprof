@@ -1,1 +1,2 @@
 tests/DotNetPprof.Tests/Fixtures/** -text
+*.dll binary

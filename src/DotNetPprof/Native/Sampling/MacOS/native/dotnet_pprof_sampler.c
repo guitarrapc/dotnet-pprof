@@ -445,6 +445,9 @@ EXPORT uint64_t dpp_sampler_cpu(sampler_t *s) {
     return sum;
 }
 
+// The samples that found no room so far. It is asked while the loop goes on: only those in the recording's window count.
+EXPORT uint64_t dpp_sampler_lost(sampler_t *s) { return __atomic_load_n(&s->stats.lost, __ATOMIC_RELAXED); }
+
 // Copies whole records. One reader at a time.
 EXPORT uint32_t dpp_sampler_read(sampler_t *s, uint64_t *buffer, uint32_t bytes) {
     uint64_t tail = atomic_load_explicit(&s->tail, memory_order_relaxed), head = atomic_load_explicit(&s->head, memory_order_acquire);

@@ -55,6 +55,17 @@ if [ "$(uname -s)" = Darwin ]; then
   echo "ok: the macOS sampler, with native frames under Work.Hash"
 fi
 
+# So does the one of Windows x64.
+windows=""
+case "$(uname -s)-$(uname -m)" in MINGW*-x86_64 | MSYS*-x86_64) windows=1 ;; esac
+if [ -n "$windows" ]; then
+  # Into a variable first: grep -q ends at its match, and the pipe would fail with it (pipefail).
+  said="$(go tool pprof -comments "$console/out/cpu.pb.gz")"
+  case "$said" in *"sampled by the OS (Windows)"*) ;; *) echo "$said"; fail "the cpu profile is not from the Windows sampler" ;; esac
+  expect "$console/out/cpu.pb.gz" '\[bcryptPrimitives\.dll\]'
+  echo "ok: the Windows sampler, with native frames under Work.Hash"
+fi
+
 for exit in --exit --exit-while-stopping; do
   echo "== Console sample with Environment.Exit, $exit (files written on ProcessExit, exit code kept)"
   rm -rf "$console/out"
@@ -477,6 +488,7 @@ fi
 for rid in osx-arm64 osx-x64; do
   [ -f "$pkg/out/runtimes/$rid/native/libdotnet_pprof_sampler.dylib" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the macOS sampler ($rid)"; }
 done
+[ -f "$pkg/out/runtimes/win-x64/native/dotnet_pprof_sampler.dll" ] || { ls -R "$pkg/out"; fail "the package does not bring the native part of the Windows sampler"; }
 echo "ok: the app's own msdia140.dll is kept, TraceEvent's files are not copied"
 dotnet build "$pkg/app/App.csproj" -c "$config" -o "$pkg/keep" -p:DotNetPprofKeepTraceEventNative=true --nologo -v q
 [ -f "$pkg/keep/amd64/msdia140.dll" ] || fail "DotNetPprofKeepTraceEventNative=true does not keep TraceEvent's files"
@@ -494,6 +506,13 @@ if [ "$(uname -s)" = Darwin ]; then
   # than the check allows.)
   CHECK=1 "$root/scripts/sampler-check.sh" os ordinary,parallel,bursts,busy,blocking,pinvoke,oversubscribed,idle || fail "a cpu profile of the macOS sampler says Ok and is off"
   echo "ok: a cpu profile of the macOS sampler has each function at its CPU time"
+fi
+
+if [ -n "$windows" ]; then
+  # The Windows sampler, also with functions under a millisecond and with more busy threads than cores (not
+  # "interleaved", as above).
+  CHECK=1 "$root/scripts/sampler-check.sh" os ordinary,parallel,bursts,busy,blocking,leaves,pinvoke,oversubscribed,idle || fail "a cpu profile of the Windows sampler says Ok and is off"
+  echo "ok: a cpu profile of the Windows sampler has each function at its CPU time"
 fi
 
 echo "All smoke checks passed on $(uname -s) $(uname -m)"

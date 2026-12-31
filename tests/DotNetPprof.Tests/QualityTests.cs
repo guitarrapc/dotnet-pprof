@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using DotNetPprof.EventPipe;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
@@ -89,8 +90,8 @@ public sealed class QualityTests : IDisposable
         var issue = Assert.Single(output.Quality!.Issues, i => i.Kind == QualityIssueKind.RuntimeSampler);
         Assert.True(issue.Degrades);
         Assert.StartsWith(start, issue.Message);
-        // Whom it reaches on Windows can do nothing about the sampler: the message says so, and what to use.
-        if (OperatingSystem.IsWindows()) Assert.Contains("not a fault of your setup", issue.Message);
+        // On Windows arm64 there is no better sampler: the message says so. Elsewhere it names the better profile.
+        if (OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64) Assert.Contains("not a fault of your setup", issue.Message);
         Assert.Contains("The share of shorter code is only a guide, the top entry too: a cheap call that runs often", issue.Message);
         Assert.Contains("in a run without the profiler", issue.Message);
         Assert.Contains(Comments(output.Path), c => c == "dotnet-pprof: " + issue.Message);

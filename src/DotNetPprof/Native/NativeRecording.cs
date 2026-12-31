@@ -1,7 +1,9 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Sampling.Linux;
 using DotNetPprof.Native.Sampling.MacOS;
+using DotNetPprof.Native.Sampling.Windows;
 using DotNetPprof.Native.Symbols;
 using DotNetPprof.Proto;
 
@@ -12,7 +14,7 @@ namespace DotNetPprof.Native;
 /// intervals from context switches), and the wall profile (both, preempted intervals included). One recording
 /// shares its samplers between the kinds: the wall profile adds no sampler to the CPU and block ones.
 /// Only the sampler (<see cref="ISampleSource"/>) and the symbols (<see cref="ISymbolizer"/>) are OS specific: Linux has
-/// perf_event for all of them, macOS the CPU profile (<see cref="MacCpuSource"/>).
+/// perf_event for all of them, macOS and Windows the CPU profile (<see cref="MacCpuSource"/>, <see cref="WindowsCpuSource"/>).
 /// </summary>
 internal sealed class NativeRecording
 {
@@ -53,6 +55,7 @@ internal sealed class NativeRecording
         {
             if (!cpu) throw new ProfilerUnavailableException("the block (off-CPU) profile is available on Linux only for now (perf_event context switches).");
             if (CpuUnavailable is { } reason) throw new ProfilerUnavailableException(reason + ".");
+            if (OperatingSystem.IsWindows()) return new NativeRecording(new WindowsSymbolizer(), null);
             ClrCodeMap.Acquire();
             var macJitCode = new JitCodeHistory(ClrCodeMap.JitDumpPath);
             return new NativeRecording(new MacSymbolizer(ClrCodeMap.JitDumpPath, jitCode: macJitCode), macJitCode);
@@ -70,7 +73,21 @@ internal sealed class NativeRecording
             ? !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on macOS does not work under NativeAOT for now"
             // Apple's translation has been reported to hang in thread_suspend: https://developer.apple.com/forums/thread/701137
             : MacInterop.IsTranslated ? "the OS CPU sampler on macOS does not work under Rosetta (an x64 process on Apple silicon): use the arm64 .NET" : null
-        : "the OS sampler is available on Linux and macOS only for now";
+        : OperatingSystem.IsWindows()
+            ? RuntimeInformation.ProcessArchitecture != Architecture.X64 ? "the OS CPU sampler on Windows is for x64 only for now"
+            : !RuntimeFeature.IsDynamicCodeSupported ? "the OS CPU sampler on Windows does not work under NativeAOT for now"
+            // It looks which threads are on a CPU: with one core there is none beside it.
+            : Environment.ProcessorCount == 1 ? "the OS CPU sampler on Windows needs more than one core" : null
+        : "the OS sampler is available on Linux, macOS and Windows only for now";
+
+    /// <summary>
+    /// The names of .NET methods come from the runtime's events (<see cref="MethodNames"/>), not from a jitdump: a
+    /// recording without them would have no names at all.
+    /// </summary>
+    public bool NamesFromEvents => !_codeMap && RuntimeFeature.IsDynamicCodeSupported;
+
+    /// <summary>For tests, after <see cref="StopSampling"/>.</summary>
+    internal SampleSet? CpuSamples => _cpuSamples;
 
     public bool HasCpu => _cpu is not null;
     public bool HasSwitches => _switches is not null;
@@ -86,16 +103,31 @@ internal sealed class NativeRecording
     {
         ISampleSource source = OperatingSystem.IsLinux()
             ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true, JitCode = _jitCode }
+            : OperatingSystem.IsWindows() ? new WindowsCpuSource((long)Interval.TotalNanoseconds, Snapshot)
             : new MacCpuSource((long)Interval.TotalNanoseconds, Snapshot) { JitCode = _jitCode };
-        source.Start();
+        Start(source);
         _cpu = source;
+    }
+
+    /// <summary>Starts the sampler. One that does not start leaves nothing behind: nobody else would dispose it.</summary>
+    internal static void Start(ISampleSource source)
+    {
+        try { source.Start(); }
+        catch (Exception e)
+        {
+            source.Dispose();
+            // What the runtime throws where the OS gives no thread: another profile can still be made.
+            if (e is OutOfMemoryException or ThreadStartException) throw new ProfilerUnavailableException("the OS sampler could not start: no thread or no memory for it.", e);
+            if (e is EntryPointNotFoundException or DllNotFoundException) throw new ProfilerUnavailableException($"this OS does not have what the OS sampler needs: {e.Message}", e);
+            throw;
+        }
     }
 
     /// <summary>Starts the context-switch sampler; <paramref name="wall"/> also keeps the preempted intervals, for the wall profile.</summary>
     public void StartSwitches(bool wall)
     {
         var source = new PerfEventSource((long)Interval.TotalNanoseconds, SwitchBufferPages, Snapshot, PerfMode.OffCpu, withPreempted: wall, minDataPages: MinSwitchBufferPages) { WaitForWindow = true, JitCode = _jitCode };
-        source.Start();
+        Start(source);
         _switches = source;
         _wall = wall;
     }
@@ -105,26 +137,52 @@ internal sealed class NativeRecording
 
     /// <summary>
     /// Every sampler runs: the samples count from here (a <see cref="System.Diagnostics.Stopwatch"/> timestamp). The
-    /// ones before are of the start itself (the other samplers, the runtime's session).
+    /// ones before are of the start itself (the other samplers, the runtime's session). Returns the time from which they count.
     /// </summary>
-    public void OpenWindow(long start)
+    public long OpenWindow(long start)
     {
         _copySystemNanos = -ProfilerThreads.CopySystemNanos;
-        _cpu?.OpenWindow(start);
-        _switches?.OpenWindow(start);
+        start = _cpu?.OpenWindow(start) ?? start;
+        return _switches?.OpenWindow(start) ?? start;
+    }
+
+    private readonly Lock _windowGate = new();
+    private long? _windowEnd;
+    private Exception? _windowError; // for the stop, which has a place for it
+
+    /// <summary>
+    /// The samples count up to here. Called at the moment the stop is asked for, on that thread: the stop itself runs on
+    /// another one, which can begin much later on a busy machine, and what the app does until then is not the recording's.
+    /// Only the first call counts. Returns the time up to which the samples count.
+    /// </summary>
+    public long CloseWindow()
+    {
+        lock (_windowGate)
+        {
+            if (_windowEnd is { } closed) return closed;
+            var end = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                end = _cpu?.CloseWindow(end) ?? end;
+                _switches?.CloseWindow(end);
+                _copySystemNanos += ProfilerThreads.CopySystemNanos;
+            }
+            catch (Exception e) { _windowError = e; }
+            _windowEnd = end;
+            return end;
+        }
     }
 
     /// <summary>
-    /// Stops sampling; <see cref="Convert"/> makes the profiles. The samples count up to <paramref name="end"/>, the
-    /// same for every sampler, although they stop one after the other.
+    /// Stops sampling; <see cref="Convert"/> makes the profiles. The samples count up to
+    /// <see cref="CloseWindow"/>, the same for every sampler, although they stop one after the other.
     /// </summary>
-    public void StopSampling(long end)
+    public void StopSampling()
     {
         try
         {
-            _cpu?.CloseWindow(end);
-            _switches?.CloseWindow(end);
-            _copySystemNanos += ProfilerThreads.CopySystemNanos;
+            CloseWindow();
+            if (_windowError is not null) throw new InvalidOperationException($"the recording could not be ended: {_windowError.Message}", _windowError);
             _cpuSamples = _cpu?.Stop();
             _offCpuSamples = _switches?.Stop();
             if (_cpu is PerfEventSource { KernelSampled: false } perf && _cpuSamples is not null) AddUnsampledKernelTime(perf, _cpuSamples);
@@ -153,6 +211,7 @@ internal sealed class NativeRecording
     /// <summary>The profile of one kind from what was sampled. <paramref name="lines"/>: source lines of JIT code (JIT only).</summary>
     public ProfileBuilder Convert(ProfileKind kind, SourceLines? lines)
     {
+        if (NamesFromEvents) _symbolizer.Methods = lines?.Methods;
         if (_cpu is not null && _cpuSamples is null && _switches is not null && _offCpuSamples is null)
             throw new InvalidOperationException("Sampling is not stopped.");
         CheckLosses(kind, _cpuSamples, _offCpuSamples, _switches?.AllOffCpu);
@@ -187,11 +246,14 @@ internal sealed class NativeRecording
         // Off-CPU intervals whose end may be lost are left out: their share is the error of the values.
         var discarded = set.DiscardedRatio;
         if (set.LossRatio <= MaxLoss && discarded <= MaxLoss) return;
-        var message =
-            $"the {kind.ToString().ToLowerInvariant()} profile is not written: the kernel dropped {set.LossRatio:P1} of the {what} " +
-            $"({set.Lost} of {set.Lost + set.Records}; {discarded:P1} of the off-CPU intervals unknown) because the reader could not keep up, " +
-            "so its values would be wrong. " +
-            "This happens with very many context switches per second; profile a shorter, less switch-heavy stretch, or use the cpu profile.";
+        var name = kind.ToString().ToLowerInvariant();
+        var message = kind == ProfileKind.Cpu
+            ? $"the cpu profile is not written: {set.LossRatio:P1} of the {what} ({set.Lost} of {set.Lost + set.Records}) were lost because the sampler's reader could not keep up, " +
+              "so its values would be wrong. This happens with very many busy threads, deep stacks or no free core; profile while the machine is less busy" + (RuntimeFeature.IsDynamicCodeSupported ? ", or use CpuSampler.Runtime." : ".")
+            : $"the {name} profile is not written: the kernel dropped {set.LossRatio:P1} of the {what} " +
+              $"({set.Lost} of {set.Lost + set.Records}; {discarded:P1} of the off-CPU intervals unknown) because the reader could not keep up, " +
+              "so its values would be wrong. " +
+              "This happens with very many context switches per second; profile a shorter, less switch-heavy stretch, or use the cpu profile.";
         throw new ProfileDataLostException(message, Refused(set, QualityIssueKind.RecordsLost, message));
     }
 
@@ -214,6 +276,7 @@ internal sealed class NativeRecording
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_windowGate) _windowEnd ??= System.Diagnostics.Stopwatch.GetTimestamp(); // no call goes to a sampler that is gone
         _cpu?.Dispose();
         _switches?.Dispose();
         _jitCode?.Dispose();

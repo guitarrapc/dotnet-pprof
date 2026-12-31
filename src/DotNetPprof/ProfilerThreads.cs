@@ -12,8 +12,9 @@ namespace DotNetPprof;
 internal sealed class ProfilerThread(int id, long since)
 {
     // A thread says that it ends a moment before it does. Linux and macOS give its id to no other thread that soon: there the
-    // moment is the profiler's too. On Windows it stays in the profile (a sample at most), rather than a thread of the app left out.
-    private static readonly long Ending = OperatingSystem.IsWindows() ? 0 : Stopwatch.Frequency / 10;
+    // moment is the profiler's too; it can be long where no core is free (over 100 ms on a virtual Mac).
+    // On Windows it stays in the profile (a sample at most), rather than a thread of the app left out.
+    private static readonly long Ending = OperatingSystem.IsWindows() ? 0 : Stopwatch.Frequency;
 
     private long _until = long.MaxValue;
 
@@ -66,6 +67,9 @@ internal static partial class ProfilerThreads
         }
         return watch;
     }
+
+    /// <summary>For tests: the watches that nobody has disposed.</summary>
+    internal static int WatchCount { get { lock (Gate) return Watches.Count; } }
 
     internal static void Unwatch(ProfilerThreadWatch watch)
     {

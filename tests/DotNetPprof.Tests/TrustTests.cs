@@ -231,33 +231,46 @@ public sealed class KnownWorkloadTests : IDisposable
     /// another recording inside this one.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)] // Linux: the wall profile of the OS sampler
-    public void NoThreadOfTheProfilerIsInAWallProfile(bool osWall)
+    [InlineData(false, CpuSampler.Runtime)]
+    [InlineData(true, CpuSampler.Runtime)] // Linux: the wall profile of the OS sampler
+    [InlineData(false, CpuSampler.Os)]     // Windows and macOS: the reader of the OS sampler runs as well
+    public void NoThreadOfTheProfilerIsInAWallProfile(bool osWall, CpuSampler sampler)
     {
+        Assert.SkipWhen(sampler == CpuSampler.Os && OperatingSystem.IsLinux(), "not with the runtime's wall profile here");
         Assert.SkipWhen(osWall && !OperatingSystem.IsLinux(), "elsewhere the wall profile is the runtime's");
         PerfEventSource.TestMmapErrno = osWall ? null : 1;
         PprofOutput output;
         try
         {
-            using var session = Pprof.Start(new PprofOptions { Cpu = At("cpu"), Wall = At("wall"), CpuSampler = CpuSampler.Runtime });
+            using var session = Pprof.Start(new PprofOptions { Cpu = At("cpu"), Wall = At("wall"), CpuSampler = sampler });
             var start = Stopwatch.GetTimestamp();
             var other = EventPipeRecording.Start([ProfileKind.Cpu], Environment.ProcessId);
             other.OpenWindow();
             Asleep(200);
             other.CloseWindow();
-            other.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()));
+            // On a thread of the profiler, as every stop: on this one a moment of it would be the app's, and rightly in the profile.
+            ProfilerThreads.Run("dotnet-pprof stop", () => other.Stop(new RecordingWindow(DateTimeOffset.UtcNow, start, Stopwatch.GetTimestamp()))).Wait();
             Asleep(200);
             output = session.Stop().Outputs.Single(o => o.Kind == ProfileKind.Wall);
         }
+        // One core, an old Windows, Rosetta ...
+        catch (ProfilerUnavailableException e) when (sampler == CpuSampler.Os) { Assert.Skip(e.Message); return; }
         finally { PerfEventSource.TestMmapErrno = null; }
         Assert.True(output.Written, output.Error?.Message);
         if (osWall) Assert.SkipWhen(output.Quality!.Source == ProfileSource.Runtime, "perf_event_open is refused here");
 
         var p = Read(output.Path);
         Assert.NotEmpty(WaitsIn(p, nameof(Asleep)));
-        string[] loops = ["ThreadCpuLog.Loop", "TraceCopy.Copy", "PerfEventSource.ReaderLoop", "MacCpuSource.Read", .. OperatingSystem.IsWindows() ? [] : new[] { "ProfilerThreads.Remove" }];
+        string[] loops = ["ThreadCpuLog.Loop", "TraceCopy.Copy", "PerfEventSource.ReaderLoop", "MacCpuSource.Read", "WindowsCpuSource.Read", .. OperatingSystem.IsWindows() ? [] : new[] { "ProfilerThreads.Remove" }];
         var own = p.Sample.Where(s => Functions(p, s).Any(f => loops.Any(f.Contains))).ToList();
+        // Windows: a thread's last moment, after it said that it ends, stays in (see ProfilerThread). Only the readers of the CPU
+        // time say so while their function is still on the stack. It is short, but nothing limits it: 1 ms was seen, once in
+        // some 20 runs, and 2 ms are allowed. A thread that is not left out has 200 ms and more.
+        if (OperatingSystem.IsWindows())
+        {
+            var ending = own.Where(s => Functions(p, s).Any(f => f.Contains("ThreadCpuLog.Loop"))).ToList();
+            if (ending.Sum(s => s.Value[^1]) <= 2_000_000) own = [.. own.Except(ending)];
+        }
         Assert.True(own.Count == 0, $"{own.Sum(s => s.Value[^1]) / 1e6:0.0} ms: " + string.Join("; ", own.SelectMany(s => Functions(p, s)).Where(f => loops.Any(f.Contains)).Distinct()));
     }
 
