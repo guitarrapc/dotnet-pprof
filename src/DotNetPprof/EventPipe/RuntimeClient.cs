@@ -92,6 +92,10 @@ internal static class RuntimeClient
             socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified); // fails without a free file descriptor
             socket.Connect(new UnixDomainSocketEndPoint(path));
             var stream = new NetworkStream(socket, ownsSocket: true);
+            // Only the handshake is bounded: the runtime answers at once. The event stream that follows has no timeout,
+            // because it stays idle between events. Without this, a socket that accepts and then stalls (a rogue one at
+            // the predictable path) would hang the start or the stop for ever, the stop on the signal and exit path too.
+            socket.ReceiveTimeout = HandshakeTimeoutMs;
             stream.Write(message);
             var header = new byte[HeaderSize];
             stream.ReadExactly(header);
@@ -101,6 +105,7 @@ internal static class RuntimeClient
             if (header[16] != ServerResponse || header[17] != Ok)
                 throw new ServerErrorException("The runtime refused a diagnostics command" +
                     (answer.Length >= 4 ? $": HRESULT 0x{BinaryPrimitives.ReadUInt32LittleEndian(answer):X8}." : "."));
+            socket.ReceiveTimeout = 0; // the events that follow may be far apart
             return (stream, answer);
         }
         catch (Exception e)
@@ -111,13 +116,22 @@ internal static class RuntimeClient
         }
     }
 
-    /// <summary>The socket of the current process: the newest, as one of an earlier process with the same id may be left.</summary>
+    /// <summary>How long the runtime's answer to a diagnostics command may take before the connection is given up.</summary>
+    private const int HandshakeTimeoutMs = 5000;
+
+    /// <summary>
+    /// The socket of the current process: the newest, as one of an earlier process with the same id may be left. On a
+    /// shared host another user can create a socket with this predictable name; one owned by anyone else is skipped, so
+    /// its holder cannot feed a false answer or stall the connection (the runtime's own socket is owned by us).
+    /// </summary>
     private static string Port()
     {
         var directory = StartTempPath();
         try
         {
-            if (new DirectoryInfo(directory).EnumerateFileSystemInfos($"dotnet-diagnostic-{Environment.ProcessId}-*-socket").MaxBy(f => f.LastWriteTimeUtc) is { } port)
+            if (new DirectoryInfo(directory).EnumerateFileSystemInfos($"dotnet-diagnostic-{Environment.ProcessId}-*-socket")
+                    .Where(f => OperatingSystem.IsWindows() || Native.FileOwner.OwnedByCurrentUser(f.FullName))
+                    .MaxBy(f => f.LastWriteTimeUtc) is { } port)
                 return port.FullName;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

@@ -43,7 +43,9 @@ internal sealed class JitCodeHistory : IDisposable
         {
             _file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             Span<byte> header = stackalloc byte[40];
-            if (RandomAccess.Read(_file, header, 0) == header.Length && JitDump.HeaderSize(header) is { } size)
+            // The runtime writes this file as us; one owned by another user on a shared host was planted. Do not follow it.
+            if (!OperatingSystem.IsWindows() && !Native.FileOwner.OwnedByCurrentUser(_file)) Close();
+            else if (RandomAccess.Read(_file, header, 0) == header.Length && JitDump.HeaderSize(header) is { } size)
             {
                 _position = size;
                 _otherClock = (header[32] & 1) != 0; // JITDUMP_USE_ARCH_TIMESTAMP=1: processor ticks
@@ -109,9 +111,13 @@ internal sealed class JitCodeHistory : IDisposable
         }
     }
 
+    // No JIT method or stub is this large: a bigger code_size is a torn or planted record. Without this guard the
+    // per-page bookkeeping below would walk one entry per 4 KB of a bogus range and exhaust memory.
+    private const ulong MaxCodeBytes = 256UL * 1024 * 1024;
+
     private void Add(ulong start, ulong end, int name, long key, long time)
     {
-        if (end <= start) return;
+        if (end <= start || end - start > MaxCodeBytes) return;
         var (first, last) = (start >> PageShift, (end - 1) >> PageShift);
         // The runtime writes some methods twice (what is there at the start, and as each is prepared): it is the same code.
         if (_live.TryGetValue(first, out var there))
