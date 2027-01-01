@@ -41,9 +41,11 @@ internal sealed class JitCodeHistory : IDisposable
     {
         try
         {
+            // The runtime writes this file as us; one owned by another user on a shared host was planted. Do not follow
+            // it, and do not even open it: a FIFO at this name would block the open for ever.
+            if (!Native.FileOwner.MayOpen(path)) throw new FileNotFoundException();
             _file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             Span<byte> header = stackalloc byte[40];
-            // The runtime writes this file as us; one owned by another user on a shared host was planted. Do not follow it.
             if (!OperatingSystem.IsWindows() && !Native.FileOwner.OwnedByCurrentUser(_file)) Close();
             else if (RandomAccess.Read(_file, header, 0) == header.Length && JitDump.HeaderSize(header) is { } size)
             {

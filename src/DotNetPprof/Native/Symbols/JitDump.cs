@@ -48,6 +48,8 @@ internal static class JitDump
     public static Entries Read(string path)
     {
         byte[] data;
+        // Before the open: a FIFO of another user at this name would block it for ever.
+        if (!Native.FileOwner.MayOpen(path)) return new Entries();
         try
         {
             // The runtime may still be writing: read what is there, a torn last record is skipped.

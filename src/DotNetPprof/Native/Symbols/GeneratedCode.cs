@@ -123,6 +123,7 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
     private bool PerfMapOwnedByUs()
     {
         if (OperatingSystem.IsWindows()) return true;
+        if (!FileOwner.MayOpen(_perfMapPath!)) return false; // before the open: a FIFO of another user would block it
         try
         {
             using var handle = File.OpenHandle(_perfMapPath);

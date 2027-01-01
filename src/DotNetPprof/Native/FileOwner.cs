@@ -87,6 +87,14 @@ internal static unsafe partial class FileOwner
     }
 
     /// <summary>
+    /// Whether the file at <paramref name="path"/> may be opened for reading: it is the current user's by its path
+    /// (<see cref="OwnedByCurrentUser(string)"/>). Asked BEFORE the file is opened, because the open itself can be the
+    /// harm: another user's FIFO at the predictable name would block it for ever. The caller still checks the handle
+    /// that it then gets. Always true on Windows, which reads none of these paths.
+    /// </summary>
+    public static bool MayOpen(string path) => OperatingSystem.IsWindows() || OwnedByCurrentUser(path);
+
+    /// <summary>
     /// Whether the file or socket at <paramref name="path"/> is owned by the current effective user, the link itself
     /// not followed (a symbolic link planted by another user is therefore rejected). False when it is owned by anyone
     /// else or cannot be determined. For the diagnostics socket, which is reached by connecting, not by opening. Not
@@ -111,6 +119,7 @@ internal static unsafe partial class FileOwner
         {
             var buffer = stackalloc byte[256];
             if (Statx(fd, "", AT_EMPTY_PATH, STATX_UID, buffer) != 0) return false;
+            if ((*(uint*)buffer & STATX_UID) == 0) return false; // stx_mask: the owner was not filled in
             uid = *(uint*)(buffer + StatxUidOffset);
             return true;
         }
@@ -132,6 +141,7 @@ internal static unsafe partial class FileOwner
         {
             var buffer = stackalloc byte[256];
             if (Statx(-100 /* AT_FDCWD */, path, AT_SYMLINK_NOFOLLOW, STATX_UID, buffer) != 0) return false;
+            if ((*(uint*)buffer & STATX_UID) == 0) return false; // stx_mask: the owner was not filled in
             uid = *(uint*)(buffer + StatxUidOffset);
             return true;
         }

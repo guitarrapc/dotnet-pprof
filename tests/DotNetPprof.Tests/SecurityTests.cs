@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using DotNetPprof.EventPipe;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Symbols;
+using Microsoft.Diagnostics.NETCore.Client;
 
 namespace DotNetPprof.Tests;
 
@@ -107,6 +108,7 @@ public sealed partial class SecurityTests : IDisposable
         using var socket = RuntimeClient.Open(path);
         using var stream = new NetworkStream(socket);
         // The limit starts only once the answer has begun to come: what ends the read below is not a peer that is silent.
+        socket.ReceiveTimeout = 5000; // a server that never starts to send fails the test instead of hanging it
         Assert.Equal(1, stream.Read(new byte[1]));
 
         var buffer = new byte[1000];
@@ -139,10 +141,10 @@ public sealed partial class SecurityTests : IDisposable
         Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(3));
     }
 
-    // ---- A port that is gone is told apart from a connection that failed on our side ----
+    // ---- A connection that cannot be made leaves nothing open ----
 
     [Fact]
-    public void A_port_without_a_listener_or_without_its_file_is_gone()
+    public void A_connection_that_cannot_be_made_is_reported_as_such()
     {
         if (!Unix) { Assert.Skip("the diagnostics socket is a Unix socket here"); return; }
         var (listener, path) = Listen();
@@ -153,8 +155,33 @@ public sealed partial class SecurityTests : IDisposable
         File.Move(path, stale);
         listener.Dispose();
         Assert.True(File.Exists(stale));
-        Assert.Throws<RuntimePortGoneException>(() => RuntimeClient.Open(stale));
-        Assert.Throws<RuntimePortGoneException>(() => RuntimeClient.Open(path)); // no file
+        Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(stale));
+        Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(path)); // no file
+        Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(Path.Combine(_dir, new string('x', 200)))); // longer than a socket path may be
+    }
+
+    [Fact]
+    public void A_connection_that_cannot_be_made_leaves_no_socket_open()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "the open sockets are counted in /proc");
+        static int Sockets() => Directory.GetFiles("/proc/self/fd").Count(f =>
+        {
+            try { return File.ResolveLinkTarget(f, false)?.Name.StartsWith("socket:", StringComparison.Ordinal) == true; }
+            catch (IOException) { return false; } // closed meanwhile
+        });
+        var tooLong = Path.Combine(_dir, new string('x', 200));
+        var missing = Path.Combine(_dir, "none");
+        var before = Sockets();
+        const int Times = 200;
+        for (var i = 0; i < Times; i++)
+        {
+            Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(tooLong));
+            Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(missing));
+        }
+        // No GC in between: what is closed here was closed by Open. Other tests open and close sockets of their own at
+        // the same time, far fewer than these.
+        var left = Sockets() - before;
+        Assert.True(left < Times / 2, $"{left} sockets more than before, after {2 * Times} failed connections");
     }
 
     private (Socket Listener, string Path) Listen()
@@ -234,6 +261,28 @@ public sealed partial class SecurityTests : IDisposable
         Assert.DoesNotContain(notes, n => n.Contains("Injected"));
         Assert.DoesNotContain(notes, n => n.Contains(perfMap));
     }
+
+    [Fact]
+    public void A_fifo_planted_by_another_user_is_not_opened()
+    {
+        if (!CanPlantForeignFile) { Assert.Skip("needs root to plant a FIFO of another user"); return; }
+        // Opening a FIFO that nobody writes to never returns: the owner must be looked at before the open.
+        var fifo = Path.Combine(_dir, "planted-fifo");
+        Assert.Equal(0, Mkfifo(fifo, 0x1B6)); // 0666
+        Assert.Equal(0, Chown(fifo, OtherUid, OtherUid));
+        var done = Task.Run(() =>
+        {
+            Assert.Equal(0, JitDump.Read(fifo).Count);
+            using var history = new JitCodeHistory(fifo);
+            var generated = new GeneratedCode(fifo, jitDumpPath: fifo, []);
+            generated.TryResolve(0x1000, JitCodeHistory.LatestEpoch, mapping: null, out _); // triggers the reads
+        });
+        Assert.True(done.Wait(TimeSpan.FromSeconds(10)), "a read of the planted FIFO blocks");
+        done.GetAwaiter().GetResult();
+    }
+
+    [LibraryImport("libc", EntryPoint = "mkfifo", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int Mkfifo(string path, uint mode);
 
     [Fact]
     public void GeneratedCode_reads_a_perf_map_this_user_owns()

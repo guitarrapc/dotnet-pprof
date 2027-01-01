@@ -131,30 +131,27 @@ internal static class RuntimeClient
     }
 
     /// <summary>
-    /// Connects to the diagnostics port at <paramref name="path"/>. Nothing has been sent when this fails.
+    /// Connects to the diagnostics port at <paramref name="path"/>. Nothing has been sent when this fails, and no
+    /// socket is left open.
     /// </summary>
-    /// <exception cref="RuntimePortGoneException">Nothing listens there any more: the runtime has closed its port.</exception>
-    /// <exception cref="ServerNotAvailableException">Any other failure (no free file descriptor, ...): the port may well be there.</exception>
+    /// <exception cref="ServerNotAvailableException">No connection: the port may be gone, or it is there and this side failed (no free file descriptor, ...).</exception>
     internal static Socket Open(string path)
     {
         Socket? socket = null;
         try
         {
             OpenHook?.Invoke();
+            var port = new UnixDomainSocketEndPoint(path); // throws for a path that is too long
             socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified); // fails without a free file descriptor
-            socket.Connect(new UnixDomainSocketEndPoint(path));
+            socket.Connect(port);
             return socket;
         }
-        catch (Exception e) when (e is SocketException or IOException)
+        catch (Exception e)
         {
-            var connecting = socket is not null;
             socket?.Dispose();
-            var text = $"The diagnostics port {path} did not answer: {e.Message}";
-            // A socket file without a listener refuses; a removed one is not found. Both only once the runtime closed it.
-            if (connecting && e is SocketException { SocketErrorCode: var code } &&
-                (code == SocketError.ConnectionRefused || !File.Exists(path)))
-                throw new RuntimePortGoneException(text, e);
-            throw new ServerNotAvailableException(text, e);
+            if (e is SocketException or IOException or ArgumentException)
+                throw new ServerNotAvailableException($"The diagnostics port {path} did not answer: {e.Message}", e);
+            throw;
         }
     }
 
@@ -207,7 +204,7 @@ internal static class RuntimeClient
         {
             throw new ServerNotAvailableException($"The diagnostics port is not found in {directory}: {e.Message}", e);
         }
-        throw new RuntimePortGoneException($"The diagnostics port is not found in {directory}.", null);
+        throw new ServerNotAvailableException($"The diagnostics port is not found in {directory}.");
     }
 
     /// <summary>The temp directory that the runtime saw at its start; the app may have changed TMPDIR since.</summary>
@@ -232,12 +229,6 @@ internal static class RuntimeClient
 /// known. Unlike a port that could not be reached, where nothing happened.
 /// </summary>
 internal sealed class RuntimeAnswerLostException(string message, Exception inner) : ServerNotAvailableException(message, inner);
-
-/// <summary>
-/// The runtime's diagnostics port is not there (any more): no socket of ours, or one that nothing listens on. The
-/// runtime closes its port when the process ends. Unlike a connection that failed for a reason on our side.
-/// </summary>
-internal sealed class RuntimePortGoneException(string message, Exception? inner) : ServerNotAvailableException(message, inner);
 
 internal sealed class TimeoutIOException() : IOException("no whole answer in time");
 
