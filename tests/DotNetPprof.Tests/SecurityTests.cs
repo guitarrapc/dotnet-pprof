@@ -57,25 +57,63 @@ public sealed partial class SecurityTests : IDisposable
     // ---- The crafted-size memory-exhaustion guard (runs everywhere but Windows) ----
 
     [Fact]
-    public void JitCodeHistory_does_not_blow_up_on_an_absurd_code_size()
+    public void JitCodeHistory_leaves_out_an_absurd_code_size_and_keeps_the_real_methods()
     {
         if (!Unix) { Assert.Skip("jitdump is read on Unix only"); return; }
         // code_size ~ 2 TB: without the cap, the per-page bookkeeping would try ~5e8 entries and run out of memory.
-        var dump = JitDumpHeader()
-            .Concat(CodeLoad(0x7e0000000000, 0x1ffffffffff, "Injected.ByMallory"))
-            .Concat(CodeLoad(0x1000, 0x40, "RealMethod"))
-            .ToArray();
+        const ulong Bogus = 0x7e0000000000, Real = 0x10000;
         var path = Path.Combine(_dir, "jit.dump");
-        File.WriteAllBytes(path, dump);
+        File.WriteAllBytes(path, JitDumpHeader()
+            .Concat(CodeLoad(Bogus, 0x1ffffffffff, "Injected.ByMallory", time: 10))
+            .Concat(CodeLoad(Real, 0x40, "RealMethod", time: 20))
+            .ToArray());
 
         var sw = Stopwatch.StartNew();
         using var history = new JitCodeHistory(path); // reads the whole dump in the constructor
-        history.Update();
-        sw.Stop();
-
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"construction took {sw.Elapsed}, the absurd size was not capped");
-        // The real record is still parsed: the guard drops only the bogus one.
-        Assert.Equal(2, JitDump.Parse(dump).Count);
+
+        // The real method is in the history: another one that takes its memory starts an epoch there. (A history that
+        // kept no method at all would see nothing replaced.) The bogus one is not: code inside its range replaces nothing.
+        using (var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+        {
+            file.Write(CodeLoad(Real, 0x40, "SecondMethod", time: 200));
+            file.Write(CodeLoad(Bogus + 0x1000, 0x40, "InsideTheBogusRange", time: 300));
+        }
+        history.Update();
+        Assert.Equal(0, history.EpochOf(100, [Real]));
+        Assert.Equal(1, history.EpochOf(250, [Real]));
+        Assert.Equal(0, history.EpochOf(400, [Bogus + 0x1000]));
+    }
+
+    // ---- The answer of the runtime has one time limit ----
+
+    [Fact]
+    public void An_answer_that_trickles_in_ends_at_the_deadline()
+    {
+        if (!Unix) { Assert.Skip("the diagnostics socket is a Unix socket here"); return; }
+        var path = Path.Combine(_dir, "s");
+        using var listener = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+        listener.Bind(new System.Net.Sockets.UnixDomainSocketEndPoint(path));
+        listener.Listen(1);
+        using var stop = new CancellationTokenSource();
+        var server = Task.Run(() =>
+        {
+            using var peer = listener.Accept();
+            // One byte every 50 ms: each read is in time, the answer as a whole never is.
+            try { while (!stop.IsCancellationRequested) { peer.Send([1]); Thread.Sleep(50); } }
+            catch (System.Net.Sockets.SocketException) { }
+        });
+        using var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+        socket.Connect(new System.Net.Sockets.UnixDomainSocketEndPoint(path));
+        using var stream = new System.Net.Sockets.NetworkStream(socket);
+
+        var sw = Stopwatch.StartNew();
+        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2; // 500 ms
+        Assert.ThrowsAny<IOException>(() => DotNetPprof.EventPipe.RuntimeClient.ReadBy(socket, stream, new byte[1000], deadline));
+        Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(3));
+        stop.Cancel();
+        socket.Dispose();
+        server.Wait(TimeSpan.FromSeconds(5));
     }
 
     // ---- Planted files are not trusted (needs a second user: root only) ----

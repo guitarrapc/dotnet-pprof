@@ -45,6 +45,8 @@ internal static class ClrCodeMap
             }
             catch (Exception e)
             {
+                // The runtime may have turned the jitdump on all the same, and would write it for the rest of the process.
+                if (e is RuntimeAnswerLostException) TurnOffAndDelete();
                 throw new ProfilerUnavailableException(
                     "the OS sampler cannot name .NET methods under JIT: the runtime's diagnostics port did not answer " +
                     $"({e.GetType().Name}: {e.Message}), so it cannot be asked for a jitdump. Turn the port on (DOTNET_EnableDiagnostics " +
@@ -62,13 +64,25 @@ internal static class ClrCodeMap
         {
             if (--s_users > 0 || !s_enabledByUs) return;
             s_enabledByUs = false;
-            try { RuntimeClient.DisableJitDump(); }
-            // At process exit the runtime has closed its diagnostics port: the file is still ours to delete.
-            catch (ServerNotAvailableException) { }
-            // Still on: the runtime goes on writing the file, and the next recording needs it.
-            catch (Exception) { return; }
-            try { File.Delete(JitDumpPath); }
-            catch (Exception) { }
+            TurnOffAndDelete();
         }
+    }
+
+    /// <summary>
+    /// Turns the jitdump off and deletes it. Only where dotnet-pprof turned it on, or may have: never what the app set.
+    /// While the runtime may still be writing, the file stays: a deleted one would go on growing unseen, and the next
+    /// recording turns it off.
+    /// </summary>
+    private static void TurnOffAndDelete()
+    {
+        try { RuntimeClient.DisableJitDump(); }
+        // The runtime is there and has not answered: not known whether it is off.
+        catch (RuntimeAnswerLostException e) when (e.TimedOut) { return; }
+        // At process exit the runtime has closed its diagnostics port, or closes it now: the file is still ours to delete.
+        catch (ServerNotAvailableException) { }
+        // Still on: the runtime goes on writing the file, and the next recording needs it.
+        catch (Exception) { return; }
+        try { File.Delete(JitDumpPath); }
+        catch (Exception) { }
     }
 }
