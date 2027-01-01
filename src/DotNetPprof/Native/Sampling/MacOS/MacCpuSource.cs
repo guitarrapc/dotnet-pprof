@@ -35,6 +35,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private sealed class ThreadState
     {
         public ulong? Cpu;            // at its last record in the window
+        public long First = long.MaxValue; // the time of its first record
         public ulong[] Stacks = [];   // of the samples that share Time, one after another
         public readonly int[] Ends = new int[GroupSamples];
         public readonly int[] Epochs = new int[GroupSamples];
@@ -55,6 +56,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     // The CPU time of each thread as the window opened, and the newest thread of then (see CpuAtOpen). Written before _from.
     private Dictionary<ulong, ulong> _atOpen = [];
     private ulong _newestAtOpen;
+    private long _listedAt; // that list was complete then: a moment after _from, or later if the thread that opened the window lost its core
     private ulong[] _pairs = new ulong[2 * 256];
     private readonly ProfilerThreadWatch _ownThreads = ProfilerThreads.Watch();
     private readonly HashSet<int> _profiler = []; // the profiler's threads, also the ones that have ended: their last records come later
@@ -74,8 +76,9 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private bool _stopped;
 
     /// <summary>For the tests of <see cref="Take"/>: a window without a sampler, and what it has so far.</summary>
-    internal SampleSet Window(long from, long to, ulong newest = 0, params (ulong Tid, ulong Cpu)[] atOpen)
+    internal SampleSet Window(long from, long to, ulong newest = 0, long? listedAt = null, params (ulong Tid, ulong Cpu)[] atOpen)
     {
+        _listedAt = listedAt ?? from;
         (_atOpen, _newestAtOpen) = (atOpen.ToDictionary(t => t.Tid, t => t.Cpu), newest);
         (_from, _to) = (from, to);
         return _set;
@@ -83,6 +86,8 @@ internal sealed unsafe class MacCpuSource : ISampleSource
 
     /// <summary>For tests: the loop looks at the threads for the first time so long after the start.</summary>
     internal uint FirstLookDelayNanos;
+    /// <summary>For tests: every record as it is taken (flags, thread, time, CPU time).</summary>
+    internal Action<uint, ulong, long, ulong>? RecordHook;
 
     /// <summary>Statistics for the comment, tests and measurements.</summary>
     internal SamplerStatistics Statistics { get; private set; }
@@ -107,7 +112,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         {
             throw new ProfilerUnavailableException($"the OS CPU sampler needs lib{SamplerLibrary}.dylib next to the app, and it could not be loaded: {e.Message}", e);
         }
-        _native = dpp_sampler_start((uint)_periodNanos, FirstLookDelayNanos);
+        _native = FirstLookDelayNanos == 0 ? dpp_sampler_start((uint)_periodNanos) : dpp_sampler_start_delayed((uint)_periodNanos, FirstLookDelayNanos);
         if (_native == 0) throw new ProfilerUnavailableException("the OS CPU sampler could not start: no memory or no thread for it.");
         using var ready = new ManualResetEventSlim();
         var reader = new Thread(() =>
@@ -151,6 +156,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         _samplerCpu = (long)dpp_sampler_cpu(_native);
         _lostBefore = dpp_sampler_lost(_native);
         ListThreads();
+        _listedAt = Stopwatch.GetTimestamp();
         Volatile.Write(ref _from, start);
         return start;
     }
@@ -181,14 +187,22 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         (_atOpen, _newestAtOpen) = (threads, count == 0 ? ulong.MaxValue : newest);
     }
 
-    // What a thread that has its first record in the window now, with this CPU time, had used when the window opened.
-    private ulong CpuAtOpen(ulong tid, long time, ulong cpu) =>
-        _atOpen.TryGetValue(tid, out var before) ? before
-        // The kernel counts the ids up and gives none twice, so a thread that began in the window has a higher one than those of
-        // the list. So has one that began after all of those and ended right before the list, but it has used more than the
-        // window gives it so far. Of a thread that was there before, nobody knows what is the window's: nothing until now.
-        // That time is in the total, and has no sample.
-        : tid > _newestAtOpen && cpu <= (ulong)(time - _from + SameNanos) ? 0 : cpu;
+    /// <summary>
+    /// What a thread that has no record in the window yet had used when the window opened, or null where nobody knows. Then
+    /// what it has now is not counted for it: it is in the total, and has no sample.
+    /// </summary>
+    /// <param name="tid">The thread.</param>
+    /// <param name="first">The time of its first record.</param>
+    /// <param name="alive">It was there at this time or later.</param>
+    private ulong? CpuAtOpen(ulong tid, long first, long alive)
+    {
+        if (_atOpen.TryGetValue(tid, out var before)) return before;
+        // It was there after the list was taken and is not in it. So it began after the list, which is in the window. One that was
+        // last seen before that can also have begun before the window, and ended before the list: this thread can lose its
+        // core between the two. (The kernel counts the ids up and gives none twice. An id that is not above those of the
+        // list is of a thread whose time could not be read, or there is no list.)
+        return alive >= _listedAt && first >= _from && tid > _newestAtOpen ? 0 : null;
+    }
 
     public long CloseWindow(long end)
     {
@@ -242,6 +256,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     /// </summary>
     internal void Take(uint flags, ulong tid, long time, ulong cpu, ReadOnlySpan<ulong> data)
     {
+        RecordHook?.Invoke(flags, tid, time, cpu);
         ref var state = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_threads, tid, out _);
         var thread = state ??= new ThreadState();
         if ((flags & Name) != 0)
@@ -256,25 +271,30 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             Finish(tid, thread);
             return;
         }
-        if (time < Volatile.Read(ref _from) || time > Volatile.Read(ref _to)) Share(thread, id);
-        else
+        thread.First = Math.Min(thread.First, time);
+        if (time < Volatile.Read(ref _from) || time > Volatile.Read(ref _to))
         {
-            var before = thread.Cpu ?? CpuAtOpen(tid, time, cpu);
-            // Less than before: the loop looked just before the window's own look, and its record says so only now.
-            thread.Cpu = Math.Max(before, cpu);
-            var delta = (long)(thread.Cpu.Value - before);
-            if (_profiler.Contains(id)) _own += delta;
-            else
-            {
-                _seen += delta;
-                if ((flags & Running) == 0)
-                {
-                    thread.Time += delta;
-                    Share(thread, id);
-                }
-                else Add(thread, id, flags, time, delta, data);
-            }
+            Share(thread, id);
+            return;
         }
+        var alive = (flags & Running) != 0 || data.Length == 0 ? time : (long)data[0]; // a sample is of a thread that stood still then
+        var before = thread.Cpu ?? CpuAtOpen(tid, thread.First, alive);
+        if (before is null && alive < _listedAt) return; // a later record can tell that it began in the window
+        // Less than before: the loop looked just before the window's own look, and its record says so only now.
+        thread.Cpu = Math.Max(before ?? cpu, cpu);
+        var delta = (long)(thread.Cpu.Value - (before ?? cpu));
+        if (_profiler.Contains(id))
+        {
+            _own += delta;
+            return;
+        }
+        _seen += delta;
+        if ((flags & Running) == 0)
+        {
+            thread.Time += delta;
+            Share(thread, id);
+        }
+        else Add(thread, id, flags, time, delta, data);
     }
 
     private void Add(ThreadState thread, int id, uint flags, long time, long delta, ReadOnlySpan<ulong> data)

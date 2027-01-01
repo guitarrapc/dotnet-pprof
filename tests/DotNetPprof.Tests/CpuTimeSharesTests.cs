@@ -197,6 +197,29 @@ public class CpuTimeSharesTests
     }
 
     [Fact]
+    public void TimeThatWaitsForSamplesIsNotTheNextThreadsWithTheSameId()
+    {
+        // The first thread used 20 ms without a sample and ended. The second one has 15 ms, and samples for all of it.
+        var shares = Shares([0, 20, null, 15], Samples(45, 15));
+        Assert.Equal((15.0, 20.0), (shares.Nanos.Sum(), shares.Unsampled));
+        // With samples right before, the first one's time goes back to them as far as it can, and nothing to the second.
+        shares = Shares([0, 20, 30, null, 15], [.. Samples(0, 20), .. Samples(65, 15)]);
+        Assert.Equal(15, shares.Nanos[20..].Sum(), 6);
+        Assert.Equal(30, shares.Nanos[..20].Sum() + shares.Unsampled, 6);
+        // What the second one used without a sample does not go back to the samples of the first.
+        shares = Shares([0, 20, null, 15], Samples(0, 20));
+        Assert.Equal((20.0, 15.0), (shares.Nanos.Sum(), shares.Unsampled));
+    }
+
+    [Fact]
+    public void AReadingThatFailedIsSpreadByTheTimeBetweenTheReadings()
+    {
+        // One core of two all the time, and the readings get further apart.
+        var log = ThreadCpuLog.Of((0, [(1, 0)]), (20, [(1, 20)]), (40, [(1, 40)]), (60, [(1, ThreadCpuLog.Unread)]), (260, [(1, 260)]));
+        Assert.DoesNotContain(true, CpuTimeShares.ShortOfCores(log.Ticks, log.Threads.Values, [(log.Threads[1], Samples(0, 260))], 2, nanosPerTick: 1));
+    }
+
+    [Fact]
     public void AThreadWithMoreTimeThanSinceItsIdWasFreeIsNotNew()
     {
         const long Ms = 1_000_000;

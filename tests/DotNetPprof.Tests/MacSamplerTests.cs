@@ -15,14 +15,14 @@ public class MacCpuSourceTests
     private readonly MacCpuSource _source = new(1_000_000);
     private readonly SampleSet _set;
 
-    public MacCpuSourceTests() => _set = _source.Window(10, 1000, newest: 7, (7, 0));
+    public MacCpuSourceTests() => _set = _source.Window(10, 1000, newest: 7, null, (7, 0));
 
     private long Value(params ulong[] stack) => _set.Stacks.Where(s => s.Stack.AsSpan().SequenceEqual(stack)).Sum(s => s.Value);
 
     [Fact]
     public void The_samples_between_two_waits_share_the_CPU_time_equally()
     {
-        _source.Window(10, 1000, newest: 7, (7, 50_000));
+        _source.Window(10, 1000, newest: 7, null, (7, 50_000));
         _source.Take(Waits, 7, 1, 40_000, []);             // before the window
         _source.Take(Sample, 7, 20, 150_000, [1, 2]);
         _source.Take(Sample, 7, 30, 350_000, [3, 2]);
@@ -47,7 +47,7 @@ public class MacCpuSourceTests
     [Fact]
     public void Records_outside_the_window_count_nothing()
     {
-        _source.Window(10, 1000, newest: 7, (7, 100));
+        _source.Window(10, 1000, newest: 7, null, (7, 100));
         _source.Take(Sample, 7, 5, 90, [1]);
         _source.Take(Sample, 7, 20, 300, [2]);
         _source.Take(Sample, 7, 1001, 900, [3]);
@@ -58,7 +58,7 @@ public class MacCpuSourceTests
     [Fact]
     public void A_thread_that_is_first_seen_in_the_window_has_only_the_time_since_it_opened()
     {
-        _source.Window(10, 1_000_000_000, newest: 9, (7, 5_000_000_000), (8, 5_000_000_000));
+        _source.Window(10, 1_000_000_000, newest: 9, null, (7, 5_000_000_000), (8, 5_000_000_000));
         _source.Take(Sample, 7, 20, 5_000_300_000, [1]);
         // The loop took it just before the window's own look, and wrote it as in the window: nothing, and the next one is right.
         _source.Take(Sample, 8, 20, 4_999_900_000, [2]);
@@ -72,18 +72,60 @@ public class MacCpuSourceTests
         Assert.Equal((300_000, 200_000, 100_000, 400_000), (Value(1), Value(2) + Value(3), Value(4), Value(5)));
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void A_thread_that_ended_right_before_the_window_opened_has_no_time(bool sampledBefore)
+    [Fact]
+    public void A_thread_that_ended_right_before_the_window_opened_has_no_time()
     {
         // It was the newest one, so its id is higher than every one of the list, which no longer has it.
         _source.Window(10_000, 1_000_000_000, newest: 9);
-        if (sampledBefore) _source.Take(Waits, 10, 5, 500_000_000, []);
-        // The loop looked at it before it ended, and wrote the record only after the window had opened.
-        else _source.Take(Sample, 10, 20_000, 500_000_000, [1]);
+        _source.Take(Waits, 10, 5, 500_000_000, []);
         _source.Take(MacCpuSource.Ended, 10, 30_000_000, 500_000_000, []);
         Assert.Equal(0, _set.Stacks.Sum(s => s.Value));
+    }
+
+    // The window opens at 10 ms, and its list of the threads is there only at 14 ms.
+    private void LateList() => _source.Window(10_000_000, 100_000_000, newest: 9, listedAt: 14_000_000);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_thread_that_ended_before_the_list_was_there_has_no_time_from_before(bool seenBefore)
+    {
+        LateList();
+        if (seenBefore) _source.Take(Waits, 10, 5_000_000, 1_000_000, []);
+        _source.Take(Sample, 10, 13_000_000, 2_000_000, [1]);
+        _source.Take(MacCpuSource.Ended, 10, 20_000_000, 2_000_000, []);
+        Assert.InRange(_set.Stacks.Sum(s => s.Value), 0, 1_000_000); // 1 ms of it is of the window, at the most
+    }
+
+    [Fact]
+    public void A_thread_that_was_seen_before_the_window_is_not_new()
+    {
+        _source.Window(10_000_000, 100_000_000, newest: 9);
+        _source.Take(Waits, 10, 5_000_000, 1_000_000, []);
+        _source.Take(Sample, 10, 13_000_000, 2_000_000, [1]);
+        _source.Take(MacCpuSource.Ended, 10, 14_000_000, 2_000_000, []);
+        Assert.InRange(_set.Stacks.Sum(s => s.Value), 0, 1_000_000);
+    }
+
+    [Fact]
+    public void A_record_that_was_written_late_does_not_make_a_thread_new()
+    {
+        // The loop looked at the thread at 9 ms, and lost its core before it wrote the record.
+        LateList();
+        _source.Take(Waits, 10, 15_000_000, 8_000_000, [9_000_000]);
+        _source.Take(MacCpuSource.Ended, 10, 20_000_000, 8_000_000, []);
+        Assert.Equal(0, _set.Stacks.Sum(s => s.Value));
+    }
+
+    [Fact]
+    public void A_thread_that_began_while_the_list_was_taken_has_all_its_time()
+    {
+        LateList();
+        _source.Take(Sample, 10, 13_000_000, 500_000, [1]);
+        _source.Take(Sample, 10, 16_000_000, 3_000_000, [2]);
+        _source.Take(Waits, 10, 17_000_000, 3_500_000, [16_500_000]);
+        _source.Take(MacCpuSource.Ended, 10, 20_000_000, 3_500_000, []);
+        Assert.Equal(3_500_000, _set.Stacks.Sum(s => s.Value));
     }
 
     [Fact]
@@ -169,54 +211,70 @@ public partial class MacSamplerTests
     private static void Burn(int milliseconds) { for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < milliseconds;) { } }
 
     [Theory]
-    [InlineData(30)]
-    [InlineData(0)]
-    public void What_a_thread_used_before_the_window_is_not_in_the_profile(int firstLook)
+    [InlineData(true)]
+    [InlineData(false)]
+    public void What_a_thread_used_before_the_window_is_not_in_the_profile(bool lateLook)
     {
         SkipElsewhere();
         // It has far more CPU time behind it than the window is long.
         while (ThreadCpuNanos() < 1_000_000_000) { }
         var id = ProfilerThreads.CurrentId();
-        for (var i = 0; i < 10; i++)
+        var inOrder = 0;
+        for (var i = 0; i < 40 && inOrder < 10; i++)
         {
-            // The loop sees the threads for the first time 30 ms after its start, when the window is open, or right away and before it.
-            using var source = new MacCpuSource(1_000_000) { FirstLookDelayNanos = (uint)firstLook * 1_000_000 };
+            // The loop sees this thread for the first time when the window is open, or before it. A busy machine can turn that
+            // around, so the thread's first record says which it was, and only the rounds in the order that is meant count.
+            var first = long.MaxValue;
+            using var source = new MacCpuSource(1_000_000)
+            {
+                FirstLookDelayNanos = lateLook ? 30_000_000u : 0,
+                RecordHook = (_, tid, time, _) => { if (unchecked((int)tid) == id) first = Math.Min(first, time); },
+            };
             source.Start();
-            if (firstLook == 0) Burn(20);
+            if (!lateLook) Burn(20);
             var used = ThreadCpuNanos();
-            source.OpenWindow(Stopwatch.GetTimestamp());
+            var start = source.OpenWindow(Stopwatch.GetTimestamp());
             Burn(100);
             source.CloseWindow(Stopwatch.GetTimestamp());
             used = ThreadCpuNanos() - used;
             var mine = source.Stop().Stacks.Where(s => s.Tid == id).ToArray();
             Assert.Contains(mine, s => !s.Stack.Contains(SampleSet.WithoutSampleFrame));
             Assert.InRange(mine.Sum(s => s.Value) / 1e6, used / 1e6 * 0.5, used / 1e6 + 1);
+            if (first > start == lateLook) inOrder++;
         }
+        Assert.Equal(10, inOrder);
     }
 
     [Fact]
     public void A_thread_that_ended_right_before_the_window_is_not_in_the_profile()
     {
         SkipElsewhere();
-        for (var i = 0; i < 10; i++)
+        var inOrder = 0;
+        for (var i = 0; i < 40 && inOrder < 10; i++)
         {
-            using var source = new MacCpuSource(1_000_000);
+            var (id, ended) = (0, (Time: 0L, Cpu: 0UL));
+            using var source = new MacCpuSource(1_000_000)
+            {
+                RecordHook = (flags, tid, time, cpu) => { if (unchecked((int)tid) == Volatile.Read(ref id) && (flags & MacCpuSource.Ended) != 0) ended = (time, cpu); },
+            };
             source.Start();
-            var id = 0;
             var thread = new Thread(() =>
             {
-                id = ProfilerThreads.CurrentId();
+                Volatile.Write(ref id, ProfilerThreads.CurrentId());
                 Burn(100);
             });
             thread.Start();
             thread.Join();
-            source.OpenWindow(Stopwatch.GetTimestamp());
+            var start = source.OpenWindow(Stopwatch.GetTimestamp());
             Burn(100); // the loop finds out that the thread is gone
             source.CloseWindow(Stopwatch.GetTimestamp());
             var set = source.Stop();
             Assert.Equal(0, set.Stacks.Where(s => s.Tid == id).Sum(s => s.Value));
             Assert.True(set.Samples > 0);
+            // The loop had seen the thread at work, and said only in the window that it is gone.
+            if (ended.Time > start && ended.Cpu > 10_000_000) inOrder++;
         }
+        Assert.Equal(10, inOrder);
     }
 
     [Fact]

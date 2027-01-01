@@ -31,7 +31,9 @@
 #define AWAKE_NANOS 20000000 // a thread that is looked at seldom and has worked for so long is looked at in every tick again
 
 enum {
-    FLAG_RUNNING = 1,   // a sample. Without it (and the two below): the thread waits, and used this CPU time before
+    // A sample. Without it (and FLAG_NAME and FLAG_ENDED): the thread waits, and used this CPU time before. Such a record has
+    // one word of data: a time before the loop looked at the thread. At that time or later it was there.
+    FLAG_RUNNING = 1,
     FLAG_TRUNCATED = 2, // the callers are missing from the last frame on
     FLAG_LINK = 4,      // the last address is the link register (arm64)
     FLAG_NAME = 8,      // not a stack: the name of the thread, 64 bytes
@@ -183,6 +185,7 @@ static void name_thread(sampler_t *s, known_t *k, const dpp_thread_extended_info
 
 static void list_threads(sampler_t *s, dpp_port self, int first) {
     dpp_port *ports; uint32_t count;
+    uint64_t began = now_ns();
     if (task_threads(mach_task_self_, &ports, &count) != 0) return;
     if (count > s->stats.most_threads) s->stats.most_threads = count;
     uint32_t was = s->count, hint = 0;
@@ -207,7 +210,7 @@ static void list_threads(sampler_t *s, dpp_port self, int first) {
         dpp_thread_extended_info info; uint64_t cpu;
         if (first && look(ports[i], &info, &cpu)) { // one that begins later counts from 0
             fresh->cpu = cpu;
-            emit(s, 0, id.thread_id, now_ns(), cpu, 0, 0);
+            emit(s, 0, id.thread_id, now_ns(), cpu, &began, 1);
         }
     }
     vm_deallocate(mach_task_self_, (uintptr_t)ports, count * sizeof(dpp_port));
@@ -245,7 +248,8 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     else if (k->seldom && to_ns(tick - k->awake) > AWAKE_NANOS) k->seldom = 0;
     name_thread(s, k, &info);
     if (!running) {
-        if (emit(s, 0, k->tid, now_ns(), before, 0, 0)) k->cpu = before;
+        uint64_t looked = to_ns(tick);
+        if (emit(s, 0, k->tid, now_ns(), before, &looked, 1)) k->cpu = before;
         return;
     }
     uint32_t flags = FLAG_RUNNING; uint64_t cpu = before;
@@ -310,6 +314,7 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
 }
 
 EXPORT uint64_t dpp_sampler_cpu(sampler_t *s);
+EXPORT sampler_t *dpp_sampler_start_delayed(uint32_t period_ns, uint32_t delay_ns);
 
 static void real_time(dpp_port self, uint64_t period_ns) {
     // Real time, as audio threads have it: the thread runs when its time comes, also when every core is busy.
@@ -402,11 +407,12 @@ static void *run(void *argument) {
         due = 0;
         if (next > mach_absolute_time()) { due = next; atomic_store(&s->idle_until, next); mach_wait_until(next); }
     }
+    uint64_t ending = now_ns();
     for (uint32_t i = 0; i < s->count; i++) { // the last CPU times
         known_t *k = &s->known[i];
         if (look(k->port, &info, &cpu)) {
             name_thread(s, k, &info);
-            if (cpu != k->cpu) emit(s, 0, k->tid, now_ns(), cpu, 0, 0);
+            if (cpu != k->cpu) emit(s, 0, k->tid, now_ns(), cpu, &ending, 1);
         }
         mach_port_deallocate(mach_task_self_, k->port);
     }
@@ -419,8 +425,10 @@ static void *run(void *argument) {
 // What the managed side has to agree on: the size of the statistics.
 EXPORT uint32_t dpp_sampler_size(void) { return sizeof(stats_t); }
 
-// delay_ns: the loop looks at the threads for the first time only then, as on a machine that lets it wait for a core (tests).
-EXPORT sampler_t *dpp_sampler_start(uint32_t period_ns, uint32_t delay_ns) {
+EXPORT sampler_t *dpp_sampler_start(uint32_t period_ns) { return dpp_sampler_start_delayed(period_ns, 0); }
+
+// For tests: the loop looks at the threads for the first time only after the delay, as on a machine that lets it wait for a core.
+EXPORT sampler_t *dpp_sampler_start_delayed(uint32_t period_ns, uint32_t delay_ns) {
     mach_timebase_info(&s_timebase);
     sampler_t *s = calloc(1, sizeof *s);
     if (s == 0) return 0;

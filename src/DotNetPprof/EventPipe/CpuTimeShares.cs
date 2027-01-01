@@ -127,6 +127,9 @@ internal static class CpuTimeShares
                 // Gone since the reading before: what it used at its end was read by nobody.
                 Keep(samples, nanos, first, next, ref uncorrected);
                 first = next;
+                // Nor is what waits for samples the next one's, which has nothing to do with this one.
+                Flush(nanos);
+                (givenFirst, givenEnd, givenAt) = (0, 0, long.MinValue);
                 absent = told; // the next thread with this id began after that one
                 unknown = false;
             }
@@ -148,7 +151,7 @@ internal static class CpuTimeShares
     {
         var count = readings.Count;
         double[] process = new double[count], used = new double[count], managed = new double[count];
-        foreach (var cpu in all) Used(cpu, count, (r, nanos) => process[r] += nanos);
+        foreach (var cpu in all) Used(cpu, readings, (r, nanos) => process[r] += nanos);
         foreach (var (cpu, samples) in sampled)
         {
             if (cpu is null || samples.Length == 0) continue;
@@ -164,7 +167,7 @@ internal static class CpuTimeShares
                 }
                 if (!only) sums[r] = 0;
             }
-            Used(cpu, count, (r, nanos) => { if (sums[r] > 0) (used[r], managed[r]) = (used[r] + nanos, managed[r] + sums[r]); });
+            Used(cpu, readings, (r, nanos) => { if (sums[r] > 0) (used[r], managed[r]) = (used[r] + nanos, managed[r] + sums[r]); });
         }
         var result = new bool[count];
         for (var r = 1; r < count; r++)
@@ -185,13 +188,13 @@ internal static class CpuTimeShares
     private const double Waited = 0.5;    // of its samples' time: a thread that ran less waited for a core most of the time
 
     // What a thread used between each reading and the one before, where both have it. Where the time could not be read, what the
-    // next reading tells is spread over the gap.
-    private static void Used(ThreadCpu cpu, int readings, Action<int, double> add)
+    // next reading tells is spread over the gap, by the time between the readings in it.
+    private static void Used(ThreadCpu cpu, IReadOnlyList<long> readings, Action<int, double> add)
     {
         var v = 0;
         var told = 0;
         long? now = null, before;
-        for (var r = 0; r < readings; r++)
+        for (var r = 0; r < readings.Count; r++)
         {
             before = now;
             if (v < cpu.Values.Count && cpu.Values[v].Reading == r)
@@ -201,7 +204,7 @@ internal static class CpuTimeShares
                 now = n == ThreadCpuLog.Gone ? null : n;
             }
             if (now is { } c1 && before is { } c0 && c1 > c0)
-                for (var i = told + 1; i <= r; i++) add(i, (double)(c1 - c0) / (r - told));
+                for (var i = told + 1; i <= r; i++) add(i, (double)(c1 - c0) * (readings[i] - readings[i - 1]) / (readings[r] - readings[told]));
             told = r;
         }
     }

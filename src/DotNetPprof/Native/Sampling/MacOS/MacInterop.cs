@@ -9,7 +9,9 @@ internal static unsafe partial class MacInterop
     private const string LibSystem = "libSystem";
 
     [LibraryImport(SamplerLibrary)] public static partial uint dpp_sampler_size();
-    [LibraryImport(SamplerLibrary)] public static partial nint dpp_sampler_start(uint periodNanos, uint delayNanos);
+    [LibraryImport(SamplerLibrary)] public static partial nint dpp_sampler_start(uint periodNanos);
+    /// <summary>For tests: the loop looks at the threads for the first time only after the delay.</summary>
+    [LibraryImport(SamplerLibrary)] public static partial nint dpp_sampler_start_delayed(uint periodNanos, uint delayNanos);
     [LibraryImport(SamplerLibrary)] public static partial ulong dpp_sampler_cpu(nint sampler);
     [LibraryImport(SamplerLibrary)] public static partial ulong dpp_sampler_lost(nint sampler);
     [LibraryImport(SamplerLibrary)] public static partial uint dpp_sampler_threads(ulong* pairs, uint capacity);
