@@ -92,8 +92,7 @@ internal static class RuntimeClient
         var sent = false;
         try
         {
-            socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified); // fails without a free file descriptor
-            socket.Connect(new UnixDomainSocketEndPoint(path));
+            socket = Open(path);
             var stream = new NetworkStream(socket, ownsSocket: true);
             socket.ReceiveTimeout = AnswerTimeoutMs; // set while the other end is surely open; each read lowers it
             stream.Write(message);
@@ -120,16 +119,47 @@ internal static class RuntimeClient
         catch (Exception e)
         {
             socket?.Dispose();
+            if (e is ServerNotAvailableException) throw; // from Open: says itself what is known
             if (e is SocketException or IOException)
             {
                 var message2 = $"The diagnostics port {path} did not answer: {e.Message}";
                 // The runtime may have the command, and may carry it out: the caller must not take it for undone.
-                var timedOut = e is TimeoutIOException || (e as SocketException ?? e.InnerException as SocketException)?.SocketErrorCode == SocketError.TimedOut;
-                throw sent ? new RuntimeAnswerLostException(message2, e, timedOut) : new ServerNotAvailableException(message2, e);
+                throw sent ? new RuntimeAnswerLostException(message2, e) : new ServerNotAvailableException(message2, e);
             }
             throw;
         }
     }
+
+    /// <summary>
+    /// Connects to the diagnostics port at <paramref name="path"/>. Nothing has been sent when this fails.
+    /// </summary>
+    /// <exception cref="RuntimePortGoneException">Nothing listens there any more: the runtime has closed its port.</exception>
+    /// <exception cref="ServerNotAvailableException">Any other failure (no free file descriptor, ...): the port may well be there.</exception>
+    internal static Socket Open(string path)
+    {
+        Socket? socket = null;
+        try
+        {
+            OpenHook?.Invoke();
+            socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified); // fails without a free file descriptor
+            socket.Connect(new UnixDomainSocketEndPoint(path));
+            return socket;
+        }
+        catch (Exception e) when (e is SocketException or IOException)
+        {
+            var connecting = socket is not null;
+            socket?.Dispose();
+            var text = $"The diagnostics port {path} did not answer: {e.Message}";
+            // A socket file without a listener refuses; a removed one is not found. Both only once the runtime closed it.
+            if (connecting && e is SocketException { SocketErrorCode: var code } &&
+                (code == SocketError.ConnectionRefused || !File.Exists(path)))
+                throw new RuntimePortGoneException(text, e);
+            throw new ServerNotAvailableException(text, e);
+        }
+    }
+
+    /// <summary>Tests only: called before the connection is made; what it throws stands for a failure before anything is sent.</summary>
+    internal static Action? OpenHook;
 
     /// <summary>Fills <paramref name="buffer"/> by <paramref name="deadline"/> (a Stopwatch timestamp), however many reads that takes.</summary>
     internal static void ReadBy(Socket socket, Stream stream, Span<byte> buffer, long deadline)
@@ -177,7 +207,7 @@ internal static class RuntimeClient
         {
             throw new ServerNotAvailableException($"The diagnostics port is not found in {directory}: {e.Message}", e);
         }
-        throw new ServerNotAvailableException($"The diagnostics port is not found in {directory}.");
+        throw new RuntimePortGoneException($"The diagnostics port is not found in {directory}.", null);
     }
 
     /// <summary>The temp directory that the runtime saw at its start; the app may have changed TMPDIR since.</summary>
@@ -201,14 +231,13 @@ internal static class RuntimeClient
 /// A command was sent to the runtime and its answer did not come (in time): whether the runtime carried it out is not
 /// known. Unlike a port that could not be reached, where nothing happened.
 /// </summary>
-internal sealed class RuntimeAnswerLostException(string message, Exception inner, bool timedOut) : ServerNotAvailableException(message, inner)
-{
-    /// <summary>
-    /// The runtime kept the connection and did not answer in time: it may still carry the command out. False when the
-    /// connection ended without an answer, as it does while the process exits.
-    /// </summary>
-    public bool TimedOut => timedOut;
-}
+internal sealed class RuntimeAnswerLostException(string message, Exception inner) : ServerNotAvailableException(message, inner);
+
+/// <summary>
+/// The runtime's diagnostics port is not there (any more): no socket of ours, or one that nothing listens on. The
+/// runtime closes its port when the process ends. Unlike a connection that failed for a reason on our side.
+/// </summary>
+internal sealed class RuntimePortGoneException(string message, Exception? inner) : ServerNotAvailableException(message, inner);
 
 internal sealed class TimeoutIOException() : IOException("no whole answer in time");
 

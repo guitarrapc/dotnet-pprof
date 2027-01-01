@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using DotNetPprof.EventPipe;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Symbols;
 
@@ -91,29 +93,77 @@ public sealed partial class SecurityTests : IDisposable
     public void An_answer_that_trickles_in_ends_at_the_deadline()
     {
         if (!Unix) { Assert.Skip("the diagnostics socket is a Unix socket here"); return; }
-        var path = Path.Combine(_dir, "s");
-        using var listener = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
-        listener.Bind(new System.Net.Sockets.UnixDomainSocketEndPoint(path));
-        listener.Listen(1);
+        var (listener, path) = Listen();
+        using var _ = listener;
         using var stop = new CancellationTokenSource();
+        var sent = 0;
         var server = Task.Run(() =>
         {
             using var peer = listener.Accept();
             // One byte every 50 ms: each read is in time, the answer as a whole never is.
-            try { while (!stop.IsCancellationRequested) { peer.Send([1]); Thread.Sleep(50); } }
-            catch (System.Net.Sockets.SocketException) { }
+            try { while (!stop.IsCancellationRequested) { peer.Send([1]); Interlocked.Increment(ref sent); Thread.Sleep(50); } }
+            catch (SocketException) { }
         });
-        using var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
-        socket.Connect(new System.Net.Sockets.UnixDomainSocketEndPoint(path));
-        using var stream = new System.Net.Sockets.NetworkStream(socket);
+        using var socket = RuntimeClient.Open(path);
+        using var stream = new NetworkStream(socket);
+        // The limit starts only once the answer has begun to come: what ends the read below is not a peer that is silent.
+        Assert.Equal(1, stream.Read(new byte[1]));
 
+        var buffer = new byte[1000];
         var sw = Stopwatch.StartNew();
-        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2; // 500 ms
-        Assert.ThrowsAny<IOException>(() => DotNetPprof.EventPipe.RuntimeClient.ReadBy(socket, stream, new byte[1000], deadline));
-        Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(3));
+        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency; // 1 s
+        // Either the time is up between two reads, or the last read runs into it.
+        Assert.ThrowsAny<IOException>(() => RuntimeClient.ReadBy(socket, stream, buffer, deadline));
+        var elapsed = sw.Elapsed;
         stop.Cancel();
+        // Several reads were in time (a byte each), and the time went on all the same.
+        var received = buffer.Count(b => b == 1);
+        Assert.True(received >= 3, $"{received} bytes received of {sent} sent in {elapsed}");
+        Assert.InRange(elapsed, TimeSpan.FromMilliseconds(900), TimeSpan.FromSeconds(4));
         socket.Dispose();
-        server.Wait(TimeSpan.FromSeconds(5));
+        Assert.True(server.Wait(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void A_peer_that_sends_nothing_is_given_up_at_the_deadline()
+    {
+        if (!Unix) { Assert.Skip("the diagnostics socket is a Unix socket here"); return; }
+        var (listener, path) = Listen();
+        using var _ = listener;
+        using var socket = RuntimeClient.Open(path);
+        using var stream = new NetworkStream(socket);
+        var sw = Stopwatch.StartNew();
+        var e = Assert.ThrowsAny<IOException>(() =>
+            RuntimeClient.ReadBy(socket, stream, new byte[20], Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2));
+        Assert.Equal(SocketError.TimedOut, (e.InnerException as SocketException)?.SocketErrorCode);
+        Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(3));
+    }
+
+    // ---- A port that is gone is told apart from a connection that failed on our side ----
+
+    [Fact]
+    public void A_port_without_a_listener_or_without_its_file_is_gone()
+    {
+        if (!Unix) { Assert.Skip("the diagnostics socket is a Unix socket here"); return; }
+        var (listener, path) = Listen();
+        using (RuntimeClient.Open(path)) { } // there: connects
+        // A socket file that nothing listens on, as of a runtime that ended without removing it. (.NET removes the
+        // file of a listener that it closes, by its first name: so the file gets another name before.)
+        var stale = path + "-stale";
+        File.Move(path, stale);
+        listener.Dispose();
+        Assert.True(File.Exists(stale));
+        Assert.Throws<RuntimePortGoneException>(() => RuntimeClient.Open(stale));
+        Assert.Throws<RuntimePortGoneException>(() => RuntimeClient.Open(path)); // no file
+    }
+
+    private (Socket Listener, string Path) Listen()
+    {
+        var path = Path.Combine(_dir, "s" + Guid.NewGuid().ToString("N")[..8]);
+        var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        listener.Bind(new UnixDomainSocketEndPoint(path));
+        listener.Listen(1);
+        return (listener, path);
     }
 
     // ---- Planted files are not trusted (needs a second user: root only) ----
