@@ -12,6 +12,7 @@ internal static unsafe partial class MacInterop
     [LibraryImport(SamplerLibrary)] public static partial nint dpp_sampler_start(uint periodNanos);
     [LibraryImport(SamplerLibrary)] public static partial ulong dpp_sampler_cpu(nint sampler);
     [LibraryImport(SamplerLibrary)] public static partial ulong dpp_sampler_lost(nint sampler);
+    [LibraryImport(SamplerLibrary)] public static partial uint dpp_sampler_threads(ulong* pairs, uint capacity);
     [LibraryImport(SamplerLibrary)] public static partial uint dpp_sampler_read(nint sampler, ulong* buffer, uint bytes);
     [LibraryImport(SamplerLibrary)] public static partial void dpp_sampler_stop(nint sampler, SamplerStatistics* statistics);
     [LibraryImport(SamplerLibrary)] public static partial void dpp_sampler_free(nint sampler);

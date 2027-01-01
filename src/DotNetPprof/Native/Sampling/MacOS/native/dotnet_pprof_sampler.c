@@ -303,7 +303,8 @@ static void sample(sampler_t *s, known_t *k, uint64_t tick) {
     // CPU time stands still and it is just behind a system call. One that stands still elsewhere lost its core, maybe to
     // this thread, and its stack is where it used its time.) The CPU time stays for the thread's next sample.
     if (cpu - k->cpu <= to_ns(end - tick) || (cpu == before && behind_system_call(s->scratch[0]))) { s->stats.skipped++; return; }
-    if (!emit(s, flags, k->tid, to_ns(start), cpu, s->scratch, frames)) return; // the time goes to the next sample
+    // The time at which it stood still, not the one of the call, which can wait for long: the CPU time is that of then.
+    if (!emit(s, flags, k->tid, to_ns(stopped), cpu, s->scratch, frames)) return; // the time goes to the next sample
     s->stats.samples++;
     k->cpu = cpu;
 }
@@ -447,6 +448,25 @@ EXPORT uint64_t dpp_sampler_cpu(sampler_t *s) {
 
 // The samples that found no room so far. It is asked while the loop goes on: only those in the recording's window count.
 EXPORT uint64_t dpp_sampler_lost(sampler_t *s) { return __atomic_load_n(&s->stats.lost, __ATOMIC_RELAXED); }
+
+// Every thread of the process and its CPU time now: pairs of its id and the time, ~0 for a time that cannot be read (the
+// thread is ending). Returns how many threads there are; with more than there is room for, nothing is written. 0: the
+// kernel gave no list. Any thread may call it.
+EXPORT uint32_t dpp_sampler_threads(uint64_t *pairs, uint32_t capacity) {
+    dpp_port *ports; uint32_t count, written = 0;
+    if (task_threads(mach_task_self_, &ports, &count) != 0) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        dpp_thread_identifier_info id; uint32_t n = DPP_COUNT(id, int32_t);
+        dpp_thread_extended_info info; uint64_t cpu;
+        if (count <= capacity && thread_info(ports[i], DPP_THREAD_IDENTIFIER_INFO, (int32_t *)&id, &n) == 0) {
+            pairs[2 * written] = id.thread_id;
+            pairs[2 * written++ + 1] = look(ports[i], &info, &cpu) ? cpu : ~0ull;
+        }
+        mach_port_deallocate(mach_task_self_, ports[i]);
+    }
+    vm_deallocate(mach_task_self_, (uintptr_t)ports, count * sizeof(dpp_port));
+    return count <= capacity ? written : count;
+}
 
 // Copies whole records. One reader at a time.
 EXPORT uint32_t dpp_sampler_read(sampler_t *s, uint64_t *buffer, uint32_t bytes) {

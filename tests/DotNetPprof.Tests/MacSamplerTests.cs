@@ -22,7 +22,8 @@ public class MacCpuSourceTests
     [Fact]
     public void The_samples_between_two_waits_share_the_CPU_time_equally()
     {
-        _source.Take(Waits, 7, 1, 50_000, []);             // before the window
+        _source.Window(10, 1000, newest: 7, (7, 50_000));
+        _source.Take(Waits, 7, 1, 40_000, []);             // before the window
         _source.Take(Sample, 7, 20, 150_000, [1, 2]);
         _source.Take(Sample, 7, 30, 350_000, [3, 2]);
         _source.Take(Sample, 7, 35, 350_010, [9, 2]);      // it waited for a core and ran no further: not one more
@@ -46,11 +47,39 @@ public class MacCpuSourceTests
     [Fact]
     public void Records_outside_the_window_count_nothing()
     {
-        _source.Take(Sample, 7, 5, 100, [1]);
+        _source.Window(10, 1000, newest: 7, (7, 100));
+        _source.Take(Sample, 7, 5, 90, [1]);
         _source.Take(Sample, 7, 20, 300, [2]);
         _source.Take(Sample, 7, 1001, 900, [3]);
         Assert.Equal(200, _set.Stacks.Sum(s => s.Value));
         Assert.Equal(200, Value(2));
+    }
+
+    [Fact]
+    public void A_thread_that_is_first_seen_in_the_window_has_only_the_time_since_it_opened()
+    {
+        _source.Window(10, 1000, newest: 9, (7, 5_000_000_000), (8, 5_000_000_000));
+        _source.Take(Sample, 7, 20, 5_000_300_000, [1]);
+        // The loop took it just before the window's own look, and wrote it as in the window: nothing, and the next one is right.
+        _source.Take(Sample, 8, 20, 4_999_900_000, [2]);
+        _source.Take(Sample, 8, 30, 5_000_200_000, [3]);
+        // There as the window opened, but its time could not be read: it counts from its first record on.
+        _source.Take(Sample, 9, 20, 3_000_000_000, [4]);
+        _source.Take(Waits, 9, 30, 3_000_100_000, []);
+        // Began in the window: all of its time.
+        _source.Take(Sample, 10, 30, 400_000, [5]);
+        foreach (var tid in new ulong[] { 7, 8, 9, 10 }) _source.Take(MacCpuSource.Ended, tid, 40, 0, []);
+        Assert.Equal((300_000, 200_000, 100_000, 400_000), (Value(1), Value(2) + Value(3), Value(4), Value(5)));
+    }
+
+    [Fact]
+    public void Without_a_list_of_the_threads_no_thread_has_time_from_before_its_first_record()
+    {
+        _source.Window(10, 1000, newest: ulong.MaxValue);
+        _source.Take(Sample, 7, 20, 5_000_000_000, [1]);
+        _source.Take(Sample, 7, 30, 5_000_200_000, [2]);
+        _source.Take(MacCpuSource.Ended, 7, 40, 5_000_200_000, []);
+        Assert.Equal(200_000, _set.Stacks.Sum(s => s.Value));
     }
 
     [Fact]
@@ -148,6 +177,28 @@ public partial class MacSamplerTests
         var results = Enumerable.Range(0, 30).Select(_ => ShortWindow(early)).ToArray();
         var wrong = results.Where(r => r.Profile > r.Window + 3).ToArray();
         Assert.True(wrong.Length == 0, $"{wrong.Length} of {results.Length}: {string.Join(", ", wrong.Select(r => $"{r.Profile:0} ms in {r.Window:0} ms"))}");
+    }
+
+    [Fact]
+    public unsafe void The_list_of_the_threads_has_each_with_its_CPU_time_and_newer_ones_have_higher_ids()
+    {
+        SkipElsewhere();
+        ulong Tid() => (uint)ProfilerThreads.CurrentId();
+        var before = ThreadCpuNanos();
+        var pairs = new ulong[2 * 4096];
+        uint count;
+        fixed (ulong* p = pairs) count = MacInterop.dpp_sampler_threads(p, 4096);
+        var after = ThreadCpuNanos();
+        Assert.InRange(count, 2u, 4096u);
+        var mine = Enumerable.Range(0, (int)count).Single(i => (uint)pairs[2 * i] == Tid());
+        Assert.InRange((long)pairs[2 * mine + 1], before - 100_000, after + 100_000);
+        fixed (ulong* p = pairs) Assert.True(MacInterop.dpp_sampler_threads(p, 1) > 1); // no room: how many there are
+        ulong newest = 0, fresh = 0;
+        for (var i = 0; i < count; i++) newest = Math.Max(newest, (uint)pairs[2 * i]);
+        var thread = new Thread(() => fresh = Tid());
+        thread.Start();
+        thread.Join();
+        Assert.True(fresh > newest, $"{fresh} began after {newest}");
     }
 
     [Fact]

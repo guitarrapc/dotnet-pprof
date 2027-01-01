@@ -24,6 +24,9 @@ internal static class CpuTimeShares
     /// </summary>
     private const double Slack = 0.25;
 
+    /// <summary>A reading takes its time first and then reads thread after thread: so much later at most, in nanoseconds (usually).</summary>
+    private const double Late = 20e6;
+
     /// <param name="Nanos">The CPU nanoseconds of each sample.</param>
     /// <param name="Unsampled">CPU time of the thread in stretches where the runtime took no sample of it.</param>
     /// <param name="Uncorrected">
@@ -82,9 +85,11 @@ internal static class CpuTimeShares
             while (next < samples.Length && (last || samples[next].Ticks <= readings[r])) next++;
             if (now is { } c1)
             {
-                // Seen for the first time after the first reading: the thread began since, and all its time is new.
-                double? used = before is { } c0 ? c1 - c0 : r > 0 ? c1 : null;
-                if (used is null) Keep(samples, nanos, first, next, ref uncorrected); // before the recording had its first reading
+                // Seen for the first time after the first reading: the thread began since, and all its time is new. Unless it has
+                // used more than one core gives since then: it was there before, and could not be read until now.
+                double? used = before is { } c0 ? c1 - c0
+                    : r > 0 && c1 <= (readings[r] - readings[0]) * nanosPerTick * 1.05 + Late ? c1 : null;
+                if (used is null) Keep(samples, nanos, first, next, ref uncorrected); // some of it is from before the recording
                 else if (used > 0 || waiting > 0)
                 {
                     if (waiting <= 0) waitingSince = r > 0 ? readings[r - 1] : readings[r];

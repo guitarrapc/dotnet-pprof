@@ -34,7 +34,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
 
     private sealed class ThreadState
     {
-        public ulong Cpu;
+        public ulong? Cpu;            // at its last record in the window
         public ulong[] Stacks = [];   // of the samples that share Time, one after another
         public readonly int[] Ends = new int[GroupSamples];
         public readonly int[] Epochs = new int[GroupSamples];
@@ -52,6 +52,10 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private readonly SampleSet _set;
     private readonly Action? _onDrain;
     private readonly Dictionary<ulong, ThreadState> _threads = [];
+    // The CPU time of each thread as the window opened, and the newest thread of then (see CpuAtOpen). Written before _from.
+    private Dictionary<ulong, ulong> _atOpen = [];
+    private ulong _newestAtOpen;
+    private ulong[] _pairs = new ulong[2 * 256];
     private readonly ProfilerThreadWatch _ownThreads = ProfilerThreads.Watch();
     private readonly HashSet<int> _profiler = []; // the profiler's threads, also the ones that have ended: their last records come later
     private int _profilerSeen;
@@ -70,8 +74,9 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private bool _stopped;
 
     /// <summary>For the tests of <see cref="Take"/>: a window without a sampler, and what it has so far.</summary>
-    internal SampleSet Window(long from, long to)
+    internal SampleSet Window(long from, long to, ulong newest = 0, params (ulong Tid, ulong Cpu)[] atOpen)
     {
+        (_atOpen, _newestAtOpen) = (atOpen.ToDictionary(t => t.Tid, t => t.Cpu), newest);
         (_from, _to) = (from, to);
         return _set;
     }
@@ -93,6 +98,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         try
         {
             if (dpp_sampler_size() != sizeof(SamplerStatistics)) throw new ProfilerUnavailableException($"lib{SamplerLibrary}.dylib is of another version of DotNetPprof.");
+            ListThreads(); // not needed yet: it is compiled and bound now, and not as the window opens
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
@@ -135,12 +141,50 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     // A record's time is the clock of Stopwatch: mach_absolute_time in nanoseconds.
     public long OpenWindow(long start)
     {
+        // The window begins only now, as the counters are read now. The threads come last: what they use between the two
+        // reads is in the total and no thread has it, so nothing is hidden and no thread has too much.
+        start = Stopwatch.GetTimestamp();
         _processCpu = ProcessCpuNanos();
         _samplerCpu = (long)dpp_sampler_cpu(_native);
         _lostBefore = dpp_sampler_lost(_native);
+        ListThreads();
         Volatile.Write(ref _from, start);
         return start;
     }
+
+    /// <summary>
+    /// The CPU time of every thread now. The loop cannot say what a thread used before the window: it may list the threads for
+    /// the first time only after the window opened (it has just been started, and a busy machine lets it wait), a list of it
+    /// can fail, and a thread that began between its last list and the window is new to it only in the window.
+    /// </summary>
+    private void ListThreads()
+    {
+        uint count = 0;
+        // Again where there are more than there is room for, or no list (the kernel was short of memory).
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            fixed (ulong* pairs = _pairs) count = dpp_sampler_threads(pairs, (uint)_pairs.Length / 2);
+            if (count > 0 && count <= _pairs.Length / 2) break;
+            if (count > 0) _pairs = new ulong[2 * (count + count / 4)];
+            count = 0;
+        }
+        var threads = new Dictionary<ulong, ulong>((int)count);
+        ulong newest = 0;
+        for (var i = 0; i < count; i++)
+        {
+            newest = Math.Max(newest, _pairs[2 * i]);
+            if (_pairs[2 * i + 1] != ulong.MaxValue) threads[_pairs[2 * i]] = _pairs[2 * i + 1];
+        }
+        (_atOpen, _newestAtOpen) = (threads, count == 0 ? ulong.MaxValue : newest);
+    }
+
+    // What a thread that has its first record in the window now, with this CPU time, had used when the window opened.
+    private ulong CpuAtOpen(ulong tid, ulong cpu) =>
+        _atOpen.TryGetValue(tid, out var before) ? before
+        // The kernel counts the ids up and gives none twice: a higher one is of a thread that began in the window. Of one
+        // that was there, with a time that could not be read, nobody knows what is the window's: nothing until now. That
+        // time is in the total, and has no sample.
+        : tid > _newestAtOpen ? 0 : cpu;
 
     public long CloseWindow(long end)
     {
@@ -201,21 +245,25 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             thread.Name = NameOf(data);
             return;
         }
-        // The first record is the CPU time before the recording, or 0 for a thread that began later (then it is a sample or has used some).
-        var delta = cpu > thread.Cpu ? (long)(cpu - thread.Cpu) : 0;
-        thread.Cpu = cpu;
         var id = unchecked((int)tid); // the low half, as in the runtime's events
         if (time < Volatile.Read(ref _from) || time > Volatile.Read(ref _to)) Share(thread, id);
-        else if (_profiler.Contains(id)) _own += delta;
         else
         {
-            _seen += delta;
-            if ((flags & Running) == 0)
+            var before = thread.Cpu ?? CpuAtOpen(tid, cpu);
+            // Less than before: the loop looked just before the window's own look, and its record says so only now.
+            thread.Cpu = Math.Max(before, cpu);
+            var delta = (long)(thread.Cpu.Value - before);
+            if (_profiler.Contains(id)) _own += delta;
+            else
             {
-                thread.Time += delta;
-                Share(thread, id);
+                _seen += delta;
+                if ((flags & Running) == 0)
+                {
+                    thread.Time += delta;
+                    Share(thread, id);
+                }
+                else Add(thread, id, flags, time, delta, data);
             }
-            else Add(thread, id, flags, time, delta, data);
         }
         if ((flags & Ended) != 0) Finish(tid, thread);
     }

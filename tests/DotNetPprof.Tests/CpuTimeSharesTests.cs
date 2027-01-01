@@ -139,6 +139,27 @@ public class CpuTimeSharesTests
     }
 
     [Fact]
+    public void AThreadThatCouldNotBeReadAtFirstDoesNotStartAtZero()
+    {
+        // 5 s of CPU time 20 ms after the first reading: it was there before. It counts from the reading that has it.
+        const long Ms = 1_000_000;
+        var log = ThreadCpuLog.Of((0, []), (20 * Ms, [(1, 5000 * Ms)]), (40 * Ms, [(1, 5020 * Ms)]));
+        var shares = CpuTimeShares.Of(log.Ticks, log.Threads[1], [], 1000 * Ms, nanosPerTick: 1);
+        Assert.Equal(20.0 * Ms, shares.Unsampled, 6);
+    }
+
+    [Fact]
+    public void AThreadThatCouldNotBeReadOnceKeepsItsTime()
+    {
+        var log = ThreadCpuLog.Of((0, [(1, 5000)]), (20, []), (40, [(1, 5040)]), (60, [(1, 5060)]));
+        var shares = CpuTimeShares.Of(log.Ticks, log.Threads[1], [], 1000, nanosPerTick: 1);
+        Assert.Equal(60, shares.Unsampled, 6);
+        // Its id went to another thread, which has used less: that one starts at zero.
+        log = ThreadCpuLog.Of((0, [(1, 5000)]), (20, []), (40, [(1, 15)]), (60, [(1, 25)]));
+        Assert.Equal(25, CpuTimeShares.Of(log.Ticks, log.Threads[1], [], 1000, nanosPerTick: 1).Unsampled, 6);
+    }
+
+    [Fact]
     public void TheEndOfAThreadThatNobodyReadStaysAsSampled()
     {
         // There for two readings, gone at the third: what it used after the second is not known.

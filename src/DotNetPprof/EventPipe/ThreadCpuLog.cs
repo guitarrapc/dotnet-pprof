@@ -180,6 +180,9 @@ internal sealed class ThreadCpuLog : IDisposable
             foreach (var (tid, nanos) in _now)
             {
                 if (!_threads.TryGetValue(tid, out var thread)) _threads[tid] = thread = new ThreadCpu(_source.Name(tid));
+                // It was not gone: reading it failed once (no free file descriptor). As a thread that is new now it would have all
+                // its CPU time a second time. (An id that another thread has now begins with less.)
+                if (thread.Values is [.., var known, { Nanos: Gone }] && nanos >= known.Nanos) thread.Values.RemoveAt(thread.Values.Count - 1);
                 // Only what changed is kept: most threads of a process do nothing most of the time.
                 if (thread.Values.Count == 0 || thread.Values[^1].Nanos != nanos) thread.Values.Add((reading, nanos));
             }
