@@ -203,6 +203,7 @@ public sealed class JitDumpCleanupTests : IDisposable
     [Fact]
     public void A_jitdump_that_was_kept_is_read_whole_by_the_next_recording()
     {
+        BeforeMarker(1); // compiled before the jitdump starts: among the methods the runtime writes at each start
         ClrCodeMap.Acquire();
         RuntimeClient.OpenHook = () => throw new SocketException((int)SocketError.TooManyOpenSockets);
         ClrCodeMap.Release();
@@ -215,7 +216,7 @@ public sealed class JitDumpCleanupTests : IDisposable
             var entries = DotNetPprof.Native.Symbols.JitDump.Read(ClrCodeMap.JitDumpPath);
             var names = Enumerable.Range(0, entries.Count).Select(entries.Name).ToList();
             Assert.Contains(names, n => n.Contains(nameof(KeptMarker), StringComparison.Ordinal)); // jitted after the second start
-            Assert.Contains(names, n => n.Contains(nameof(WaitForTheJitDump), StringComparison.Ordinal)); // and one from before
+            Assert.Contains(names, n => n.Contains(nameof(BeforeMarker), StringComparison.Ordinal)); // and one from before the first
         }
         finally { ClrCodeMap.Release(); }
         Assert.False(File.Exists(ClrCodeMap.JitDumpPath));
@@ -223,6 +224,9 @@ public sealed class JitDumpCleanupTests : IDisposable
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static int KeptMarker(int x) => x + 1;
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int BeforeMarker(int x) => x + 2;
 
     [Fact]
     public void A_session_whose_start_lost_its_answer_does_not_stay_in_the_runtime()
