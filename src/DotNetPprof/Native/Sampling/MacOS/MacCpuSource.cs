@@ -81,6 +81,9 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         return _set;
     }
 
+    /// <summary>For tests: the loop looks at the threads for the first time so long after the start.</summary>
+    internal uint FirstLookDelayNanos;
+
     /// <summary>Statistics for the comment, tests and measurements.</summary>
     internal SamplerStatistics Statistics { get; private set; }
 
@@ -104,7 +107,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         {
             throw new ProfilerUnavailableException($"the OS CPU sampler needs lib{SamplerLibrary}.dylib next to the app, and it could not be loaded: {e.Message}", e);
         }
-        _native = dpp_sampler_start((uint)_periodNanos);
+        _native = dpp_sampler_start((uint)_periodNanos, FirstLookDelayNanos);
         if (_native == 0) throw new ProfilerUnavailableException("the OS CPU sampler could not start: no memory or no thread for it.");
         using var ready = new ManualResetEventSlim();
         var reader = new Thread(() =>
@@ -179,12 +182,13 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     }
 
     // What a thread that has its first record in the window now, with this CPU time, had used when the window opened.
-    private ulong CpuAtOpen(ulong tid, ulong cpu) =>
+    private ulong CpuAtOpen(ulong tid, long time, ulong cpu) =>
         _atOpen.TryGetValue(tid, out var before) ? before
-        // The kernel counts the ids up and gives none twice: a higher one is of a thread that began in the window. Of one
-        // that was there, with a time that could not be read, nobody knows what is the window's: nothing until now. That
-        // time is in the total, and has no sample.
-        : tid > _newestAtOpen ? 0 : cpu;
+        // The kernel counts the ids up and gives none twice, so a thread that began in the window has a higher one than those of
+        // the list. So has one that began after all of those and ended right before the list, but it has used more than the
+        // window gives it so far. Of a thread that was there before, nobody knows what is the window's: nothing until now.
+        // That time is in the total, and has no sample.
+        : tid > _newestAtOpen && cpu <= (ulong)(time - _from + SameNanos) ? 0 : cpu;
 
     public long CloseWindow(long end)
     {
@@ -246,10 +250,16 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             return;
         }
         var id = unchecked((int)tid); // the low half, as in the runtime's events
+        if ((flags & Ended) != 0)
+        {
+            // It has the CPU time of the thread's record before, so nothing new. That record can be from before the window.
+            Finish(tid, thread);
+            return;
+        }
         if (time < Volatile.Read(ref _from) || time > Volatile.Read(ref _to)) Share(thread, id);
         else
         {
-            var before = thread.Cpu ?? CpuAtOpen(tid, cpu);
+            var before = thread.Cpu ?? CpuAtOpen(tid, time, cpu);
             // Less than before: the loop looked just before the window's own look, and its record says so only now.
             thread.Cpu = Math.Max(before, cpu);
             var delta = (long)(thread.Cpu.Value - before);
@@ -265,7 +275,6 @@ internal sealed unsafe class MacCpuSource : ISampleSource
                 else Add(thread, id, flags, time, delta, data);
             }
         }
-        if ((flags & Ended) != 0) Finish(tid, thread);
     }
 
     private void Add(ThreadState thread, int id, uint flags, long time, long delta, ReadOnlySpan<ulong> data)

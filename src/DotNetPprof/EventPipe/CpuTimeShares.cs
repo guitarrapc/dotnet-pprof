@@ -59,6 +59,10 @@ internal static class CpuTimeShares
         var next = 0;
         double waiting = 0;         // CPU time of readings without a sample, for the next samples
         long waitingSince = 0;
+        // The last reading that told something of the thread (its time, or that it was not there), and the last one before a thread
+        // of this id began.
+        int told = 0, absent = 0;
+        var unknown = false;        // it was there at the first reading, with a time that could not be read
         var (givenFirst, givenEnd, givenAt) = (0, 0, long.MinValue); // the samples that got CPU time last, and when
         // No sample came for the time that waits: it goes back to the thread's last samples when it began near them,
         // and is nobody's otherwise.
@@ -79,20 +83,32 @@ internal static class CpuTimeShares
         for (var r = 0; r < readings.Count; r++)
         {
             before = now;
+            bool gone = false, unread = false;
             if (values is not null && v < values.Count && values[v].Reading == r)
-                now = values[v++].Nanos is var n && n != ThreadCpuLog.Gone ? n : null;
+            {
+                var n = values[v++].Nanos;
+                (gone, unread) = (n == ThreadCpuLog.Gone, n == ThreadCpuLog.Unread);
+                if (!unread) now = gone ? null : n;
+            }
             var last = r + 1 == readings.Count;
             while (next < samples.Length && (last || samples[next].Ticks <= readings[r])) next++;
+            if (unread)
+            {
+                // The samples wait, and share what the next reading tells: the CPU time of the whole gap.
+                unknown |= r == 0;
+                continue;
+            }
             if (now is { } c1)
             {
                 // Seen for the first time after the first reading: the thread began since, and all its time is new. Unless it has
-                // used more than one core gives since then: it was there before, and could not be read until now.
+                // used more than one core gives since then: it was there before, and no list had it until now.
                 double? used = before is { } c0 ? c1 - c0
-                    : r > 0 && c1 <= (readings[r] - readings[0]) * nanosPerTick * 1.05 + Late ? c1 : null;
+                    : r > 0 && !unknown && c1 <= (readings[r] - readings[absent]) * nanosPerTick * 1.05 + Late ? c1 : null;
+                unknown = false;
                 if (used is null) Keep(samples, nanos, first, next, ref uncorrected); // some of it is from before the recording
                 else if (used > 0 || waiting > 0)
                 {
-                    if (waiting <= 0) waitingSince = r > 0 ? readings[r - 1] : readings[r];
+                    if (waiting <= 0) waitingSince = readings[told];
                     waiting += used.Value;
                     var left = Give(samples, nanos, first, next, waiting, (readings[r] - waitingSince) * nanosPerTick, shortOfCores?[r] ?? false, ref contested);
                     if (left < waiting)
@@ -106,12 +122,15 @@ internal static class CpuTimeShares
                 }
                 first = next;
             }
-            else if (before is not null)
+            else if (gone)
             {
                 // Gone since the reading before: what it used at its end was read by nobody.
                 Keep(samples, nanos, first, next, ref uncorrected);
                 first = next;
+                absent = told; // the next thread with this id began after that one
+                unknown = false;
             }
+            told = r;
         }
         Keep(samples, nanos, first, samples.Length, ref uncorrected);
         Flush(nanos);
@@ -165,17 +184,25 @@ internal static class CpuTimeShares
     private const double Tells = 0.2;     // samples for this much of the time, of one thread or of several
     private const double Waited = 0.5;    // of its samples' time: a thread that ran less waited for a core most of the time
 
-    // What a thread used between each reading and the one before, where both have it.
+    // What a thread used between each reading and the one before, where both have it. Where the time could not be read, what the
+    // next reading tells is spread over the gap.
     private static void Used(ThreadCpu cpu, int readings, Action<int, double> add)
     {
         var v = 0;
+        var told = 0;
         long? now = null, before;
         for (var r = 0; r < readings; r++)
         {
             before = now;
             if (v < cpu.Values.Count && cpu.Values[v].Reading == r)
-                now = cpu.Values[v++].Nanos is var n && n != ThreadCpuLog.Gone ? n : null;
-            if (now is { } c1 && before is { } c0 && c1 > c0) add(r, c1 - c0);
+            {
+                var n = cpu.Values[v++].Nanos;
+                if (n == ThreadCpuLog.Unread) continue;
+                now = n == ThreadCpuLog.Gone ? null : n;
+            }
+            if (now is { } c1 && before is { } c0 && c1 > c0)
+                for (var i = told + 1; i <= r; i++) add(i, (double)(c1 - c0) / (r - told));
+            told = r;
         }
     }
 
