@@ -95,6 +95,7 @@ internal static class RuntimeClient
             socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified); // fails without a free file descriptor
             socket.Connect(new UnixDomainSocketEndPoint(path));
             var stream = new NetworkStream(socket, ownsSocket: true);
+            socket.ReceiveTimeout = AnswerTimeoutMs; // set while the other end is surely open; each read lowers it
             stream.Write(message);
             sent = true;
             SentHook?.Invoke(set, command);
@@ -137,7 +138,11 @@ internal static class RuntimeClient
         {
             var left = (deadline - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency;
             if (left <= 0) throw new TimeoutIOException();
-            socket.ReceiveTimeout = (int)Math.Min(left, int.MaxValue);
+            // Once the runtime has closed its end (it does so right after the answer to a command without events),
+            // macOS refuses to set an option on the socket (EINVAL). A read of such a socket does not wait: it gives
+            // what is left of the answer, or the end. The limit of the read before stays in force besides.
+            try { socket.ReceiveTimeout = (int)Math.Min(left, int.MaxValue); }
+            catch (SocketException) { }
             var read = stream.Read(buffer);
             if (read == 0) throw new EndOfStreamException("the connection was closed before the answer was whole");
             buffer = buffer[read..];
