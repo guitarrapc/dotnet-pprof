@@ -334,8 +334,9 @@ public sealed class JitDumpCleanupTests : IDisposable
         try
         {
             Assert.Equal([DisablePerfMap, DisablePerfMap, EnablePerfMap], _sent);
-            MovedMarker(2);
-            Assert.Contains(NamesInTheJitDump(), n => n.Contains(nameof(MovedMarker), StringComparison.Ordinal));
+            // A method of this test alone: compiled only now, so it is in the file only if the runtime writes it now.
+            SamePathMarker(1);
+            Assert.Contains(NamesInTheJitDump(), n => n.Contains(nameof(SamePathMarker), StringComparison.Ordinal));
         }
         finally { ClrCodeMap.Release(); }
         Assert.False(File.Exists(ClrCodeMap.JitDumpPath));
@@ -343,6 +344,45 @@ public sealed class JitDumpCleanupTests : IDisposable
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static int MovedMarker(int x) => x + 3;
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int SamePathMarker(int x) => x + 4;
+
+    [Fact]
+    public void A_path_that_cannot_be_resolved_after_the_stop_was_confirmed_leaves_nothing_behind()
+    {
+        ClrCodeMap.Acquire();
+        var kept = ClrCodeMap.JitDumpPath;
+        RuntimeClient.OpenHook = () => throw new SocketException((int)SocketError.TooManyOpenSockets);
+        ClrCodeMap.Release();
+        RuntimeClient.OpenHook = null;
+        Assert.True(File.Exists(kept));
+        Assert.True(ClrCodeMap.WatchesTheEnd);
+
+        // The variable names a directory relative to the current one, which is gone.
+        var here = Directory.GetCurrentDirectory();
+        var gone = Directory.CreateTempSubdirectory("dotnet-pprof-gone-").FullName;
+        try
+        {
+            Directory.SetCurrentDirectory(gone);
+            Directory.Delete(gone);
+            Environment.SetEnvironmentVariable(PathVariable, ".");
+            LoseTheAnswerOf(0, () => new IOException()); // loses none: only notes what is sent
+            // The stop is asked again and answered; then the new path cannot be had, and the runtime is not asked to start.
+            var e = Assert.Throws<ProfilerUnavailableException>(ClrCodeMap.Acquire);
+            Assert.Contains(PathVariable, e.Message);
+            Assert.Equal([DisablePerfMap], _sent);
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(here);
+            Environment.SetEnvironmentVariable(PathVariable, _pathBefore);
+            RuntimeClient.SentHook = null;
+        }
+        Assert.False(File.Exists(kept));
+        Assert.False(ClrCodeMap.WatchesTheEnd);
+        TheNextRecordingCleansUp(kept: false);
+    }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static int KeptMarker(int x) => x + 1;

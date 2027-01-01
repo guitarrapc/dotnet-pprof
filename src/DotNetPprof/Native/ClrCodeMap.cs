@@ -56,18 +56,29 @@ internal static class ClrCodeMap
             if (s_mayBeOn)
             {
                 // Left from a start or a stop whose outcome is not known: the runtime may still write the file at
-                // s_path, or it stopped and only its answer was lost. Asked to stop once more, it says which.
+                // s_path, or it stopped and only its answer was lost. It is asked to stop once more: an answer
+                // confirms that the runtime no longer writes the file (not which of the two it was before).
                 TurnOffAndDelete();
-                // Still not known. Asked to start, a runtime that writes goes on with its file at s_path, and one that
-                // had stopped starts a new file where the variable points now. Only if that is the same path is it
-                // known which file this recording has to read, and which one to delete after it.
-                if (s_mayBeOn && PathNow() != s_path)
-                    throw new ProfilerUnavailableException(
-                        "the OS sampler cannot name .NET methods under JIT: the runtime did not answer when an earlier recording " +
-                        $"asked it to stop its jitdump {s_path}, and still does not, and DOTNET_PerfMapJitDumpPath has changed since. " +
-                        "Whether the runtime writes that file or would start a new one cannot be told.");
+                Settle(); // with the answer nothing is left to watch, whatever fails below
             }
-            if (!s_mayBeOn) s_path = PathNow();
+            string now;
+            try { now = PathNow(); }
+            catch (Exception e) when (e is IOException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+            {
+                // A relative directory in the variable, and a current directory that is gone, for one.
+                throw new ProfilerUnavailableException(
+                    "the OS sampler cannot name .NET methods under JIT: the directory in DOTNET_PerfMapJitDumpPath, where the " +
+                    $"runtime would write its jitdump, cannot be resolved ({e.GetType().Name}: {e.Message}).", e);
+            }
+            // Still not known. Asked to start, a runtime that writes goes on with its file at s_path, and one that had
+            // stopped starts a new file where the variable points now. Only if that is the same path is it known which
+            // file this recording has to read, and which one to delete after it.
+            if (s_mayBeOn && now != s_path)
+                throw new ProfilerUnavailableException(
+                    "the OS sampler cannot name .NET methods under JIT: the runtime did not answer when an earlier recording " +
+                    $"asked it to stop its jitdump {s_path}, and still does not, and DOTNET_PerfMapJitDumpPath has changed since. " +
+                    "Whether the runtime writes that file or would start a new one cannot be told.");
+            if (!s_mayBeOn) s_path = now;
             WatchTheEnd();
             try
             {
