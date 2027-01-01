@@ -171,17 +171,26 @@ public sealed partial class SecurityTests : IDisposable
         });
         var tooLong = Path.Combine(_dir, new string('x', 200));
         var missing = Path.Combine(_dir, "none");
-        var before = Sockets();
-        const int Times = 200;
-        for (var i = 0; i < Times; i++)
+        // What Open did not close, the GC would: only a run without a collection shows what Open itself closed.
+        // Other tests open and close sockets of their own at the same time, far fewer than these.
+        const int Times = 100;
+        for (var attempt = 0; attempt < 20; attempt++)
         {
-            Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(tooLong));
-            Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(missing));
+            var collections = Collections();
+            var before = Sockets();
+            for (var i = 0; i < Times; i++)
+            {
+                Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(tooLong));
+                Assert.Throws<ServerNotAvailableException>(() => RuntimeClient.Open(missing));
+            }
+            var left = Sockets() - before;
+            if (Collections() != collections) continue; // a GC ran in between: says nothing
+            Assert.True(left < Times / 2, $"{left} sockets more than before, after {2 * Times} failed connections without a GC");
+            return;
         }
-        // No GC in between: what is closed here was closed by Open. Other tests open and close sockets of their own at
-        // the same time, far fewer than these.
-        var left = Sockets() - before;
-        Assert.True(left < Times / 2, $"{left} sockets more than before, after {2 * Times} failed connections");
+        Assert.Fail("a GC ran during each of 20 attempts");
+
+        static int Collections() => GC.CollectionCount(0) + GC.CollectionCount(1) + GC.CollectionCount(2);
     }
 
     private (Socket Listener, string Path) Listen()

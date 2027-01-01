@@ -69,12 +69,15 @@ public sealed class JitDumpCleanupTests : IDisposable
         Assert.True(File.Exists(ClrCodeMap.JitDumpPath), "the runtime did not start the jitdump");
     }
 
-    private static void TheNextRecordingCleansUp()
+    private static void TheNextRecordingCleansUp(bool kept = true)
     {
+        // A file that was kept is deleted at the end of the process at the latest; with none, no handler waits for it.
+        Assert.Equal(kept, ClrCodeMap.WatchesTheEnd);
         ClrCodeMap.Acquire();
         Assert.True(File.Exists(ClrCodeMap.JitDumpPath));
         ClrCodeMap.Release();
         Assert.False(File.Exists(ClrCodeMap.JitDumpPath), "the next recording left the jitdump");
+        Assert.False(ClrCodeMap.WatchesTheEnd); // nothing is left to do then
     }
 
     [Fact]
@@ -88,7 +91,7 @@ public sealed class JitDumpCleanupTests : IDisposable
         Assert.Equal([EnablePerfMap, DisablePerfMap], _sent);
         Assert.False(File.Exists(ClrCodeMap.JitDumpPath), "the jitdump of the failed start is still there");
         RuntimeClient.SentHook = null;
-        TheNextRecordingCleansUp();
+        TheNextRecordingCleansUp(kept: false);
     }
 
     [Fact]
@@ -144,6 +147,9 @@ public sealed class JitDumpCleanupTests : IDisposable
         var e = Assert.Throws<ServerNotAvailableException>(RuntimeClient.EnableJitDump);
         Assert.IsType<SocketException>(e.InnerException);
         Assert.Empty(_sent);
+        // A start that did not reach the runtime leaves nothing behind, no handler either.
+        Assert.Throws<ProfilerUnavailableException>(ClrCodeMap.Acquire);
+        Assert.False(ClrCodeMap.WatchesTheEnd);
         RuntimeClient.OpenHook = null;
         Assert.False(File.Exists(ClrCodeMap.JitDumpPath));
     }

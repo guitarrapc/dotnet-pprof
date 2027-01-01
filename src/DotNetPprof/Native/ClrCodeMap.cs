@@ -18,13 +18,21 @@ internal static class ClrCodeMap
     // dotnet-pprof asked the runtime for the jitdump, and the runtime has not said since that it stopped: it may be
     // writing the file. Also after a start or a stop whose outcome is not known.
     private static bool s_mayBeOn;
+    // Where the runtime writes that jitdump: fixed when it is asked for, and kept for as long as it may be on.
+    private static volatile string? s_path;
     private static bool s_processEnds;
-    private static bool s_watchesTheEnd;
+    private static EventHandler? s_onProcessExit;
 
-    /// <summary>The jitdump the runtime writes, where the runtime writes it.</summary>
-    public static string JitDumpPath =>
-        Path.Combine(Environment.GetEnvironmentVariable("DOTNET_PerfMapJitDumpPath") is { Length: > 0 } dir ? dir : "/tmp",
-            $"jit-{Environment.ProcessId}.dump");
+    /// <summary>
+    /// The jitdump the runtime writes, where the runtime writes it. The runtime reads the directory from the
+    /// environment when it is asked to start (measured: a variable that the app set later counts), so a jitdump that
+    /// dotnet-pprof asked for keeps the path of that moment, whatever the variable says afterwards.
+    /// </summary>
+    public static string JitDumpPath => s_path ?? PathNow();
+
+    private static string PathNow() =>
+        Path.GetFullPath(Path.Combine(Environment.GetEnvironmentVariable("DOTNET_PerfMapJitDumpPath") is { Length: > 0 } dir ? dir : "/tmp",
+            $"jit-{Environment.ProcessId}.dump"));
 
     private static bool SetByApp =>
         Environment.GetEnvironmentVariable("DOTNET_PerfMapEnabled") is { Length: > 0 } v && v != "0";
@@ -43,9 +51,12 @@ internal static class ClrCodeMap
                 s_users++;
                 return;
             }
+            // A jitdump that may still be on from before is written where it was started: asked again, the runtime
+            // goes on with the same file.
+            if (!s_mayBeOn) s_path = PathNow();
+            WatchTheEnd();
             try
             {
-                WatchTheEnd();
                 RuntimeClient.EnableJitDump();
             }
             catch (Exception e)
@@ -56,6 +67,7 @@ internal static class ClrCodeMap
                     s_mayBeOn = true;
                     TurnOffAndDelete();
                 }
+                Settle();
                 throw new ProfilerUnavailableException(
                     "the OS sampler cannot name .NET methods under JIT: the runtime's diagnostics port did not answer " +
                     $"({e.GetType().Name}: {e.Message}), so it cannot be asked for a jitdump. Turn the port on (DOTNET_EnableDiagnostics " +
@@ -71,8 +83,9 @@ internal static class ClrCodeMap
     {
         lock (Lock)
         {
-            if (--s_users > 0 || !s_mayBeOn) return;
-            TurnOffAndDelete();
+            if (--s_users > 0) return;
+            if (s_mayBeOn) TurnOffAndDelete();
+            Settle();
         }
     }
 
@@ -94,33 +107,54 @@ internal static class ClrCodeMap
             if (!s_processEnds) return;
         }
         s_mayBeOn = false;
-        try { File.Delete(JitDumpPath); }
+        // The file that was asked for: not what the variable names by now.
+        try { File.Delete(s_path!); }
         catch (Exception) { }
     }
 
     /// <summary>
     /// ProcessExit is the one sure sign that the process ends; the runtime raises it after it has closed its diagnostics
-    /// port. Registered before the first jitdump is asked for, and so before the handler of any session that uses it
-    /// (handlers run in the order they were added): a recording that such a handler stops finds the sign set.
+    /// port. Watched from before a jitdump is asked for, and so before the handler of the session that uses it is
+    /// added (handlers run in the order they were added): a recording that such a handler stops finds the sign set.
     /// </summary>
     private static void WatchTheEnd()
     {
-        if (s_watchesTheEnd) return;
-        s_watchesTheEnd = true;
-        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        if (s_onProcessExit is not null) return;
+        s_onProcessExit = (_, _) =>
         {
             lock (Lock)
             {
                 s_processEnds = true;
                 // A jitdump that was kept because its stop had no known outcome, and that no recording reads now.
                 if (s_mayBeOn && s_users == 0) TurnOffAndDelete();
+                Settle();
             }
         };
+        AppDomain.CurrentDomain.ProcessExit += s_onProcessExit;
+    }
+
+    /// <summary>
+    /// With no recording and no jitdump that may be on, nothing is left to do at the end of the process: the handler
+    /// goes. A handler that stayed would hold this assembly, which an app may have loaded to unload it again.
+    /// </summary>
+    private static void Settle()
+    {
+        if (s_users > 0 || s_mayBeOn) return;
+        s_path = null;
+        if (s_onProcessExit is null) return;
+        AppDomain.CurrentDomain.ProcessExit -= s_onProcessExit;
+        s_onProcessExit = null;
     }
 
     /// <summary>Tests only: what the ProcessExit handler sets.</summary>
     internal static bool ProcessEndsForTests
     {
         set { lock (Lock) s_processEnds = value; }
+    }
+
+    /// <summary>Tests only: whether the end of the process is watched.</summary>
+    internal static bool WatchesTheEnd
+    {
+        get { lock (Lock) return s_onProcessExit is not null; }
     }
 }
