@@ -94,7 +94,9 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
         }
         try
         {
-            if (File.Exists(_perfMapPath))
+            // A perf map is written by the app (or another code generator) as us. One at this predictable path owned by
+            // another user on a shared host was planted with false names: read it only when it is ours.
+            if (File.Exists(_perfMapPath) && PerfMapOwnedByUs())
             {
                 var count = 0;
                 foreach (var line in File.ReadLines(_perfMapPath))
@@ -116,5 +118,17 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
         catch (UnauthorizedAccessException) { }
 
         _methods = new SymbolTable(starts, sizes, offsets, dumped?.Data ?? [], names);
+    }
+
+    private bool PerfMapOwnedByUs()
+    {
+        if (OperatingSystem.IsWindows()) return true;
+        if (!FileOwner.MayOpen(_perfMapPath!)) return false; // before the open: a FIFO of another user would block it
+        try
+        {
+            using var handle = File.OpenHandle(_perfMapPath);
+            return FileOwner.OwnedByCurrentUser(handle);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 }
