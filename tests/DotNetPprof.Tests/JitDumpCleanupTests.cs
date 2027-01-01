@@ -22,16 +22,19 @@ public sealed class JitDumpCleanupTests : IDisposable
         Assert.False(File.Exists(ClrCodeMap.JitDumpPath), "a jitdump of an earlier test is left");
     }
 
+    private readonly string? _pathBefore = Environment.GetEnvironmentVariable(PathVariable);
+
     public void Dispose()
     {
         RuntimeClient.SentHook = null;
         RuntimeClient.OpenHook = null;
-        ClrCodeMap.ProcessEndsForTests = false;
         ShowThePort();
-        if (!File.Exists(ClrCodeMap.JitDumpPath)) return;
-        // A test failed half way: leave nothing to the next one.
+        // Whatever a test left half way (it failed): the next one starts as in a new process.
+        var left = ClrCodeMap.JitDumpPath;
         try { RuntimeClient.DisableJitDump(); } catch (Exception) { }
-        File.Delete(ClrCodeMap.JitDumpPath);
+        try { File.Delete(left); } catch (IOException) { } // its directory may be gone already
+        ClrCodeMap.ResetForTests();
+        Environment.SetEnvironmentVariable(PathVariable, _pathBefore);
     }
 
     /// <summary>The command reaches the runtime, which carries it out; its answer is lost, as at a timeout.</summary>
@@ -207,26 +210,139 @@ public sealed class JitDumpCleanupTests : IDisposable
     }
 
     [Fact]
-    public void A_jitdump_that_was_kept_is_read_whole_by_the_next_recording()
+    public void A_jitdump_that_the_runtime_still_writes_is_read_whole_by_the_next_recording()
     {
         BeforeMarker(1); // compiled before the jitdump starts: among the methods the runtime writes at each start
         ClrCodeMap.Acquire();
-        RuntimeClient.OpenHook = () => throw new SocketException((int)SocketError.TooManyOpenSockets);
+        // Neither this stop nor the one the next recording tries first can be sent: the runtime writes on.
+        var opens = 0;
+        RuntimeClient.OpenHook = () =>
+        {
+            if (++opens <= 2) throw new SocketException((int)SocketError.TooManyOpenSockets);
+        };
         ClrCodeMap.Release();
-        RuntimeClient.OpenHook = null;
-        // The runtime is asked again while it still writes: it writes every method once more into the same file.
+        // Asked to start while it still writes, the runtime writes every method once more into the same file.
         ClrCodeMap.Acquire();
+        Assert.Equal(3, opens);
+        RuntimeClient.OpenHook = null;
         try
         {
             KeptMarker(1);
-            var entries = DotNetPprof.Native.Symbols.JitDump.Read(ClrCodeMap.JitDumpPath);
-            var names = Enumerable.Range(0, entries.Count).Select(entries.Name).ToList();
+            var names = NamesInTheJitDump();
             Assert.Contains(names, n => n.Contains(nameof(KeptMarker), StringComparison.Ordinal)); // jitted after the second start
             Assert.Contains(names, n => n.Contains(nameof(BeforeMarker), StringComparison.Ordinal)); // and one from before the first
         }
         finally { ClrCodeMap.Release(); }
         Assert.False(File.Exists(ClrCodeMap.JitDumpPath));
     }
+
+    private static List<string> NamesInTheJitDump()
+    {
+        var entries = DotNetPprof.Native.Symbols.JitDump.Read(ClrCodeMap.JitDumpPath);
+        return [.. Enumerable.Range(0, entries.Count).Select(entries.Name)];
+    }
+
+    // ---- The stop was carried out and only its answer was lost: the runtime writes no more ----
+
+    private const string PathVariable = "DOTNET_PerfMapJitDumpPath";
+
+    /// <summary>A recording whose stop the runtime carried out, and whose answer was lost; then the app moves the jitdumps to "b".</summary>
+    private (string A, string B, string? Before) StopWithALostAnswerThenMove()
+    {
+        var before = Environment.GetEnvironmentVariable(PathVariable);
+        var root = Directory.CreateTempSubdirectory("dotnet-pprof-moved-").FullName;
+        var (a, b) = (Path.Combine(root, "a"), Path.Combine(root, "b"));
+        Directory.CreateDirectory(a);
+        Directory.CreateDirectory(b);
+        Environment.SetEnvironmentVariable(PathVariable, a);
+        ClrCodeMap.Acquire();
+        Assert.Equal(Path.Combine(a, $"jit-{Environment.ProcessId}.dump"), ClrCodeMap.JitDumpPath);
+        LoseTheAnswerOf(DisablePerfMap, () => new TimeoutIOException());
+        ClrCodeMap.Release();
+        Assert.Single(Directory.GetFiles(a)); // kept: not known here that the runtime stopped
+        Environment.SetEnvironmentVariable(PathVariable, b);
+        return (a, b, before);
+    }
+
+    [Fact]
+    public void After_a_stop_whose_answer_was_lost_the_next_recording_reads_the_file_the_runtime_writes_now()
+    {
+        var (a, b, before) = StopWithALostAnswerThenMove();
+        try
+        {
+            RuntimeClient.SentHook = null;
+            // Asked once more, the runtime says that it stopped: the old file goes, and the new one is where the runtime starts it.
+            ClrCodeMap.Acquire();
+            try
+            {
+                Assert.Equal(Path.Combine(b, $"jit-{Environment.ProcessId}.dump"), ClrCodeMap.JitDumpPath);
+                Assert.Empty(Directory.GetFiles(a));
+                MovedMarker(1);
+                Assert.Contains(NamesInTheJitDump(), n => n.Contains(nameof(MovedMarker), StringComparison.Ordinal));
+            }
+            finally { ClrCodeMap.Release(); }
+            Assert.Empty(Directory.GetFiles(a));
+            Assert.Empty(Directory.GetFiles(b));
+            Assert.False(ClrCodeMap.WatchesTheEnd);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(PathVariable, before);
+            try { Directory.Delete(Path.GetDirectoryName(a)!, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void A_recording_does_not_start_while_it_cannot_be_told_which_jitdump_the_runtime_writes()
+    {
+        var (a, b, before) = StopWithALostAnswerThenMove();
+        try
+        {
+            // The stop still gets no answer, and the jitdumps have moved: the runtime may write the old file, or would
+            // start a new one. The recording is refused, and the runtime is not asked to start.
+            _sent.Clear();
+            var e = Assert.Throws<ProfilerUnavailableException>(ClrCodeMap.Acquire);
+            Assert.Contains(PathVariable, e.Message);
+            Assert.Equal([DisablePerfMap], _sent);
+            Assert.Single(Directory.GetFiles(a));
+            Assert.Empty(Directory.GetFiles(b));
+
+            // Once the runtime answers, the recording starts, with the new file.
+            RuntimeClient.SentHook = null;
+            ClrCodeMap.Acquire();
+            Assert.Equal(Path.Combine(b, $"jit-{Environment.ProcessId}.dump"), ClrCodeMap.JitDumpPath);
+            ClrCodeMap.Release();
+            Assert.Empty(Directory.GetFiles(a));
+            Assert.Empty(Directory.GetFiles(b));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(PathVariable, before);
+            try { Directory.Delete(Path.GetDirectoryName(a)!, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public void With_the_path_unchanged_a_recording_starts_whether_the_runtime_had_stopped_or_not()
+    {
+        // The runtime stopped, and says nothing: neither to this stop nor to the one the next recording tries first.
+        ClrCodeMap.Acquire();
+        LoseTheAnswerOf(DisablePerfMap, () => new TimeoutIOException());
+        ClrCodeMap.Release();
+        ClrCodeMap.Acquire(); // the runtime starts a new file, at the same path
+        RuntimeClient.SentHook = null;
+        try
+        {
+            Assert.Equal([DisablePerfMap, DisablePerfMap, EnablePerfMap], _sent);
+            MovedMarker(2);
+            Assert.Contains(NamesInTheJitDump(), n => n.Contains(nameof(MovedMarker), StringComparison.Ordinal));
+        }
+        finally { ClrCodeMap.Release(); }
+        Assert.False(File.Exists(ClrCodeMap.JitDumpPath));
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int MovedMarker(int x) => x + 3;
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static int KeptMarker(int x) => x + 1;

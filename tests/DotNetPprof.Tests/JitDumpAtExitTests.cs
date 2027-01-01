@@ -78,11 +78,12 @@ public sealed class JitDumpAtExitTests : IDisposable
     }
 
     [Fact]
-    public void A_recording_that_ended_leaves_no_handler_that_holds_the_assembly()
+    public void ClrCodeMap_leaves_no_ProcessExit_handler_that_holds_its_assembly_after_Release()
     {
         Assert.SkipUnless(Applies, "the runtime writes a jitdump on Linux and macOS");
         // An app may load dotnet-pprof into a context of its own and unload it: a handler left on ProcessExit would
-        // hold the assembly for the rest of the process. The child has the process-wide jitdump to itself.
+        // hold the assembly for the rest of the process. Only ClrCodeMap's handler is meant: Acquire and Release, not a
+        // whole recording (Pprof.Start keeps handlers of its own). The child has the process-wide jitdump to itself.
         RunChild("unload");
     }
 }

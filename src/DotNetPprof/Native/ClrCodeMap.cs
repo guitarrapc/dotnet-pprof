@@ -19,6 +19,8 @@ internal static class ClrCodeMap
     // writing the file. Also after a start or a stop whose outcome is not known.
     private static bool s_mayBeOn;
     // Where the runtime writes that jitdump: fixed when it is asked for, and kept for as long as it may be on.
+    // While s_mayBeOn without a recording, the runtime is in one of two states that cannot be told apart from here:
+    // it writes the file at s_path, or it has stopped and closed it. Every step from there must be right for both.
     private static volatile string? s_path;
     private static bool s_processEnds;
     private static EventHandler? s_onProcessExit;
@@ -51,8 +53,20 @@ internal static class ClrCodeMap
                 s_users++;
                 return;
             }
-            // A jitdump that may still be on from before is written where it was started: asked again, the runtime
-            // goes on with the same file.
+            if (s_mayBeOn)
+            {
+                // Left from a start or a stop whose outcome is not known: the runtime may still write the file at
+                // s_path, or it stopped and only its answer was lost. Asked to stop once more, it says which.
+                TurnOffAndDelete();
+                // Still not known. Asked to start, a runtime that writes goes on with its file at s_path, and one that
+                // had stopped starts a new file where the variable points now. Only if that is the same path is it
+                // known which file this recording has to read, and which one to delete after it.
+                if (s_mayBeOn && PathNow() != s_path)
+                    throw new ProfilerUnavailableException(
+                        "the OS sampler cannot name .NET methods under JIT: the runtime did not answer when an earlier recording " +
+                        $"asked it to stop its jitdump {s_path}, and still does not, and DOTNET_PerfMapJitDumpPath has changed since. " +
+                        "Whether the runtime writes that file or would start a new one cannot be told.");
+            }
             if (!s_mayBeOn) s_path = PathNow();
             WatchTheEnd();
             try
@@ -150,6 +164,16 @@ internal static class ClrCodeMap
     internal static bool ProcessEndsForTests
     {
         set { lock (Lock) s_processEnds = value; }
+    }
+
+    /// <summary>Tests only: forgets everything, as in a new process. The caller has stopped and deleted the jitdump.</summary>
+    internal static void ResetForTests()
+    {
+        lock (Lock)
+        {
+            (s_users, s_mayBeOn, s_processEnds) = (0, false, false);
+            Settle();
+        }
     }
 
     /// <summary>Tests only: whether the end of the process is watched.</summary>
