@@ -92,6 +92,23 @@ public sealed partial class SecurityTests : IDisposable
     }
 
     [Fact]
+    public void FileOwner_reads_the_owner_without_the_wrapper_of_libc()
+    {
+        if (!OperatingSystem.IsLinux()) { Assert.Skip("statx is Linux's"); return; }
+        var path = Path.Combine(_dir, "mine");
+        File.WriteAllText(path, "x");
+        FileOwner.NoStatxWrapper = true; // as with a glibc before 2.28
+        try
+        {
+            using var handle = File.OpenHandle(path);
+            Assert.True(FileOwner.OwnedByCurrentUser(handle));
+            Assert.True(FileOwner.OwnedByCurrentUser(path));
+            Assert.False(FileOwner.OwnedByCurrentUser(Path.Combine(_dir, "missing")));
+        }
+        finally { FileOwner.NoStatxWrapper = false; }
+    }
+
+    [Fact]
     public void FileOwner_rejects_a_file_owned_by_another_user()
     {
         if (!CanPlantForeignFile) { Assert.Skip("needs root to create a file owned by another user"); return; }

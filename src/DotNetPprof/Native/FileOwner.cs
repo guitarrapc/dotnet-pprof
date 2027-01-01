@@ -20,10 +20,37 @@ internal static unsafe partial class FileOwner
     [LibraryImport(Libc, EntryPoint = "geteuid")]
     private static partial uint GetEuid();
 
-    // statx(2), glibc >= 2.28 and musl >= 1.2.5 export the wrapper, so no per-architecture syscall number is needed.
+    // statx(2) (Linux 4.11). glibc >= 2.28 and musl >= 1.2.5 export the wrapper.
     // The struct has the same layout on every architecture: stx_uid is a u32 at offset 20.
     [LibraryImport(Libc, EntryPoint = "statx", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial int Statx(int dirfd, string path, int flags, uint mask, byte* buffer);
+    private static partial int StatxOfLibc(int dirfd, string path, int flags, uint mask, byte* buffer);
+
+    // A glibc before 2.28 (2018) has the system call but not the wrapper. syscall() only copies its arguments into
+    // the registers of a normal call, so a fixed signature is safe (as for perf_event_open in LinuxInterop).
+    [LibraryImport(Libc, EntryPoint = "syscall", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial long StatxSyscall(long number, int dirfd, string path, int flags, uint mask, byte* buffer);
+
+    /// <summary>Tests set it to take the path of a libc without the wrapper.</summary>
+    internal static bool NoStatxWrapper { get => s_noWrapper; set => s_noWrapper = value; }
+    private static bool s_noWrapper;
+
+    private static int Statx(int dirfd, string path, int flags, uint mask, byte* buffer)
+    {
+        if (!s_noWrapper)
+        {
+            try { return StatxOfLibc(dirfd, path, flags, mask, buffer); }
+            catch (EntryPointNotFoundException) { s_noWrapper = true; }
+        }
+        long number = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.X64 => 332,
+            Architecture.Arm64 or Architecture.LoongArch64 or Architecture.RiscV64 => 291,
+            Architecture.X86 => 383,
+            Architecture.Arm => 397,
+            _ => -1,
+        };
+        return number < 0 ? -1 : (int)StatxSyscall(number, dirfd, path, flags, mask, buffer);
+    }
 
     // macOS stat. The 64-bit-inode layout (st_uid is a u32 at offset 16) is the only one on arm64; on x64 its symbol
     // carries the $INODE64 suffix, as it does in .NET's own shim.
