@@ -1,0 +1,27 @@
+name: Temporary stress comparison
+on:
+  push:
+    branches: [claude/project-thread-s11w3r]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-latest]
+        part: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: new }
+      - uses: actions/checkout@v5
+        with: { path: old, ref: 44b5a50b8a55b73fd31c606baf315020e12a67b3 }
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: 10.0.x }
+      - run: |
+          for v in old new; do dotnet build $v/samples/SamplerStress -c Release -v q; done
+          for i in 1 2 3 4 5 6 7 8 9 10; do for v in old new; do
+            echo "RESULT $v $(perl -e 'alarm shift; exec @ARGV' 180 $v/samples/SamplerStress/bin/Release/net10.0/SamplerStress stress 30 2>&1 | tail -1) exit=$?"
+          done; done
