@@ -123,6 +123,33 @@ public partial class MacSamplerTests
         Assert.DoesNotContain(set.ThreadNames.Values, name => name is "dotnet-pprof sampler" or "dotnet-pprof reader");
     }
 
+    /// <summary>A thread's CPU time in the profile of a window of about 50 ms, which it works through. <paramref name="early"/>: the window opens before the loop looks at any thread.</summary>
+    private static (double Profile, double Window) ShortWindow(bool early)
+    {
+        static void Burn(int milliseconds) { for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < milliseconds;) { } }
+        var id = ProfilerThreads.CurrentId();
+        using var source = new MacCpuSource(1_000_000);
+        var start = Stopwatch.GetTimestamp();
+        source.Start();
+        start = source.OpenWindow(early ? start : Stopwatch.GetTimestamp());
+        Burn(50);
+        var end = source.CloseWindow(Stopwatch.GetTimestamp());
+        return (source.Stop().Stacks.Where(s => s.Tid == id).Sum(s => s.Value) / 1e6, Stopwatch.GetElapsedTime(start, end).TotalMilliseconds);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void What_a_thread_used_before_the_window_is_not_in_the_profile(bool early)
+    {
+        SkipElsewhere();
+        // It has far more CPU time behind it than the window is long.
+        while (ThreadCpuNanos() < 1_000_000_000) { }
+        var results = Enumerable.Range(0, 30).Select(_ => ShortWindow(early)).ToArray();
+        var wrong = results.Where(r => r.Profile > r.Window + 3).ToArray();
+        Assert.True(wrong.Length == 0, $"{wrong.Length} of {results.Length}: {string.Join(", ", wrong.Select(r => $"{r.Profile:0} ms in {r.Window:0} ms"))}");
+    }
+
     [Fact]
     public void Recordings_one_after_the_other_start_and_stop_while_the_GC_runs()
     {
