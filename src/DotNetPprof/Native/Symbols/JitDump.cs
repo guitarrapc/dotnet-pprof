@@ -48,10 +48,14 @@ internal static class JitDump
     public static Entries Read(string path)
     {
         byte[] data;
+        // Before the open: a FIFO of another user at this name would block it for ever.
+        if (!Native.FileOwner.MayOpen(path)) return new Entries();
         try
         {
             // The runtime may still be writing: read what is there, a torn last record is skipped.
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+            // The runtime writes this file as us; one owned by another user on a shared host was planted with false names.
+            if (!OperatingSystem.IsWindows() && !Native.FileOwner.OwnedByCurrentUser(file.SafeFileHandle)) return new Entries();
             data = new byte[file.Length];
             file.ReadExactly(data);
         }
