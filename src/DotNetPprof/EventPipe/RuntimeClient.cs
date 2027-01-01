@@ -105,7 +105,10 @@ internal static class RuntimeClient
             if (header[16] != ServerResponse || header[17] != Ok)
                 throw new ServerErrorException("The runtime refused a diagnostics command" +
                     (answer.Length >= 4 ? $": HRESULT 0x{BinaryPrimitives.ReadUInt32LittleEndian(answer):X8}." : "."));
-            socket.ReceiveTimeout = 0; // the events that follow may be far apart
+            // The events that follow may be far apart. After a command without events the runtime has closed its end
+            // already, and macOS refuses to set an option on such a socket (EINVAL): nothing is left to wait for then.
+            try { socket.ReceiveTimeout = 0; }
+            catch (SocketException) { }
             return (stream, answer);
         }
         catch (Exception e)
