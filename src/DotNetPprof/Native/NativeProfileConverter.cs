@@ -259,7 +259,8 @@ internal static class NativeProfileConverter
                 stack.Add(raw[i]);
                 continue;
             }
-            var below = frame(raw[i - 1], i > 1);
+            // What is below it now: the frame before it can have made way for its own caller (a loop in a loop).
+            var below = frame(stack[^1], stack.Count > 1);
             if (!(below.Osr && below.SystemName == tier0.SystemName)) stack.Add(raw[i]);
             if (stack.Count <= 64) complete |= 1UL << (stack.Count - 1);
             stack.Add(caller);
@@ -295,18 +296,18 @@ internal static class NativeProfileConverter
     private static ulong[] RepairHiddenCallers(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, Func<ulong, ulong?> callTarget, Func<ulong, bool> callsRuntime,
         ulong complete, bool osrStepsOverItsCaller, ref int repaired, out bool callerMissing)
     {
-        var result = new List<ulong>(stack.Length + 4);
-        var before = repaired;
+        List<ulong>? result = null; // only for a stack that changes
         callerMissing = false;
         for (var i = 0; i < stack.Length; i++)
         {
-            result.Add(stack[i]);
+            result?.Add(stack[i]);
             var f = frame(stack[i], i > 0);
             var open = osrStepsOverItsCaller && (i >= 64 || (complete >> i & 1) == 0);
             var twice = open && f.Osr && i + 1 < stack.Length && frame(stack[i + 1], true).SystemName == f.SystemName;
             var alone = open && !twice && i > 0 && f.Generated && frame(stack[i - 1], i > 1).Generated && callsRuntime(stack[i]);
             if (twice)
             {
+                result ??= [.. stack[..(i + 1)]];
                 i++;
                 repaired++;
             }
@@ -318,13 +319,16 @@ internal static class NativeProfileConverter
                 found = !hidden.Unnamed && !RuntimeFrames.IsStub(hidden);
                 if (twice || alone || hidden.SystemName != f.SystemName)
                 {
+                    result ??= [.. stack[..(i + 1)]];
                     result.Add(start + 1);
                     repaired++;
                 }
             }
-            // Main is called by the runtime: no caller of the app's is missing there.
-            if ((twice || alone) && f.Function != EntryPoint) callerMissing |= !found;
+            if (!(twice || alone) || found || f.Function == EntryPoint) continue; // Main is called by the runtime: no caller of the app's is missing there
+            // A loop in a loop: the caller that was stepped over is the optimized code of the outer loop's method, whose
+            // tier-0 code is the next frame. That is the same call, so no method is missing.
+            callerMissing |= !(i + 1 < stack.Length && frame(stack[i + 1], true).Generated && callsRuntime(stack[i + 1]));
         }
-        return repaired == before ? stack : [.. result];
+        return result is null ? stack : [.. result];
     }
 }

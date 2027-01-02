@@ -58,19 +58,25 @@ internal static class RuntimeFrames
         f.Mapping is { } mapping && files.Contains(Path.GetFileName(mapping.File), StringComparer.OrdinalIgnoreCase);
 
     // "libc" is libc.so.6, libc-2.31.so and libc.musl-x86_64.so.1, and "ld" ld-linux-x86-64.so.2 and ld-musl-x86_64.so.1, and
-    // not libcrypto.so, nor an app's libc-tools.so or dyld.Tools.dll.
-    private static bool IsIn(CodeMapping? mapping, string[] libraries)
+    // not libcrypto.so, nor an app's libc-tools.so. A .dll or .exe is an assembly or a program of the app, whatever its
+    // name begins with: libc.socket.dll, dyld.Tools.dll.
+    internal static bool IsIn(CodeMapping? mapping, string[] libraries)
     {
         if (mapping is null) return false;
         var name = Path.GetFileName(mapping.File.AsSpan());
+        if (name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return false;
         foreach (var library in libraries)
         {
             if (!name.StartsWith(library, StringComparison.Ordinal)) continue;
             var rest = name[library.Length..];
-            if (rest.IsEmpty || rest.StartsWith(".so") || rest.StartsWith(".dylib") || rest.StartsWith(".musl-") || rest.StartsWith("-linux") || rest.StartsWith("-musl-") ||
-                (rest.Length > 1 && rest[0] == '-' && char.IsAsciiDigit(rest[1])))
-                return true;
+            if (rest.IsEmpty || IsSharedObject(rest) || rest.SequenceEqual(".dylib")) return true;
+            // libc-2.31.so, ld-2.31.so, ld-linux-x86-64.so.2, ld-musl-x86_64.so.1, libc.musl-x86_64.so.1
+            var versioned = rest.Length > 1 && rest[0] == '-' && char.IsAsciiDigit(rest[1]);
+            if ((versioned || rest.StartsWith("-linux") || rest.StartsWith("-musl-") || rest.StartsWith(".musl-")) && rest.IndexOf(".so") is var so and >= 0 && IsSharedObject(rest[so..])) return true;
         }
         return false;
     }
+
+    // ".so" or ".so.6", not ".socket" or ".sources".
+    private static bool IsSharedObject(ReadOnlySpan<char> rest) => rest.StartsWith(".so") && (rest.Length == 3 || rest[3] == '.');
 }

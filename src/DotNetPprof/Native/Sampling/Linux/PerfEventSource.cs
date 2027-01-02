@@ -506,6 +506,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     internal static int? TestMaxTotalDataPages;
     private static long s_mappedDataPages;
 
+    /// <summary>Tests only: no part of the stacks is taken (<see cref="NativeRecording.TakeStacks"/>), as before there was any.</summary>
+    internal static bool TestNoStacks;
+
     /// <summary>Tests only: an mmap of more data pages than this fails with EPERM, like the locked-memory limit.</summary>
     internal static int? TestMaxDataPages;
 

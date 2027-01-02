@@ -143,7 +143,7 @@ internal sealed class NativeRecording
     /// </remarks>
     public void TakeStacks()
     {
-        if (!OperatingSystem.IsLinux() || !OsrCallers.Supported || _jitCode is null || _cpu is not PerfEventSource running) return;
+        if (!OperatingSystem.IsLinux() || !OsrCallers.Supported || _jitCode is null || _cpu is not PerfEventSource running || PerfEventSource.TestNoStacks) return;
         var source = new PerfEventSource((long)Interval.TotalNanoseconds, PerfEventSource.StackDataPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true, JitCode = _jitCode };
         try { Start(source); }
         catch (Exception e) // whatever it is: the sampler that runs is as good as it was

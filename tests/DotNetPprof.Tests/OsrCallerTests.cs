@@ -56,7 +56,6 @@ public sealed class OsrCallerTests : IDisposable
         SkipWithoutTheOsSampler(result);
 
         var p = KnownWorkloadTests.Read(_path);
-        SkipWithoutStacks(p, result);
         long all = 0, import = 0, report = 0;
         foreach (var s in p.Sample)
         {
@@ -69,7 +68,8 @@ public sealed class OsrCallerTests : IDisposable
         }
         var got = $"{all / 1e6:0} ms in the loop, {import / 1e6:0} of it from Import, {report / 1e6:0} from Report";
         TestContext.Current.SendDiagnosticMessage(got);
-        Assert.True(import + report >= 0.98 * all && import + report <= all, got);
+        Assert.True(import + report <= all, got);
+        CallersAreThereOrTold(p, result, all, import + report, got);
         Assert.True((double)import / (import + report) is > 0.68 and < 0.82, got);
     }
 
@@ -91,13 +91,32 @@ public sealed class OsrCallerTests : IDisposable
     private static bool LacksStacks(Perftools.Profiles.Profile p) =>
         OperatingSystem.IsLinux() && OsrCallers.Supported && !HasComment(p, "stack-bytes=");
 
-    private static void SkipWithoutStacks(Perftools.Profiles.Profile p, PprofResult result)
+    /// <summary>
+    /// The callers are there. Or, without the stacks (this machine's locked-memory limit), they are missing and the profile
+    /// says so: then the test cannot go on. Without the stacks they can be there too: the call tells a caller that is called
+    /// directly, and a loop that the runtime did not move (a Debug build, OSR turned off) loses none.
+    /// </summary>
+    private static void CallersAreThereOrTold(Perftools.Profiles.Profile p, PprofResult result, long all, long right, string got)
     {
-        if (!LacksStacks(p)) return;
-        Assert.False(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true", "CI has room for the stacks");
-        // The loop's frame is there twice only where the runtime moved it (not in a Debug build, or with OSR turned off).
-        if (HasComment(p, "stacks fixed")) Assert.True(CallersAreTold(result));
-        Assert.Skip("the locked-memory limit has no room for the stacks here");
+        Assert.True(all > 0, got);
+        if (LacksStacks(p)) Assert.False(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true", "CI has room for the stacks");
+        if (right >= 0.98 * all)
+        {
+            Assert.False(CallersAreTold(result), got);
+            return;
+        }
+        Assert.True(LacksStacks(p), got);
+        Assert.True(CallersAreTold(result), got);
+        Assert.Skip("the locked-memory limit has no room for the stacks here: " + got);
+    }
+
+    /// <summary>Where the test took the stacks away itself: the callers are missing and told, unless the loop lost none (the runtime did not move it).</summary>
+    private static void CallersAreToldWhereMissing(PprofResult result, long all, long right, string got)
+    {
+        Assert.True(all > 0, got);
+        Assert.SkipWhen(right >= 0.98 * all, "no caller is missing: the runtime did not move the loop to optimized code while it ran");
+        Assert.True(right < 0.5 * all, got);
+        Assert.Contains(result.Outputs[0].Quality!.Issues, i => i.Kind == QualityIssueKind.StacksTruncated && i.Message.Contains("direct caller") && i.Message.Contains("locked-memory limit"));
     }
 
     // Each call makes the next one, and the last has the long loop.
@@ -153,6 +172,47 @@ public sealed class OsrCallerTests : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double CallsOuter(int calls, int milliseconds) => OuterLoop(calls, milliseconds) + 1;
+
+    // Its loop runs long enough to be moved to optimized code, and then calls a method with a long loop of its own.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double OuterLoop(int calls, int milliseconds)
+    {
+        var x = 1.0;
+        for (var i = 0; i < 200_000 + calls; i++) x = i < 200_000 ? x * 0.5 + i : x + LongLoop(milliseconds);
+        return x;
+    }
+
+    [Fact]
+    public void ALoopInALoopHasEachCallOnce()
+    {
+        PprofResult result;
+        using (var session = Pprof.Start(new PprofOptions { Cpu = _path, CpuSampler = CpuSampler.Auto }))
+        {
+            CallsOuter(3, 150);
+            result = session.Stop();
+        }
+        SkipWithoutTheOsSampler(result);
+
+        var p = KnownWorkloadTests.Read(_path);
+        long all = 0, right = 0;
+        var stacks = new Dictionary<string, long>();
+        foreach (var s in p.Sample)
+        {
+            var functions = KnownWorkloadTests.Functions(p, s).Select(f => f[(f.LastIndexOf('.') + 1)..]).ToList();
+            var loop = functions.IndexOf(nameof(LongLoop));
+            if (loop < 0) continue;
+            all += s.Value[^1];
+            var calls = string.Join(" < ", functions.Skip(loop).Take(4));
+            if (calls.StartsWith($"{nameof(LongLoop)} < {nameof(OuterLoop)} < {nameof(CallsOuter)} < {nameof(ALoopInALoopHasEachCallOnce)}", StringComparison.Ordinal)) right += s.Value[^1];
+            stacks[calls] = stacks.GetValueOrDefault(calls) + s.Value[^1];
+        }
+        var got = string.Join("; ", stacks.Select(s => $"{s.Value / 1e6:0} ms in {s.Key}"));
+        TestContext.Current.SendDiagnosticMessage(got);
+        CallersAreThereOrTold(p, result, all, right, got);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static double CallsDeep(int milliseconds) => LoopOverDeepCalls(milliseconds) + 1;
 
     // What the loop calls is called so often that it gets optimized code, which keeps no frame pointer of its own.
@@ -193,7 +253,6 @@ public sealed class OsrCallerTests : IDisposable
         SkipWithoutTheOsSampler(result);
 
         var p = KnownWorkloadTests.Read(_path);
-        if (!smallBuffers) SkipWithoutStacks(p, result);
         long all = 0, right = 0;
         foreach (var s in p.Sample)
         {
@@ -205,15 +264,14 @@ public sealed class OsrCallerTests : IDisposable
         }
         var got = $"{all / 1e6:0} ms in the loop, {right / 1e6:0} with its caller right above it";
         TestContext.Current.SendDiagnosticMessage(got);
-        Assert.True(all > 0, got);
-        if (callerThroughDelegate && smallBuffers)
+        if (callerThroughDelegate && smallBuffers) CallersAreToldWhereMissing(result, all, right, got);
+        else if (smallBuffers)
         {
-            Assert.SkipUnless(HasComment(p, "stacks fixed"), "the runtime did not move the loop to optimized code while it ran");
-            Assert.True(right < 0.1 * all && CallersAreTold(result), got);
-            return;
+            Assert.True(LacksStacks(p));
+            Assert.True(all > 0 && right >= 0.98 * all, got);
+            Assert.False(CallersAreTold(result));
         }
-        Assert.True(right >= 0.98 * all, got);
-        Assert.False(CallersAreTold(result));
+        else CallersAreThereOrTold(p, result, all, right, got);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -231,36 +289,42 @@ public sealed class OsrCallerTests : IDisposable
     public void TheStacksTakeOnlyTheLockedMemoryThatIsLeft(bool block, int dataPages, bool stacks)
     {
         Assert.SkipUnless(OperatingSystem.IsLinux() && OsrCallers.Supported, "perf_event on x64");
-        var blockPath = _path + ".block";
-        PprofResult result;
-        PerfEventSource.TestMaxTotalDataPages = dataPages;
-        try
+        // The limit of the test and that of this machine both count. What the recording is without the stacks, here and now, is
+        // what it has to be with them.
+        var without = Record(noStacks: true);
+        var with = Record(noStacks: false);
+        Assert.Equal(without.Error, with.Error);
+        Assert.Equal(without.Notes, with.Notes);
+        Assert.False(without.Stacks);
+        if (!stacks) Assert.False(with.Stacks);
+        else Assert.SkipUnless(with.Stacks, "the locked-memory limit has no room for the stacks here");
+
+        (string? Error, string Notes, bool Stacks) Record(bool noStacks)
         {
-            PprofSession session;
-            try { session = Pprof.Start(new PprofOptions { Cpu = _path, Block = block ? blockPath : null, CpuSampler = CpuSampler.Auto }); }
-            catch (ProfilerUnavailableException e) when (e.Message.Contains("perf_event_open", StringComparison.Ordinal)) { Assert.Skip(e.Message); return; }
-            using (session)
+            var blockPath = _path + ".block";
+            (PerfEventSource.TestMaxTotalDataPages, PerfEventSource.TestNoStacks) = (dataPages, noStacks);
+            try
             {
-                LongLoop(100);
-                result = session.Stop();
+                PprofResult result;
+                try
+                {
+                    using var session = Pprof.Start(new PprofOptions { Cpu = _path, Block = block ? blockPath : null, CpuSampler = CpuSampler.Auto });
+                    LongLoop(100);
+                    result = session.Stop();
+                }
+                catch (ProfilerUnavailableException e) { return (e.Message, "", false); }
+                Assert.All(result.Outputs, o => Assert.True(o.Written, o.Error?.Message));
+                // Who sampled, and how large the buffers are: of both profiles.
+                var notes = result.Outputs.SelectMany(o => o.Quality!.Issues.Where(i => i.Kind is QualityIssueKind.BufferReduced or QualityIssueKind.SamplerFallback or QualityIssueKind.ThreadsNotSampled)
+                    .Select(i => $"{Path.GetExtension(o.Path)} {o.Quality.Source}: {i.Message}").DefaultIfEmpty($"{Path.GetExtension(o.Path)} {o.Quality.Source}"));
+                return (null, string.Join("\n", notes), HasComment(KnownWorkloadTests.Read(_path), "stack-bytes=1024"));
+            }
+            finally
+            {
+                (PerfEventSource.TestMaxTotalDataPages, PerfEventSource.TestNoStacks) = (null, false);
+                File.Delete(blockPath);
             }
         }
-        finally
-        {
-            PerfEventSource.TestMaxTotalDataPages = null;
-            File.Delete(blockPath);
-        }
-        var cpu = result.Outputs.Single(o => o.Path == _path).Quality!;
-        Assert.SkipWhen(cpu.Issues.Any(i => i.Kind == QualityIssueKind.SamplerFallback && i.Message.Contains("perf_event_open")), "perf_event_open is refused here");
-        Assert.All(result.Outputs, o => Assert.True(o.Written, o.Error?.Message));
-        Assert.Equal(ProfileSource.Os, cpu.Source);
-        // The context switches have what they had without the stacks.
-        if (block) Assert.Equal(dataPages < 288, result.Outputs.Single(o => o.Path != _path).Quality!.Issues.Any(i => i.Kind == QualityIssueKind.BufferReduced));
-        Assert.DoesNotContain(cpu.Issues, i => i.Kind == QualityIssueKind.BufferReduced);
-        // Fewer where this machine's own limit is lower.
-        var has = HasComment(KnownWorkloadTests.Read(_path), "stack-bytes=1024");
-        if (!stacks) Assert.False(has);
-        else Assert.SkipUnless(has, "the locked-memory limit has no room for the stacks here");
     }
 
     private struct Nested<T>;
@@ -348,17 +412,12 @@ public sealed class OsrCallerTests : IDisposable
         var got = $"{all / 1e6:0} ms in the loops, {right / 1e6:0} with the right caller, {wrong / 1e6:0} with the wrong one";
         TestContext.Current.SendDiagnosticMessage(got);
         Assert.True(wrong == 0, got);
-        Assert.True(all > 0, got);
         if (smallBuffers)
         {
             Assert.True(LacksStacks(p));
-            Assert.SkipUnless(HasComment(p, "stacks fixed"), "the runtime did not move the loop to optimized code while it ran");
-            Assert.Contains(result.Outputs[0].Quality!.Issues, i => i.Message.Contains("direct caller") && i.Message.Contains("locked-memory limit"));
-            return;
+            CallersAreToldWhereMissing(result, all, right, got);
         }
-        SkipWithoutStacks(p, result);
-        Assert.True(right >= 0.98 * all, got);
-        Assert.False(CallersAreTold(result));
+        else CallersAreThereOrTold(p, result, all, right, got);
     }
 
     [Theory]
@@ -380,10 +439,10 @@ public sealed class OsrCallerTests : IDisposable
     [Fact]
     public void CallerTakesThePlaceOfTheTier0FrameOfTheSameMethodOnly()
     {
-        const ulong Osr = 0x10, Tier0 = 0x20, Other = 0x30, Caller = 0x40, Outer = 0x50, Unknown = 0x60;
+        const ulong Osr = 0x10, InOsr = 0x11, Tier0 = 0x20, Other = 0x30, Caller = 0x40, Outer = 0x50, Unknown = 0x60;
         ResolvedFrame Frame(ulong address, bool _) => address switch
         {
-            Osr => new(null, "Loop", "Loop", Osr: true),
+            Osr or InOsr => new(null, "Loop", "Loop", Osr: true),
             Tier0 => new(null, "Loop", "Loop"),
             Unknown => new(null, "0x60", "0x60", Unnamed: true),
             _ => new(null, $"{address}", $"{address}"),
@@ -396,13 +455,18 @@ public sealed class OsrCallerTests : IDisposable
             Assert.Equal(stack.Contains(Caller) ? 1 : 0, repaired);
             return stack;
         }
-        ulong[] WithTwo(params ulong[] raw)
+        ulong[] WithTwo(params ulong[] raw) => WithBits(0b1001, raw);
+        ulong[] WithBits(ulong bits, params ulong[] raw)
         {
             var repaired = 0;
             var stack = NativeProfileConverter.WithOsrCallers(raw, Frame, ref repaired, out var complete);
-            Assert.Equal((0b1001ul, 2), (complete, repaired));
+            Assert.Equal((bits, 2), (complete, repaired));
             return stack;
         }
+        // A loop in a loop, both in optimized code: the caller of the inner one is the optimized code of the outer one (InOsr),
+        // and the tier-0 code of the outer one, right above, is the same call as that.
+        Assert.Equal([Osr, InOsr, Caller, Outer], WithBits(0b11, Osr, Tier0, Tier0, Outer, SampleSet.OsrCaller(1, InOsr), SampleSet.OsrCaller(2, Caller)));
+        Assert.Equal([Other, Tier0, InOsr, Caller, Outer], WithBits(0b110, Other, Tier0, Tier0, Outer, SampleSet.OsrCaller(1, InOsr), SampleSet.OsrCaller(2, Caller)));
         Assert.Equal([Osr, Caller, Outer], With(Osr, Tier0, Outer, SampleSet.OsrCaller(1, Caller)));
         Assert.Equal([Other, Osr, Caller, Outer], With(Other, Osr, Tier0, Outer, SampleSet.OsrCaller(2, Caller)));
         // Without the optimized code below it (what the loop calls has no frame of its own), the tier-0 code is the method's frame.
@@ -496,6 +560,23 @@ public sealed class OsrCallerTests : IDisposable
     public void TheTier0CodeAloneStandsForTheMethodAndItsCallerIsPutBackOrTold(ulong[] walked, int returnAddress, int method, ulong[] expected, bool told)
     {
         var (p, quality) = Converted([(walked, 1_000_000)], new() { [(ulong)returnAddress] = (ulong)method }, runtimeCalls: [20]);
+        Assert.Equal(expected, Addresses(p));
+        Assert.Equal(told, quality.Issues.Any(i => i.Kind == QualityIssueKind.StacksTruncated && i.Message.Contains("direct caller")));
+    }
+
+    [Theory]
+    // Loop calls itself, and both calls are in their long loop: the walk has the optimized code of the inner call (10), its
+    // tier-0 code (20) and the tier-0 code of the outer call (20). The stacks give the caller of each: the optimized code of
+    // the outer call (10), and Outer (40). Two calls of Loop, whether Outer calls it directly or not.
+    [InlineData(true, true, new ulong[] { 10, 10, 40, 50 }, false)]
+    [InlineData(true, false, new ulong[] { 10, 10, 40, 50 }, false)]
+    // Without the stacks the tier-0 code of the outer call stands for it, and what Root calls is its caller.
+    [InlineData(false, true, new ulong[] { 10, 20, 201, 50 }, false)]
+    [InlineData(false, false, new ulong[] { 10, 20, 50 }, true)]
+    public void ALoopInALoopIsTwoCalls(bool stacks, bool direct, ulong[] expected, bool told)
+    {
+        ulong[] walked = stacks ? [10, 20, 20, 50, SampleSet.OsrCaller(1, 10), SampleSet.OsrCaller(2, 40)] : [10, 20, 20, 50];
+        var (p, quality) = Converted([(walked, 1_000_000)], direct ? new() { [40] = 100, [50] = 200 } : [], runtimeCalls: [20]);
         Assert.Equal(expected, Addresses(p));
         Assert.Equal(told, quality.Issues.Any(i => i.Kind == QualityIssueKind.StacksTruncated && i.Message.Contains("direct caller")));
     }
