@@ -273,26 +273,31 @@ public partial class MacSamplerTests
         for (var i = 0; i < 40 && inOrder < 10; i++)
         {
             // The loop sees this thread for the first time when the window is open, or before it. A busy machine can turn that
-            // around, so the thread's first record says which it was, and only the rounds in the order that is meant count.
-            var first = long.MaxValue;
+            // around, so the thread's records say which it was, and only the rounds in the order that is meant count.
+            var records = new List<(uint Flags, long Time, long Cpu)>();
             using var source = new MacCpuSource(1_000_000)
             {
                 FirstLookDelayNanos = lateLook ? 30_000_000u : 0,
-                RecordHook = (_, tid, time, _) => { if (unchecked((int)tid) == id) first = Math.Min(first, time); },
+                RecordHook = (flags, tid, time, cpu) => { if (unchecked((int)tid) == id && flags != MacCpuSource.Name) records.Add((flags, time, (long)cpu)); },
             };
             source.Start();
             if (!lateLook) Burn(20);
-            var used = ThreadCpuNanos();
+            var before = ThreadCpuNanos();
             var start = source.OpenWindow(Stopwatch.GetTimestamp());
+            var opened = ThreadCpuNanos();
             Burn(100);
             var end = source.CloseWindow(Stopwatch.GetTimestamp());
-            used = ThreadCpuNanos() - used;
             var mine = source.Stop().Stacks.Where(s => s.Tid == id).ToArray();
-            Assert.InRange(mine.Sum(s => s.Value) / 1e6, 0, used / 1e6 + 1);
-            if (lateLook ? first <= start || first > end : first > start) continue;
+            var inside = records.Where(r => r.Time >= start && r.Time <= end).ToArray();
+            // The thread has what it used from the opening to its last record in the window. That can be long before the end: on a
+            // busy machine the loop itself waits for a core.
+            var last = inside.Length == 0 ? opened : inside.Max(r => r.Cpu);
+            var sum = mine.Sum(s => s.Value);
+            Assert.True(sum <= last - before + 100_000 && sum >= last - opened - 100_000,
+                $"{sum / 1e6} ms in the profile; until the last of {inside.Length} records in the window the thread used {(last - opened) / 1e6} to {(last - before) / 1e6} ms");
+            if (records.Count == 0 || records[0].Time > start != lateLook || inside.Count(r => (r.Flags & MacCpuSource.Running) != 0) < 2 || last - opened < 10_000_000) continue;
             inOrder++;
-            Assert.Contains(mine, s => !s.Stack.Contains(SampleSet.WithoutSampleFrame));
-            Assert.True(mine.Sum(s => s.Value) > used * 0.5);
+            Assert.Contains(mine, s => !s.Stack.Contains(SampleSet.WithoutSampleFrame) && s.Value > 0);
         }
         Assert.Equal(10, inOrder);
     }
