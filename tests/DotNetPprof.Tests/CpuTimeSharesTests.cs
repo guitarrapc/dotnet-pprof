@@ -139,6 +139,134 @@ public class CpuTimeSharesTests
     }
 
     [Fact]
+    public void AThreadThatCouldNotBeReadAtFirstDoesNotStartAtZero()
+    {
+        // 5 s of CPU time 20 ms after the first reading: it was there before. It counts from the reading that has it.
+        const long Ms = 1_000_000;
+        var log = ThreadCpuLog.Of((0, []), (20 * Ms, [(1, 5000 * Ms)]), (40 * Ms, [(1, 5020 * Ms)]));
+        var shares = CpuTimeShares.Of(log.Ticks, log.Threads[1], [], 1000 * Ms, nanosPerTick: 1);
+        Assert.Equal(20.0 * Ms, shares.Unsampled, 6);
+    }
+
+    [Fact]
+    public void AReadingThatFailedLeavesItsSamplesToTheNextOne()
+    {
+        // All the samples are from before the failed reading, and the CPU time of the gap is theirs.
+        var shares = Shares([5000, ThreadCpuLog.Unread, 5020], Samples(0, 20));
+        Assert.Equal(20, shares.Nanos.Sum(), 6);
+        Assert.Equal((0, 0), (shares.Unsampled, shares.Uncorrected));
+        // Two in a row, and samples on both sides of them.
+        shares = Shares([5000, ThreadCpuLog.Unread, ThreadCpuLog.Unread, 5030, 5050], [.. Samples(0, 10), .. Samples(40, 40)]);
+        Assert.Equal(50, shares.Nanos.Sum(), 6);
+        Assert.Equal(30, shares.Nanos[..30].Sum(), 6);
+        // A single sample: it takes the CPU time between the two readings that did not fail.
+        shares = Shares([5000, ThreadCpuLog.Unread, 5040], new Sample(5, 10, true));
+        Assert.Equal((40.0, 0.0), (shares.Nanos.Sum(), shares.Unsampled));
+        // Nothing used: the samples have no time then either.
+        Assert.Equal(0, Shares([5000, ThreadCpuLog.Unread, 5000], Samples(0, 20)).Nanos.Sum());
+    }
+
+    [Fact]
+    public void AThreadWhoseLastReadingsFailedStaysAsSampled()
+    {
+        var shares = Shares([0, 20, ThreadCpuLog.Unread], Samples(0, 40));
+        Assert.Equal((40.0, 20.0), (shares.Nanos.Sum(), shares.Uncorrected));
+        shares = Shares([0, 20, ThreadCpuLog.Unread, null], Samples(0, 50));
+        Assert.Equal((50.0, 30.0), (shares.Nanos.Sum(), shares.Uncorrected));
+    }
+
+    [Fact]
+    public void AThreadWhoseFirstReadingFailedDoesNotStartAtZero()
+    {
+        // It was there before the recording: what of the 15 ms is from before nobody knows.
+        var shares = Shares([ThreadCpuLog.Unread, 15, 35], Samples(0, 40));
+        Assert.Equal((40.0, 20.0), (shares.Nanos.Sum(), shares.Uncorrected));
+        // One that began during the recording does, also when its first reading failed.
+        shares = Shares([null, ThreadCpuLog.Unread, 30], Samples(10, 30));
+        Assert.Equal((30.0, 0.0), (shares.Nanos.Sum(), shares.Uncorrected));
+    }
+
+    [Theory]
+    [InlineData(15)] // more than the thread before it had
+    [InlineData(5)]
+    public void AThreadThatGetsTheIdOfOneThatEndedStartsAtZero(long used)
+    {
+        var shares = Shares([10, null, used], Samples(25, (int)used));
+        Assert.Equal(used, shares.Nanos.Sum(), 6);
+        Assert.Equal(0, shares.Uncorrected);
+    }
+
+    [Fact]
+    public void TimeThatWaitsForSamplesIsNotTheNextThreadsWithTheSameId()
+    {
+        // The first thread used 20 ms without a sample and ended. The second one has 15 ms, and samples for all of it.
+        var shares = Shares([0, 20, null, 15], Samples(45, 15));
+        Assert.Equal((15.0, 20.0), (shares.Nanos.Sum(), shares.Unsampled));
+        // With samples right before, the first one's time goes back to them as far as it can, and nothing to the second.
+        shares = Shares([0, 20, 30, null, 15], [.. Samples(0, 20), .. Samples(65, 15)]);
+        Assert.Equal(15, shares.Nanos[20..].Sum(), 6);
+        Assert.Equal(30, shares.Nanos[..20].Sum() + shares.Unsampled, 6);
+        // What the second one used without a sample does not go back to the samples of the first.
+        shares = Shares([0, 20, null, 15], Samples(0, 20));
+        Assert.Equal((20.0, 15.0), (shares.Nanos.Sum(), shares.Unsampled));
+    }
+
+    [Theory]
+    [InlineData(true)]  // the reading at which the first one was gone failed
+    [InlineData(false)] // or both were there, one reading after the other
+    public void AnIdThatIsUsedAgainBetweenTwoReadingsIsAnotherThread(bool failed)
+    {
+        // The first thread had 5 s and used 20 ms more without a sample. The second one has 15 ms, and samples for all of it.
+        var shares = failed ? Shares([5000, 5020, ThreadCpuLog.Unread, 15], Samples(45, 15)) : Shares([5000, 5020, 15], Samples(25, 15));
+        Assert.Equal((15.0, 20.0, 0.0), (shares.Nanos.Sum(), shares.Unsampled, shares.Uncorrected));
+        // And it goes on from there.
+        shares = failed ? Shares([5000, 5020, ThreadCpuLog.Unread, 15, 35], Samples(45, 35)) : Shares([5000, 5020, 15, 35], Samples(25, 35));
+        Assert.Equal(35, shares.Nanos.Sum(), 6);
+        // The first one's time stays near the samples that it had, and the second one's does not go there.
+        shares = failed ? Shares([0, 20, ThreadCpuLog.Unread, 15], Samples(0, 20)) : Shares([0, 20, 15], Samples(0, 20));
+        Assert.Equal((20.0, 15.0), (shares.Nanos.Sum(), shares.Unsampled));
+    }
+
+    [Fact]
+    public void AReadingThatFailedIsSpreadByTheTimeBetweenTheReadings()
+    {
+        // One core of two all the time, and the readings get further apart.
+        var log = ThreadCpuLog.Of((0, [(1, 0)]), (20, [(1, 20)]), (40, [(1, 40)]), (60, [(1, ThreadCpuLog.Unread)]), (260, [(1, 260)]));
+        Assert.DoesNotContain(true, CpuTimeShares.ShortOfCores(log.Ticks, log.Threads.Values, [(log.Threads[1], Samples(0, 260))], 2, nanosPerTick: 1));
+    }
+
+    [Fact]
+    public void AThreadWithMoreTimeThanSinceItsIdWasFreeIsNotNew()
+    {
+        const long Ms = 1_000_000;
+        var log = ThreadCpuLog.Of((0, [(1, 0)]), (1000 * Ms, [(1, 10 * Ms)]), (1020 * Ms, []), (1040 * Ms, [(1, 500 * Ms)]), (1060 * Ms, [(1, 520 * Ms)]));
+        Assert.Equal(30.0 * Ms, CpuTimeShares.Of(log.Ticks, log.Threads[1], [], 1000 * Ms, nanosPerTick: 1).Unsampled, 6);
+    }
+
+    [Fact]
+    public void AReadingThatFailedDoesNotLookLikeBusyCores()
+    {
+        // One core of two, all the time. The time of the gap is not all in the reading after it.
+        long[] cpu = [0, 20, 40, ThreadCpuLog.Unread, ThreadCpuLog.Unread, ThreadCpuLog.Unread, 120, 140];
+        Assert.DoesNotContain(true, ShortOfCores(2, [cpu], Samples(0, 140)).Short);
+    }
+
+    [Fact]
+    public void AThreadWhoseTimeCannotBeReadIsNotGone()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "/proc");
+        var tid = ProfilerThreads.CurrentId();
+        using var source = new LinuxThreadCpu(Environment.ProcessId) { FailingThread = tid };
+        var nanos = new Dictionary<int, long>();
+        source.Read(nanos);
+        Assert.Equal(ThreadCpuLog.Unread, nanos[tid]);
+        Assert.True(nanos.Values.Count(n => n >= 0) > 0);
+        source.FailingThread = 0;
+        source.Read(nanos);
+        Assert.True(nanos[tid] > 0);
+    }
+
+    [Fact]
     public void TheEndOfAThreadThatNobodyReadStaysAsSampled()
     {
         // There for two readings, gone at the third: what it used after the second is not known.

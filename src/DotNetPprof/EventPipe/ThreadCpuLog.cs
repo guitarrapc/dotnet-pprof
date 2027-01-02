@@ -24,6 +24,9 @@ internal sealed class ThreadCpuLog : IDisposable
     /// <summary>A thread that was there at the reading before and is gone now.</summary>
     public const long Gone = -1;
 
+    /// <summary>A thread that was there at this reading, but its CPU time could not be read (on Linux: no free file descriptor).</summary>
+    public const long Unread = -2;
+
     private readonly IThreadCpuSource _source;
     private readonly List<long> _ticks = [];
     private readonly Dictionary<int, ThreadCpu> _threads = [];
@@ -180,8 +183,9 @@ internal sealed class ThreadCpuLog : IDisposable
             foreach (var (tid, nanos) in _now)
             {
                 if (!_threads.TryGetValue(tid, out var thread)) _threads[tid] = thread = new ThreadCpu(_source.Name(tid));
-                // Only what changed is kept: most threads of a process do nothing most of the time.
-                if (thread.Values.Count == 0 || thread.Values[^1].Nanos != nanos) thread.Values.Add((reading, nanos));
+                // Only what changed is kept: most threads of a process do nothing most of the time. A reading that failed is always
+                // kept, as one that is missing here had the value of the one before.
+                if (thread.Values.Count == 0 || thread.Values[^1].Nanos != nanos || nanos == Unread) thread.Values.Add((reading, nanos));
             }
             foreach (var (tid, thread) in _threads)
                 if (thread.Values[^1].Nanos != Gone && !_now.ContainsKey(tid)) thread.Values.Add((reading, Gone));
@@ -197,7 +201,7 @@ internal sealed class ThreadCpuLog : IDisposable
     }
 }
 
-/// <summary>The readings of one thread: its CPU nanoseconds at the readings where the value changed, oldest first.</summary>
+/// <summary>The readings of one thread: its CPU nanoseconds at the readings where the value changed (or <see cref="ThreadCpuLog.Gone"/>), and every <see cref="ThreadCpuLog.Unread"/> one, oldest first.</summary>
 internal sealed class ThreadCpu(string? name)
 {
     public string? Name { get; set; } = name;
@@ -206,7 +210,10 @@ internal sealed class ThreadCpu(string? name)
 
 internal interface IThreadCpuSource : IDisposable
 {
-    /// <summary>The CPU nanoseconds so far of every thread that the process has now, by OS thread id.</summary>
+    /// <summary>
+    /// The CPU nanoseconds so far of every thread that the process has now, by OS thread id. <see cref="ThreadCpuLog.Unread"/>
+    /// for a thread that is there and whose time cannot be read: one that is left out is taken to have ended.
+    /// </summary>
     void Read(Dictionary<int, long> nanos);
 
     /// <summary>The name of a thread that the last reading had, where the OS knows one.</summary>
@@ -221,6 +228,9 @@ internal sealed class LinuxThreadCpu(int pid) : IThreadCpuSource
 {
     private readonly string _tasks = $"/proc/{pid}/task";
 
+    /// <summary>For tests: reading this thread fails as without a free file descriptor.</summary>
+    internal int FailingThread;
+
     public void Read(Dictionary<int, long> nanos)
     {
         Span<byte> buffer = stackalloc byte[64];
@@ -229,13 +239,17 @@ internal sealed class LinuxThreadCpu(int pid) : IThreadCpuSource
             if (!int.TryParse(Path.GetFileName(dir.AsSpan()), out var tid)) continue;
             try
             {
+                if (tid == FailingThread) throw new IOException("(test)");
                 using var file = File.OpenHandle(dir + "/schedstat");
                 var read = RandomAccess.Read(file, buffer, 0);
                 var text = buffer[..read];
                 var space = text.IndexOf((byte)' ');
                 if (space > 0 && System.Buffers.Text.Utf8Parser.TryParse(text[..space], out long value, out _)) nanos[tid] = value;
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } // the thread ended meanwhile
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (Directory.Exists(dir)) nanos[tid] = ThreadCpuLog.Unread; // else it ended meanwhile
+            }
         }
     }
 
@@ -268,6 +282,7 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
     private readonly int _pid;
     private readonly nint _process;
     private readonly Dictionary<int, nint> _handles = [];
+    private readonly HashSet<int> _unopened = []; // in the last list, and no handle could be had
     private long _listed;
     private int _readings;
 
@@ -283,6 +298,7 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
         if (_readings++ < 3 || Stopwatch.GetElapsedTime(_listed) >= ListEvery)
         {
             _listed = Stopwatch.GetTimestamp();
+            _unopened.Clear();
             if (!ListFromSnapshot())
             {
                 using var process = Process.GetProcessById(_pid);
@@ -290,7 +306,8 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
             }
         }
         foreach (var (tid, handle) in _handles)
-            if (QueryThreadCycleTime(handle, out var c) != 0) cycles[tid] = (long)c;
+            cycles[tid] = QueryThreadCycleTime(handle, out var c) != 0 ? (long)c : ThreadCpuLog.Unread;
+        foreach (var tid in _unopened) cycles[tid] = ThreadCpuLog.Unread; // one that has ended is not in the next list
     }
 
     private bool ListFromSnapshot()
@@ -324,8 +341,8 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
     {
         if (_handles.ContainsKey(tid)) return;
         var handle = OpenThread(ThreadQueryLimitedInformation, 0, (uint)tid);
-        if (handle == 0) return;
-        _handles[tid] = handle;
+        if (handle == 0) _unopened.Add(tid);
+        else _handles[tid] = handle;
     }
 
     public void Finish(IReadOnlyDictionary<int, ThreadCpu> threads)
@@ -333,7 +350,7 @@ internal sealed unsafe partial class WindowsThreadCpu : IThreadCpuSource
         var perCycle = s_nanosPerCycle.Value;
         foreach (var thread in threads.Values)
             for (var i = 0; i < thread.Values.Count; i++)
-                if (thread.Values[i].Nanos != ThreadCpuLog.Gone)
+                if (thread.Values[i].Nanos >= 0) // neither Gone nor Unread
                     thread.Values[i] = (thread.Values[i].Reading, (long)(thread.Values[i].Nanos * perCycle));
     }
 
@@ -432,9 +449,13 @@ internal sealed unsafe partial class MacThreadCpu : IThreadCpuSource
         ThreadInfo info;
         for (var i = 0; i < count; i++)
         {
-            if (proc_pidinfo(_pid, ThreadId64Info, _ids[i], &info, sizeof(ThreadInfo)) < sizeof(ThreadInfo)) continue; // ended meanwhile
             // The runtime writes the 64-bit id, and TraceEvent keeps its low half.
             var tid = unchecked((int)_ids[i]);
+            if (proc_pidinfo(_pid, ThreadId64Info, _ids[i], &info, sizeof(ThreadInfo)) < sizeof(ThreadInfo))
+            {
+                nanos[tid] = ThreadCpuLog.Unread; // one that ended meanwhile is not in the next list
+                continue;
+            }
             nanos[tid] = (long)(info.UserTime + info.SystemTime);
             if (!_names.ContainsKey(tid))
             {
