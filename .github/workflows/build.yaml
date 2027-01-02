@@ -33,6 +33,13 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Allow perf_event
+        if: runner.os == 'Linux'
+        # Ubuntu has paranoid 4, with which the tests of the OS sampler are skipped. The locked memory: room for the parts of
+        # the stacks (1 MB per CPU beside the other buffers), whatever the runner's ulimit -l is.
+        run: |
+          ulimit -l
+          sudo sysctl kernel.perf_event_paranoid=1 kernel.perf_event_mlock_kb=4096
       - name: Unit tests
         shell: bash
         run: dotnet test tests/DotNetPprof.Tests -c Release

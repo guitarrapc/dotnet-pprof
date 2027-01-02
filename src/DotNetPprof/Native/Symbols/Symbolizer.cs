@@ -22,9 +22,10 @@ internal sealed class CodeMapping
 /// <param name="SourceFile">The source file from the file's DWARF line table (NativeAOT code, native libraries with debug info).</param>
 /// <param name="SourceLine">The line in <paramref name="SourceFile"/>.</param>
 /// <param name="Reused">Its memory had another method before or after it (<see cref="JitCodeHistory"/>): the address alone does not tell its line.</param>
+/// <param name="Generated">Code that the runtime or the app generated (JIT code, ReadyToRun code, stubs), named by the jitdump or the perf map.</param>
 /// <param name="Unnamed">No symbol was found: <paramref name="Function"/> is the mapping's label or the address.</param>
 internal readonly record struct ResolvedFrame(CodeMapping? Mapping, string Function, string SystemName, bool Osr = false,
-    string? SourceFile = null, int SourceLine = 0, bool Unnamed = false, bool Reused = false);
+    string? SourceFile = null, int SourceLine = 0, bool Unnamed = false, bool Reused = false, bool Generated = false);
 
 /// <summary>
 /// The shared half of a native profile, next to <see cref="Sampling.ISampleSource"/>: it turns raw addresses
@@ -48,6 +49,12 @@ internal interface ISymbolizer
     /// <paramref name="epoch"/> (<see cref="JitCodeHistory"/>).
     /// </summary>
     ulong? CallTarget(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch);
+
+    /// <summary>
+    /// Whether the call just before <paramref name="returnAddress"/>, in generated code, goes into the native code of the .NET
+    /// runtime (a helper of the JIT), where that can be read (x64 on Linux and macOS).
+    /// </summary>
+    bool CallsRuntime(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch) => false;
 
     /// <summary>The executable of the process, also when no frame is in it; null when it is not known.</summary>
     CodeMapping? MainMapping { get; }

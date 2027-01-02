@@ -211,6 +211,15 @@ public class MacCpuSourceTests
         Assert.Equal(50, Value(1, 2, SampleSet.TruncatedFrame, 9 | SampleSet.LinkRegisterTag));
         Assert.Equal(1, _set.Truncated);
     }
+
+    [Fact]
+    public void A_cut_stack_has_its_mark_before_the_callers_of_osr_methods()
+    {
+        _source.Take(Sample | MacCpuSource.CallersMissing, 7, 20, 50, [1, 2, 3, SampleSet.OsrCaller(1, 9)]);
+        _source.Take(MacCpuSource.Ended, 7, 30, 50, []);
+        Assert.Equal(50, Value(1, 2, 3, SampleSet.TruncatedFrame, SampleSet.OsrCaller(1, 9)));
+        Assert.Equal(1, _set.Truncated);
+    }
 }
 
 /// <summary>The sampler itself (macOS). samples/SamplerStress has the checks that take longer.</summary>

@@ -53,8 +53,10 @@ public enum QualityIssueKind
     /// </summary>
     Throttled,
     /// <summary>
-    /// Stacks deeper than the sampler walks: their outer callers are missing (the root frame is <c>[truncated]</c>).
-    /// The flat values are right, so it does not degrade the profile; deep stacks (a test host, ASP.NET) are common.
+    /// Some stacks lack callers. Stacks deeper than the sampler walks lack the outer ones (the root frame is
+    /// <c>[truncated]</c>); deep stacks (a test host, ASP.NET) are common. Or more than 1 % of the time is in methods with a
+    /// long loop, which the runtime moved to optimized code while it ran, whose direct caller is not known: it alone is left
+    /// out, without a mark in the stack. The detail says which. The flat values are right, so it does not degrade the profile.
     /// </summary>
     StacksTruncated,
     /// <summary>

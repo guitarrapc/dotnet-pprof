@@ -21,7 +21,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private const int BufferWords = 1 << 15;
 
     // The flags of a record (native/dotnet_pprof_sampler.c).
-    internal const uint Running = 1, CallersMissing = 2, Link = 4, Name = 8, Ended = 16;
+    internal const uint Running = 1, CallersMissing = 2, Link = 4, Name = 8, Ended = 16, Stack = 32;
     private const int HeaderWords = 4;
 
     /// <summary>So many samples share their CPU time: enough for any work between two waits that has few, and still local in work that goes on.</summary>
@@ -49,7 +49,18 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private readonly long _periodNanos;
 
     /// <summary>The methods that take memory of earlier ones.</summary>
-    public JitCodeHistory? JitCode { get; init; }
+    public JitCodeHistory? JitCode
+    {
+        get => _jitCode;
+        init
+        {
+            _jitCode = value;
+            if (value is not null && OsrCallers.Supported) _osrCallers = new OsrCallers(value);
+        }
+    }
+    private readonly JitCodeHistory? _jitCode;
+    private readonly OsrCallers? _osrCallers;
+    private ulong[] _withCallers = [];
 
     private readonly SampleSet _set;
     private readonly Action? _onDrain;
@@ -242,10 +253,23 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             for (var rest = _buffer.AsSpan(0, (int)(bytes / sizeof(ulong))); rest.Length > 0;)
             {
                 var words = (int)((uint)rest[0] / sizeof(ulong));
-                Take((uint)(rest[0] >> 32), rest[1], (long)rest[2], rest[3], rest[HeaderWords..words]);
+                var flags = (uint)(rest[0] >> 32);
+                Take(flags, rest[1], (long)rest[2], rest[3], WithOsrCallers(flags, rest[HeaderWords..words]));
                 rest = rest[words..];
             }
         }
+    }
+
+    // In place of the part of the stack that comes with an x64 sample, the callers that the walk stepped over.
+    private ReadOnlySpan<ulong> WithOsrCallers(uint flags, ReadOnlySpan<ulong> data)
+    {
+        if ((flags & Stack) == 0) return data;
+        var (from, framePointer, words) = (data[^3], data[^2], (int)data[^1]);
+        var n = data.Length - 3 - words;
+        if (_osrCallers is null) return data[..n];
+        if (_withCallers.Length < n + SampleSet.MaxOsrCallerFrame) _withCallers = new ulong[2 * (n + SampleSet.MaxOsrCallerFrame)];
+        data[..n].CopyTo(_withCallers);
+        return _withCallers.AsSpan(0, _osrCallers.Append(_withCallers, n, framePointer, from, data.Slice(n, words)));
     }
 
     /// <summary>
@@ -362,10 +386,12 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         if ((flags & CallersMissing) == 0) data.CopyTo(stack);
         else
         {
+            // Before the words that are no frames: the link register, or the callers of OSR methods.
             var frames = (flags & Link) != 0 ? length - 1 : length;
+            while (frames > 0 && SampleSet.IsOsrCaller(data[frames - 1], out _, out _)) frames--;
             data[..frames].CopyTo(stack);
             stack[frames] = SampleSet.TruncatedFrame;
-            if (frames < length) stack[length] = data[^1];
+            data[frames..].CopyTo(stack[(frames + 1)..]);
             length++;
         }
         if ((flags & Link) != 0) stack[length - 1] |= SampleSet.LinkRegisterTag;

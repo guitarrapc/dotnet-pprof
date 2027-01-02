@@ -139,6 +139,7 @@ internal sealed class JitCodeHistory : IDisposable
                     _epochStarts.Add(_epochStarts.Count > 0 ? Math.Max(now, _epochStarts[^1]) : now); // the threads write their records in any order
                 }
                 replaced = true;
+                _reuses++;
                 Remove(old, _epochStarts.Count);
             }
         }
@@ -201,7 +202,7 @@ internal sealed class JitCodeHistory : IDisposable
             var last = 0;
             foreach (var frame in stack)
             {
-                var address = frame & ~Sampling.SampleSet.LinkRegisterTag;
+                var address = Sampling.SampleSet.AddressOf(frame);
                 last = Math.Max(last, LastOn(address >> PageShift));
                 // A return address may be the first byte after its page.
                 if ((address & ((1 << PageShift) - 1)) == 0) last = Math.Max(last, LastOn((address >> PageShift) - 1));
@@ -215,6 +216,23 @@ internal sealed class JitCodeHistory : IDisposable
                 if (i < 0) i = ~i - 1;
                 return i >= 0 ? epochs[i] : 0;
             }
+        }
+    }
+
+    private volatile int _reuses;
+
+    /// <summary>How many methods have lost their memory to others until now.</summary>
+    public int Reuses => _reuses;
+
+    /// <summary>Where the method starts that is at an address now, if one is.</summary>
+    public ulong? StartOf(ulong address)
+    {
+        lock (_gate)
+        {
+            if (_live.TryGetValue(address >> PageShift, out var methods))
+                foreach (var m in methods)
+                    if (address >= m.Start && address < m.End) return m.Start;
+            return null;
         }
     }
 

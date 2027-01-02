@@ -204,6 +204,7 @@ internal sealed class ProfileRecording
                         native.Dispose();
                         parts.Native = null;
                     }
+                    else native.TakeStacks();
                 }
             }
             startRuntimePart(parts);

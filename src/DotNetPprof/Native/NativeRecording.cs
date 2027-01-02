@@ -132,6 +132,35 @@ internal sealed class NativeRecording
         _wall = wall;
     }
 
+    /// <summary>
+    /// Linux x64 under JIT, once every sampler runs and before the window opens: puts a CPU sampler that also takes a part of
+    /// each stack (<see cref="OsrCallers"/>) in the place of the one that runs, where there is room for its larger buffers.
+    /// </summary>
+    /// <remarks>
+    /// The stacks are an extra, so nothing that starts without them may fail because of them. The locked memory is shared by
+    /// every process of the user, and how much is left cannot be asked: so it is tried, with all the buffers of this recording
+    /// in place. Until it runs the other one stays, so what it leaves when it goes is room for one more recording of cpu.
+    /// </remarks>
+    public void TakeStacks()
+    {
+        if (!OperatingSystem.IsLinux() || !OsrCallers.Supported || _jitCode is null || _cpu is not PerfEventSource running || PerfEventSource.TestNoStacks) return;
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, PerfEventSource.StackDataPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true, JitCode = _jitCode };
+        try { Start(source); }
+        catch (Exception e) // whatever it is: the sampler that runs is as good as it was
+        {
+            running.NoStackBytes = e.Message;
+            return;
+        }
+        if (source.ThreadsRefused > running.ThreadsRefused)
+        {
+            source.Dispose();
+            running.NoStackBytes = "the kernel refused some threads with them.";
+            return;
+        }
+        _cpu = source;
+        running.Dispose();
+    }
+
     /// <summary>Whether this recording makes the wall profile (both samplers run, with the preempted intervals).</summary>
     public bool HasWall => _wall && _cpu is not null;
 
