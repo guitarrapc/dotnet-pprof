@@ -1,11 +1,13 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using DotNetPprof.Native.Sampling.Linux;
+using DotNetPprof.Native.Sampling.MacOS;
 using DotNetPprof.Native.Symbols;
 
-namespace DotNetPprof.Native.Sampling.Linux;
+namespace DotNetPprof.Native.Sampling;
 
 /// <summary>
-/// Finds the caller of a .NET OSR method (x64), which the kernel's frame-pointer walk steps over. The runtime moves a long
+/// Finds the caller of a .NET OSR method (x64), which a frame-pointer walk steps over (the kernel's on Linux, the sampler's on macOS). The runtime moves a long
 /// loop to optimized code while it runs: that code gets a frame of its own below the one of the tier-0 code, with the
 /// tier-0 code as its return address but with the frame pointer of the tier-0 code's <em>caller</em>. So the walk goes
 /// OSR code, tier-0 code, caller's caller. The caller's own return address is still on the stack, in the tier-0 frame.
@@ -25,7 +27,7 @@ internal sealed class OsrCallers(JitCodeHistory methods)
 
     private readonly byte[] _stack = new byte[Window];
     private readonly Dictionary<ulong, int?> _frameOffsets = []; // by return address: null where it is no patchpoint
-    private readonly (ulong Start, ulong End)[] _runtime = RuntimeCode();
+    private readonly (ulong Start, ulong End)[] _runtime = OperatingSystem.IsMacOS() ? [] : RuntimeCode();
 
     /// <summary>Appends the callers found to the <paramref name="n"/> frames in <paramref name="stack"/>, tagged (<see cref="SampleSet.OsrCaller"/>). Returns the new length.</summary>
     public int Append(Span<ulong> stack, int n, ulong stackPointer)
@@ -82,6 +84,8 @@ internal sealed class OsrCallers(JitCodeHistory methods)
 
     private bool InRuntime(ulong address)
     {
+        if (OperatingSystem.IsMacOS())
+            return MacInterop.TryFindImage(address, out var image, out _) && (image.EndsWith("/libcoreclr.dylib", StringComparison.Ordinal) || image == Environment.ProcessPath);
         foreach (var (start, end) in _runtime)
             if (address >= start && address < end) return true;
         return false;

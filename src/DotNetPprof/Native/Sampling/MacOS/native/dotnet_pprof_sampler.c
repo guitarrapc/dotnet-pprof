@@ -38,6 +38,7 @@ enum {
     FLAG_LINK = 4,      // the last address is the link register (arm64)
     FLAG_NAME = 8,      // not a stack: the name of the thread, 64 bytes
     FLAG_ENDED = 16,    // the thread is gone
+    FLAG_STACK = 32,    // the last word is the stack pointer (x64)
 };
 
 typedef struct { uint32_t bytes, flags; uint64_t tid, time, cpu; uint64_t frames[]; } record_t; // 32 bytes, then the frames, leaf first
@@ -147,6 +148,9 @@ __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, dpp_port por
 #if defined(__aarch64__)
     s->scratch[count++] = strip(state.lr);
     *flags |= FLAG_LINK;
+#else
+    s->scratch[count++] = sp;
+    *flags |= FLAG_STACK;
 #endif
     return count;
 }
