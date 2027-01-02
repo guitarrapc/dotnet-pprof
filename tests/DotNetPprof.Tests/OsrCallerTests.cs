@@ -61,6 +61,7 @@ public sealed class OsrCallerTests : IDisposable
             var functions = KnownWorkloadTests.Functions(p, s).ToList();
             if (!functions.Exists(f => f.EndsWith(".LongLoop", StringComparison.Ordinal))) continue;
             all += s.Value[^1];
+            Assert.DoesNotMatch(@"^\[(libcoreclr|coreclr|KERNEL32|ntdll)\.", functions[^1]); // a stack begins at .NET code, on every OS
             if (functions.Exists(f => f.EndsWith(".Import", StringComparison.Ordinal))) import += s.Value[^1];
             if (functions.Exists(f => f.EndsWith(".Report", StringComparison.Ordinal))) report += s.Value[^1];
         }
