@@ -26,6 +26,25 @@ internal sealed class SampleSet
     /// </summary>
     public const ulong LinkRegisterTag = 1UL << 63;
 
+    /// <summary>
+    /// A word after the frames, not a frame: the caller of the OSR method in the frame before <paramref name="frame"/>, which
+    /// has <paramref name="frame"/>, the method's tier-0 code, in its place. The converter decides whether it is one.
+    /// </summary>
+    public static ulong OsrCaller(int frame, ulong caller) => OsrCallerTag | (ulong)frame << 56 | caller;
+
+    public const ulong OsrCallerTag = 3UL << 62; // user addresses are below MaxAddress, a link register has only the first bit
+    public const ulong MaxAddress = 1UL << 56;
+    public const int MaxOsrCallerFrame = 63;
+
+    public static bool IsOsrCaller(ulong word, out int frame, out ulong caller)
+    {
+        (frame, caller) = ((int)(word >> 56) & 63, word & (MaxAddress - 1));
+        return (word & OsrCallerTag) == OsrCallerTag;
+    }
+
+    /// <summary>The address in a word of a stack, whatever it stands for.</summary>
+    public static ulong AddressOf(ulong word) => IsOsrCaller(word, out _, out var caller) ? caller : word & ~LinkRegisterTag;
+
     /// <summary>The leaf of a sample taken while the thread ran in the kernel (a system call, a page fault). No user address is this high.</summary>
     public const ulong KernelFrame = 0x7FFF_FFFF_FFFF_F000UL;
 
@@ -62,10 +81,12 @@ internal sealed class SampleSet
     /// </summary>
     public long Truncated { get; private set; }
 
-    // The link register, where there is one, comes after the root.
-    private static bool IsTruncated(ReadOnlySpan<ulong> stack) =>
-        stack.Length > 0 && (stack[^1] == TruncatedFrame ||
-            (stack.Length > 1 && stack[^2] == TruncatedFrame && (stack[^1] & LinkRegisterTag) != 0));
+    // The link register and the callers of OSR methods, where there are any, come after the root.
+    private static bool IsTruncated(ReadOnlySpan<ulong> stack)
+    {
+        while (stack.Length > 1 && (stack[^1] & LinkRegisterTag) != 0) stack = stack[..^1];
+        return stack.Length > 0 && stack[^1] == TruncatedFrame;
+    }
 
     /// <summary>The share of the records that the kernel dropped.</summary>
     public double LossRatio => Lost + Records == 0 ? 0 : (double)Lost / (Lost + Records);

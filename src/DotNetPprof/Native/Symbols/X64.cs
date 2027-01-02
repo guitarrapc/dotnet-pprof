@@ -29,6 +29,48 @@ internal static class X64
         return ProcessMemory.ReadPointer(Rel(stubAddress + (ulong)jmp + 6, stub[(jmp + 2)..]), out var target) ? target : null;
     }
 
+    /// <summary>Where a jump stub goes, which the JIT puts between its code and a target too far for a call: <c>mov rax, imm64; jmp rax</c>.</summary>
+    public static ulong? JumpTarget(ulong stubAddress)
+    {
+        Span<byte> stub = stackalloc byte[12];
+        if (ProcessMemory.TryRead(stubAddress, stub) && stub[0] == 0x48 && stub[1] == 0xB8 && stub[10] == 0xFF && stub[11] == 0xE0)
+            return System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(stub[2..]);
+        return StubTarget(stubAddress);
+    }
+
+    /// <summary>
+    /// How far above its stack pointer a JIT method sets its frame pointer, from the prologue: <c>push rbp</c>, other
+    /// pushes, <c>sub rsp, n</c>, then <c>lea rbp, [rsp+m]</c> or <c>mov rbp, rsp</c>. Null for another prologue.
+    /// </summary>
+    public static int? FramePointerOffset(ulong method)
+    {
+        Span<byte> code = stackalloc byte[32];
+        return ProcessMemory.TryRead(method, code) ? FramePointerOffset(code) : null;
+    }
+
+    internal static int? FramePointerOffset(ReadOnlySpan<byte> code)
+    {
+        if (code.StartsWith((ReadOnlySpan<byte>)[0xF3, 0x0F, 0x1E, 0xFA])) code = code[4..]; // endbr64
+        if (code.IsEmpty || code[0] != 0x55) return null; // push rbp: the first, so the frame pointer points at it
+        code = code[1..];
+        var below = 0; // what is pushed or reserved after it
+        while (code.Length >= 8)
+        {
+            if (code[0] is >= 0x50 and <= 0x57) { below += 8; code = code[1..]; }
+            else if (code[0] == 0x41 && code[1] is >= 0x50 and <= 0x57) { below += 8; code = code[2..]; }
+            else if (code[0] == 0x48 && code[1] == 0x83 && code[2] == 0xEC) { below += code[3]; code = code[4..]; }
+            else if (code[0] == 0x48 && code[1] == 0x81 && code[2] == 0xEC) { below += System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(code[3..]); code = code[7..]; }
+            else if (code[0] == 0x48 && code[1] == 0x8D && code[2] == 0x6C && code[3] == 0x24) return Above(code[4]);
+            else if (code[0] == 0x48 && code[1] == 0x8D && code[2] == 0xAC && code[3] == 0x24) return Above(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(code[4..]));
+            else if (code[0] == 0x48 && ((code[1] == 0x8B && code[2] == 0xEC) || (code[1] == 0x89 && code[2] == 0xE5))) return Above(0);
+            else return null;
+        }
+        return null;
+
+        // Only a frame pointer that points at the pushed one is a link of the chain.
+        int? Above(int offset) => offset == below ? offset : null;
+    }
+
     private static ulong Rel(ulong next, ReadOnlySpan<byte> disp32) =>
         next + (ulong)(long)System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(disp32);
 }

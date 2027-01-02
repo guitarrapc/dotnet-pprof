@@ -16,9 +16,9 @@ namespace DotNetPprof.Native;
 /// </summary>
 internal static class RuntimeFrames
 {
-    private static readonly string[] Runtime = ["libcoreclr", "libclrjit", "libclrgc", "libhostfxr", "libhostpolicy"];
+    private static readonly string[] Runtime = ["libcoreclr", "libclrjit", "libclrgc", "libhostfxr", "libhostpolicy", "coreclr", "clrjit", "clrgc", "clrgcexp", "hostfxr", "hostpolicy"];
     // Where the OS starts a thread or a process.
-    private static readonly string[] Starts = ["libc", "libpthread", "ld", "libdyld", "dyld", "libsystem_pthread"];
+    private static readonly string[] Starts = ["libc", "libpthread", "ld", "libdyld", "dyld", "libsystem_pthread", "kernel32", "ntdll"];
 
     public static ulong[] Remove(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, CodeMapping? main)
     {
@@ -43,13 +43,13 @@ internal static class RuntimeFrames
     private static bool IsStart(ResolvedFrame f, CodeMapping? main) =>
         IsIn(f.Mapping, Runtime) || IsIn(f.Mapping, Starts) || (f.Unnamed && main is not null && f.Mapping?.File == main.File);
 
-    // "libc" is libc.so.6 and libc-2.31.so, and not libcrypto.so.
+    // "libc" is libc.so.6 and libc-2.31.so, and not libcrypto.so. Windows gives the names in any case: KERNEL32.DLL.
     private static bool IsIn(CodeMapping? mapping, string[] libraries)
     {
         if (mapping is null) return false;
         var name = Path.GetFileName(mapping.File.AsSpan());
         foreach (var library in libraries)
-            if (name.StartsWith(library, StringComparison.Ordinal) && (name.Length == library.Length || name[library.Length] is '.' or '-')) return true;
+            if (name.StartsWith(library, StringComparison.OrdinalIgnoreCase) && (name.Length == library.Length || name[library.Length] is '.' or '-')) return true;
         return false;
     }
 }

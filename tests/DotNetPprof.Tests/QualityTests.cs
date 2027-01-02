@@ -398,7 +398,10 @@ public sealed class QualityTests : IDisposable
     // The start of the app and of a pool thread.
     [InlineData("[dotnet] libc.so.6!main [dotnet] [libhostfxr.so] libhostpolicy.so!corehost_main [libcoreclr.so] [libcoreclr.so] Main Work", "dotnet", "Main Work")]
     [InlineData("[dyld] [Shop] [libhostfxr.dylib] [libcoreclr.dylib] Main [libcoreclr.dylib] [libcoreclr.dylib] [libsystem_kernel.dylib]", "Shop", "Main [libcoreclr.dylib] [libsystem_kernel.dylib]")]
+    [InlineData("[ntdll.dll] [KERNEL32.DLL] [Shop.exe] [hostfxr.dll] [hostpolicy.dll] [coreclr.dll] Main Work [coreclr.dll] [KERNELBASE.dll] [ntdll.dll]", "Shop.exe", "Main Work [coreclr.dll] [KERNELBASE.dll] [ntdll.dll]")]
+    [InlineData("[ntdll.dll] [KERNEL32.DLL] [coreclr.dll] [coreclr.dll] StartCallback Work", "Shop.exe", "StartCallback Work")]
     // The runtime's own threads: one row for each library.
+    [InlineData("[ntdll.dll] [KERNEL32.DLL] [coreclr.dll] [coreclr.dll] [clrjit.dll] [clrjit.dll]", "Shop.exe", "[ntdll.dll] [KERNEL32.DLL] [coreclr.dll] [clrjit.dll]")]
     [InlineData("libc.so.6!clone3 [libcoreclr.so] [libcoreclr.so] [libclrjit.so] [libclrjit.so] libc.so.6!memset", "dotnet", "libc.so.6!clone3 [libcoreclr.so] [libclrjit.so] libc.so.6!memset")]
     // Other native code keeps every frame, also when its name begins like libc's or it has no names.
     [InlineData("libc.so.6!clone3 [libcrypto.so.3] [libcrypto.so.3] Callback", "dotnet", "[libcrypto.so.3] [libcrypto.so.3] Callback")]

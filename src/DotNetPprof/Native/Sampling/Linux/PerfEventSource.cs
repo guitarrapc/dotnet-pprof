@@ -45,6 +45,9 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     // On arm64 a leaf function that saves no frame record keeps its return address in x30 only, and the
     // frame-record walk skips its caller: take x30 with each sample.
     private static readonly bool SampleLinkRegister = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+    // x64: the stack pointer tells where to look for the callers that the walk steps over (OsrCallers).
+    private const ulong X64StackPointer = 1UL << 7;
+    private OsrCallers? _osrCallers;
     private const ulong FlagSampleIdAll = 1UL << 18;
     private const ulong FlagContextSwitch = 1UL << 26;
     private const ulong FlagUseClockId = 1UL << 25;
@@ -456,7 +459,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (_inheritThread) *(ulong*)(attr + 40) |= FlagInheritThread;
         if (_readLost) *(ulong*)(attr + 32) = PERF_FORMAT_LOST; // read_format
         *(uint*)(attr + 48) = (uint)(_dataPages * Environment.SystemPageSize / 2);
-        if (SampleLinkRegister) *(ulong*)(attr + 80) = Arm64LinkRegister; // sample_regs_user
+        if (RegsUser != 0) *(ulong*)(attr + 80) = SampleLinkRegister ? Arm64LinkRegister : X64StackPointer; // sample_regs_user
 
         var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
         if (fd >= 0) return fd;
@@ -613,7 +616,16 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     }
 
     /// <summary>The methods that take memory of earlier ones (JIT).</summary>
-    public JitCodeHistory? JitCode { get; init; }
+    public JitCodeHistory? JitCode
+    {
+        get => _jitCode;
+        init
+        {
+            _jitCode = value;
+            if (value is not null && OsrCallers.Supported) _osrCallers = new OsrCallers(value);
+        }
+    }
+    private readonly JitCodeHistory? _jitCode;
 
     /// <summary>The epoch (<see cref="JitCodeHistory"/>) of a stack at its time (CLOCK_MONOTONIC, the clock of Stopwatch on Linux).</summary>
     private int Epoch(ulong time, ReadOnlySpan<ulong> stack) =>
@@ -698,7 +710,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (_mode == PerfMode.OffCpu) _switches.Add((time, SwitchKind.Lost, 0, null));
     }
 
-    private static ulong RegsUser => SampleLinkRegister ? PERF_SAMPLE_REGS_USER : 0;
+    private ulong RegsUser => SampleLinkRegister || _osrCallers is not null ? PERF_SAMPLE_REGS_USER : 0;
 
     // The kernel walks at most kernel.perf_event_max_stack user frames (127 by default; root can raise it).
     private static readonly int MaxStack = int.TryParse(ReadSmall("/proc/sys/kernel/perf_event_max_stack"), out var max) && max > 0 ? max : 127;
@@ -715,11 +727,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     public static int StackLimit => MaxStack;
 
     /// <summary>
-    /// After the call chain, with REGS_USER (arm64): u64 abi; u64 x30 if abi is not 0. Appends x30, tagged, so the
-    /// converter can put the caller of a leaf without a frame record back.
+    /// After the call chain, with REGS_USER: u64 abi; u64 register if abi is not 0. arm64: appends x30, tagged, so the
+    /// converter can put the caller of a leaf without a frame record back. x64 under JIT: looks from the stack pointer on
+    /// for the callers of OSR methods and appends them, tagged.
     /// </summary>
-    private int AppendLinkRegister(ReadOnlySpan<byte> rest, int n)
+    private int AppendRegister(ReadOnlySpan<byte> rest, int n)
     {
+        if (_osrCallers is not null && rest.Length >= 16 && MemoryMarshal.Read<ulong>(rest) != 0)
+            return _osrCallers.Append(_stackScratch, n, MemoryMarshal.Read<ulong>(rest[8..]));
         if (!SampleLinkRegister || n == 0 || n == _stackScratch.Length || rest.Length < 16) return n;
         if (MemoryMarshal.Read<ulong>(rest) == 0) return n; // PERF_SAMPLE_REGS_ABI_NONE: no user registers
         var lr = MemoryMarshal.Read<ulong>(rest[8..]);
@@ -753,7 +768,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         }
         if (n == 0) _stackScratch[n++] = ip;
         n = MarkTruncated(frames, n);
-        n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
+        n = AppendRegister(body[(32 + (int)nr * 8)..], n);
         _set.Add(tid, _stackScratch.AsSpan(0, n), _set.PeriodNanos, Epoch(time, _stackScratch.AsSpan(0, n)));
     }
 
@@ -838,7 +853,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             _stackScratch[n++] = addr;
         }
         n = MarkTruncated(n, n);
-        n = AppendLinkRegister(body[(32 + (int)nr * 8)..], n);
+        n = AppendRegister(body[(32 + (int)nr * 8)..], n);
         // No user frames (the thread was in the kernel only): still a switch, but nothing to attribute it to.
         _switches.Add((time, SwitchKind.OutSample, tid, n == 0 ? null : Intern(_stackScratch.AsSpan(0, n))));
     }
@@ -991,7 +1006,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             var head = Volatile.Read(ref headRef); // the kernel's write position (acquire)
             afterHead?.Invoke();
             var tail = tailRef;
-            // struct perf_event_header, ip, pid, tid, time, nr, the chain with its context marks, abi, x30.
+            // struct perf_event_header, ip, pid, tid, time, nr, the chain with its context marks, abi, a register.
             var largest = (ulong)(8 + 32 + (MaxStack + 8) * 8 + 16);
             WasFull = dataSize - (head - tail) < Math.Min(largest, dataSize / 2);
             while (tail + 8 <= head)

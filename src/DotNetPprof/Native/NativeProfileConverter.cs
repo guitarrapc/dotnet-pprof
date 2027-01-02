@@ -1,3 +1,4 @@
+using System.Reflection;
 using DotNetPprof.Native.Sampling;
 using DotNetPprof.Native.Symbols;
 using DotNetPprof.Proto;
@@ -46,6 +47,7 @@ internal static class NativeProfileConverter
         }
         var stacks = new List<(int Tid, int Epoch, ulong[] Stack, long Count, long Value, string? State)>();
         var repaired = 0;
+        long callerless = 0;
         var main = symbols.MainMapping;
         var targets = new Dictionary<(ulong, long), ulong?>();
         ulong? CallTargetAt(ulong returnAddress, int epoch)
@@ -58,9 +60,10 @@ internal static class NativeProfileConverter
             foreach (var (tid, epoch, raw, count, value) in set.Stacks)
             {
                 ResolvedFrame Frame(ulong address, bool returnAddress) => FrameAt(address, returnAddress, epoch);
-                var stack = WithLeafCaller(raw, Frame);
+                var stack = WithLeafCaller(WithOsrCallers(raw, Frame, ref repaired), Frame);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
-                stack = RepairHiddenCallers(stack, Frame, address => CallTargetAt(address, epoch), ref repaired);
+                stack = RepairHiddenCallers(stack, Frame, address => CallTargetAt(address, epoch), ref repaired, out var callerMissing);
+                if (callerMissing) callerless += value;
                 stack = RuntimeFrames.Remove(stack, Frame, main);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
                 stacks.Add((tid, epoch, stack, count, value, state));
@@ -144,6 +147,11 @@ internal static class NativeProfileConverter
                   "have the root [truncated]: their outer callers are missing. Raise it with: sudo sysctl kernel.perf_event_max_stack=1024"
                 : $"{truncated} of {quality.Samples} stacks deeper than the {ProfileConverter.EventPipeMaxStack} frames the runtime walks have the root [truncated]: their outer callers are missing",
                 degrades: false, Prefix);
+        if (callerless > all / 100)
+            b.AddIssue(QualityIssueKind.StacksTruncated, string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"{100.0 * callerless / all:0} % of the time is in methods with a long loop whose direct caller is not in the stack ") +
+                "(the runtime moved the loop to optimized code while it ran): the method and its time are right, but it shows under its caller's caller, or with no caller at all",
+                degrades: false, Prefix);
         // Where the names come with the times of their code (the jitdump, JitCodeHistory) every sample has the right one.
         if (OperatingSystem.IsWindows() && uncertain > all / 100)
             b.AddIssue(QualityIssueKind.CodeMemoryReused, string.Create(System.Globalization.CultureInfo.InvariantCulture,
@@ -214,9 +222,34 @@ internal static class NativeProfileConverter
         return [stack[0], lr, .. stack[1..]];
     }
 
+    /// <summary>
+    /// The sampler appends the callers of OSR methods (<see cref="SampleSet.OsrCaller"/>): each takes the place of the
+    /// method's tier-0 frame, which is the same call. It could not see names, so this checks that the two frames are one method.
+    /// </summary>
+    internal static ulong[] WithOsrCallers(ulong[] raw, Func<ulong, bool, ResolvedFrame> frame, ref int repaired)
+    {
+        var end = raw.Length;
+        while (end > 0 && SampleSet.IsOsrCaller(raw[end - 1], out _, out _)) end--;
+        if (end == raw.Length) return raw;
+        var stack = raw[..end];
+        foreach (var word in raw.AsSpan(end))
+        {
+            SampleSet.IsOsrCaller(word, out var i, out var caller);
+            if (i < 1 || i >= end) continue;
+            var osr = frame(stack[i - 1], i > 1);
+            if (!osr.Osr || frame(stack[i], true).SystemName != osr.SystemName || frame(caller, true).Unnamed) continue;
+            stack[i] = caller;
+            repaired++;
+        }
+        return stack;
+    }
+
     // JIT code is in anonymous or memfd memory; ReadyToRun code in a .dll mapping has no IL maps in the trace.
     private static bool IsFileBacked(string file) =>
         file.StartsWith('/') && !file.StartsWith("/memfd:", StringComparison.Ordinal) && !file.EndsWith(" (deleted)", StringComparison.Ordinal);
+
+    private static readonly string? EntryPoint =
+        Assembly.GetEntryAssembly()?.EntryPoint is { DeclaringType: { } type } main ? $"{type.FullName}.{main.Name}" : null;
 
     /// <summary>
     /// Brings back callers that a frame-pointer walk skips in .NET JIT code: a method compiled without a frame
@@ -228,9 +261,10 @@ internal static class NativeProfileConverter
     /// method (the walk sees both) is dropped: it is one call, as the runtime's own stacks show it.
     /// </summary>
     private static ulong[] RepairHiddenCallers(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, Func<ulong, ulong?> callTarget,
-        ref int repaired)
+        ref int repaired, out bool callerMissing)
     {
         List<ulong>? result = null;
+        callerMissing = false;
         for (var i = 0; i + 2 < stack.Length; i++)
         {
             var f = frame(stack[i], i > 0);
@@ -238,6 +272,8 @@ internal static class NativeProfileConverter
             {
                 stack = [.. stack[..(i + 1)], .. stack[(i + 2)..]];
                 repaired++;
+                // Main is called by the runtime: no caller of the app's is missing there.
+                callerMissing |= callTarget(stack[i + 1]) is null && f.Function != EntryPoint;
             }
         }
         for (var i = 0; i + 1 < stack.Length; i++)
