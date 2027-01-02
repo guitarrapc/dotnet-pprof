@@ -167,12 +167,15 @@ public class MacCpuSourceTests
         Assert.Equal((500_000, 0), (Value(1), Value(2)));
     }
 
-    [Fact]
-    public void A_stack_from_before_the_thread_was_listed_gets_no_time()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(20_000)]
+    [InlineData(1_000_000)]
+    public void A_stack_from_before_the_thread_was_listed_gets_no_time(int before)
     {
         // Listed with 3 ms: what it had used until then does not count, and nor does where it was.
         _source.Window(10_000_000, 100_000_000, newest: 9, 14_000_000, (8, 3_000_000));
-        _source.Take(Sample, 8, 12_000_000, 2_000_000, [1]);
+        _source.Take(Sample, 8, 12_000_000, 3_000_000 - (ulong)before, [1]);
         _source.Take(Sample, 8, 16_000_000, 4_000_000, [2]);
         _source.Take(MacCpuSource.Ended, 8, 20_000_000, 4_000_000, []);
         Assert.Equal((0, 1_000_000, 1), (Value(1), Value(2), _set.Samples));

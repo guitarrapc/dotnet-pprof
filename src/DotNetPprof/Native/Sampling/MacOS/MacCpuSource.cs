@@ -321,7 +321,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
             else thread.Cpu = cpu;
         }
         // A sample from before the thread's time was read for the list: that time does not count, so its stack gets none of the later one.
-        if ((flags & Running) != 0 && time < _listedAt && _atOpen.TryGetValue(tid, out var listed) && cpu + (ulong)SameNanos < listed) return;
+        if ((flags & Running) != 0 && time < _listedAt && _atOpen.TryGetValue(tid, out var listed) && cpu < listed) return;
         // Less than before: the loop looked just before the window's own look.
         var now = Math.Max(thread.Cpu.Value, cpu);
         var delta = (long)(now - thread.Cpu.Value);
