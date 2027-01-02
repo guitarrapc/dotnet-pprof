@@ -174,7 +174,7 @@ internal sealed class ProfileRecording
                     {
                         try
                         {
-                            native.StartCpu();
+                            native.StartCpu(withSwitches: block || osWall);
                             if (osCpu) parts.NativeKinds.Add(ProfileKind.Cpu);
                         }
                         catch (ProfilerUnavailableException e) when (!osCpu || allowCpuFallback)

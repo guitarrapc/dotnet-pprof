@@ -139,6 +139,7 @@ internal sealed class JitCodeHistory : IDisposable
                     _epochStarts.Add(_epochStarts.Count > 0 ? Math.Max(now, _epochStarts[^1]) : now); // the threads write their records in any order
                 }
                 replaced = true;
+                _reuses++;
                 Remove(old, _epochStarts.Count);
             }
         }
@@ -217,6 +218,11 @@ internal sealed class JitCodeHistory : IDisposable
             }
         }
     }
+
+    private volatile int _reuses;
+
+    /// <summary>How many methods have lost their memory to others until now.</summary>
+    public int Reuses => _reuses;
 
     /// <summary>Where the method starts that is at an address now, if one is.</summary>
     public ulong? StartOf(ulong address)

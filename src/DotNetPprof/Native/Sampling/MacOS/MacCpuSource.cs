@@ -21,7 +21,7 @@ internal sealed unsafe class MacCpuSource : ISampleSource
     private const int BufferWords = 1 << 15;
 
     // The flags of a record (native/dotnet_pprof_sampler.c).
-    internal const uint Running = 1, CallersMissing = 2, Link = 4, Name = 8, Ended = 16, StackPointer = 32;
+    internal const uint Running = 1, CallersMissing = 2, Link = 4, Name = 8, Ended = 16, Stack = 32;
     private const int HeaderWords = 4;
 
     /// <summary>So many samples share their CPU time: enough for any work between two waits that has few, and still local in work that goes on.</summary>
@@ -260,15 +260,16 @@ internal sealed unsafe class MacCpuSource : ISampleSource
         }
     }
 
-    // In place of the stack pointer (x64), the callers that the walk stepped over. Looked for at once: the thread runs on.
+    // In place of the part of the stack that comes with an x64 sample, the callers that the walk stepped over.
     private ReadOnlySpan<ulong> WithOsrCallers(uint flags, ReadOnlySpan<ulong> data)
     {
-        if ((flags & StackPointer) == 0) return data;
-        var n = data.Length - 1;
+        if ((flags & Stack) == 0) return data;
+        var (from, framePointer, words) = (data[^3], data[^2], (int)data[^1]);
+        var n = data.Length - 3 - words;
         if (_osrCallers is null) return data[..n];
         if (_withCallers.Length < n + SampleSet.MaxOsrCallerFrame) _withCallers = new ulong[2 * (n + SampleSet.MaxOsrCallerFrame)];
         data[..n].CopyTo(_withCallers);
-        return _withCallers.AsSpan(0, _osrCallers.Append(_withCallers, n, data[n]));
+        return _withCallers.AsSpan(0, _osrCallers.Append(_withCallers, n, framePointer, from, data.Slice(n, words)));
     }
 
     /// <summary>

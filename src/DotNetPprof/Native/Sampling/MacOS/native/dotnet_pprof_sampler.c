@@ -21,6 +21,7 @@
 #define EXPORT __attribute__((visibility("default")))
 #define MAX_FRAMES 1000
 #define STACK_BYTES 16384 // of a stack, copied at once
+#define TOP_WORDS 512 // of a stack, in an x64 sample
 #define RING_BYTES (16u << 20)
 #define LIST_NANOS 10000000 // between two lists of the threads, up to 5 times this when a list takes long
 #define MAX_PERIOD_NANOS 30000000 // between two ticks on average, whatever they cost: with fewer, long functions get lost
@@ -38,7 +39,9 @@ enum {
     FLAG_LINK = 4,      // the last address is the link register (arm64)
     FLAG_NAME = 8,      // not a stack: the name of the thread, 64 bytes
     FLAG_ENDED = 16,    // the thread is gone
-    FLAG_STACK = 32,    // the last word is the stack pointer (x64)
+    // x64: after the frames come the innermost words of the stack, as they were with the sample, the address of the first of
+    // them, the frame pointer, and how many they are. .NET's OSR code needs them (OsrCallers.cs).
+    FLAG_STACK = 32,
 };
 
 typedef struct { uint32_t bytes, flags; uint64_t tid, time, cpu; uint64_t frames[]; } record_t; // 32 bytes, then the frames, leaf first
@@ -74,7 +77,12 @@ typedef struct {
     _Atomic uint64_t head, tail; // bytes written and read, ever
     known_t *known; uint32_t count, capacity;
     stats_t stats;
+#if defined(__aarch64__)
     uint64_t scratch[MAX_FRAMES + 2];
+#else
+    uint64_t scratch[MAX_FRAMES + 2 + TOP_WORDS + 3];
+    uint64_t top[TOP_WORDS], top_from; uint32_t top_words;
+#endif
     uint64_t stack[STACK_BYTES / 8];
 } sampler_t;
 
@@ -120,6 +128,10 @@ __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, dpp_port por
 
     uint32_t count = 0;
     s->scratch[count++] = strip(pc);
+#if !defined(__aarch64__)
+    s->top_words = 0, s->top_from = 0;
+    const uint64_t bp = fp;
+#endif
     uint64_t start = sp, size = 0;
     dpp_vm_region_basic_info_64 region; uint32_t rn = DPP_COUNT(region, int32_t); dpp_port object = 0;
     if (mach_vm_region(mach_task_self_, &start, &size, DPP_VM_REGION_BASIC_INFO_64, (int32_t *)&region, &rn, &object) == 0 &&
@@ -135,6 +147,13 @@ __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, dpp_port por
                 uint64_t want = end - from < STACK_BYTES ? end - from : STACK_BYTES, got = 0;
                 to = from + want;
                 if (mach_vm_read_overwrite(mach_task_self_, from, want, (uint64_t)(uintptr_t)s->stack, &got) != 0 || got != want) { *flags |= FLAG_TRUNCATED; break; }
+#if !defined(__aarch64__)
+                if (count == 1 && from == (sp & ~7ull)) {
+                    s->top_from = from;
+                    s->top_words = want / 8 < TOP_WORDS ? (uint32_t)(want / 8) : TOP_WORDS;
+                    for (uint32_t i = 0; i < s->top_words; i++) s->top[i] = s->stack[i];
+                }
+#endif
             }
             const uint64_t *at = s->stack + (fp - from) / 8;
             uint64_t next = at[0], ret = strip(at[1]);
@@ -149,7 +168,10 @@ __attribute__((noinline)) static uint32_t read_thread(sampler_t *s, dpp_port por
     s->scratch[count++] = strip(state.lr);
     *flags |= FLAG_LINK;
 #else
-    s->scratch[count++] = sp;
+    for (uint32_t i = 0; i < s->top_words; i++) s->scratch[count++] = s->top[i];
+    s->scratch[count++] = s->top_from;
+    s->scratch[count++] = bp;
+    s->scratch[count++] = s->top_words;
     *flags |= FLAG_STACK;
 #endif
     return count;

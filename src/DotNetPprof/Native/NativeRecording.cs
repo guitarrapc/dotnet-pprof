@@ -99,10 +99,14 @@ internal sealed class NativeRecording
     }
 
     /// <summary>Starts the on-CPU sampler. Throws <see cref="ProfilerUnavailableException"/> with the fix when the OS refuses.</summary>
-    public void StartCpu()
+    public void StartCpu(bool withSwitches = false)
     {
+        // Larger, with a part of the stack in each sample (x64, JIT). With its control page it is what the kernel allows per CPU
+        // by default (kernel.perf_event_mlock_kb, 516), so with the off-CPU sampler only where its buffers have room as well.
+        var pages = OperatingSystem.IsLinux() && _jitCode is not null && OsrCallers.Supported &&
+            (!withSwitches || PerfEventSource.LockedMemoryAllows(2, PerfEventSource.StackDataPages + SwitchBufferPages)) ? PerfEventSource.StackDataPages : BufferPages;
         ISampleSource source = OperatingSystem.IsLinux()
-            ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true, JitCode = _jitCode }
+            ? new PerfEventSource((long)Interval.TotalNanoseconds, pages, Snapshot, PerfMode.Cpu, minDataPages: BufferPages) { WaitForWindow = true, JitCode = _jitCode }
             : OperatingSystem.IsWindows() ? new WindowsCpuSource((long)Interval.TotalNanoseconds, Snapshot)
             : new MacCpuSource((long)Interval.TotalNanoseconds, Snapshot) { JitCode = _jitCode };
         Start(source);

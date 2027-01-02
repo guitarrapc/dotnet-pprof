@@ -40,13 +40,20 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     private const ulong PERF_COUNT_SW_CONTEXT_SWITCHES = 3;
     private const ulong PERF_SAMPLE_TIME = 1UL << 2;
     private const ulong PERF_SAMPLE_REGS_USER = 1UL << 12;
+    private const ulong PERF_SAMPLE_STACK_USER = 1UL << 13;
     // arm64 perf registers: x0..x30 are bits 0..30; x30 is the link register.
     private const ulong Arm64LinkRegister = 1UL << 30;
     // On arm64 a leaf function that saves no frame record keeps its return address in x30 only, and the
     // frame-record walk skips its caller: take x30 with each sample.
     private static readonly bool SampleLinkRegister = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
-    // x64: the stack pointer tells where to look for the callers that the walk steps over (OsrCallers).
-    private const ulong X64StackPointer = 1UL << 7;
+    // x64 under JIT, for the cpu profile: the frame pointer, the stack pointer and the innermost part of the stack, for the
+    // callers that the walk steps over (OsrCallers). Not for the context switches, which can be hundreds of thousands per second.
+    private const ulong X64FrameAndStackPointer = 1UL << 6 | 1UL << 7;
+    // The kernel reserves them in the buffer for each sample, several times what the rest of it takes. So only with a buffer
+    // that is as much larger: lost samples are worse than callers that are missing (and the profile tells both).
+    private const int StackBytes = 1024;
+    public const int StackDataPages = 128;
+    private int SampledStackBytes => _osrCallers is not null && _dataPages >= StackDataPages ? StackBytes : 0;
     private OsrCallers? _osrCallers;
     private const ulong FlagSampleIdAll = 1UL << 18;
     private const ulong FlagContextSwitch = 1UL << 26;
@@ -360,6 +367,25 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private int[]? _cpus;
 
+    /// <summary>
+    /// Whether the locked-memory limit leaves room for buffers of so many data pages in all on each CPU: what the kernel
+    /// allows a user per CPU (kernel.perf_event_mlock_kb) and the process (RLIMIT_MEMLOCK, for all CPUs together).
+    /// </summary>
+    internal static bool LockedMemoryAllows(int buffers, int dataPages)
+    {
+        if (!long.TryParse(ReadSmall("/proc/sys/kernel/perf_event_mlock_kb"), out var perCpu)) return false;
+        var limits = ReadSmall("/proc/self/limits");
+        return LockedMemoryAllows((buffers + dataPages) * (long)Environment.SystemPageSize, perCpu * 1024, limits, OnlineCpus().Length);
+    }
+
+    internal static bool LockedMemoryAllows(long bytesPerCpu, long perCpu, string? limits, int cpus)
+    {
+        const string Name = "Max locked memory";
+        var line = limits?.Split('\n').FirstOrDefault(l => l.StartsWith(Name, StringComparison.Ordinal));
+        var soft = line?[Name.Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
+        return soft == "unlimited" || bytesPerCpu <= perCpu + (long.TryParse(soft, out var bytes) ? bytes / cpus : 0);
+    }
+
     /// <summary>Opens one event per CPU for the thread. False when the thread ended meanwhile or was refused.</summary>
     private bool OpenThread(int tid, bool throwOnRefusal)
     {
@@ -373,7 +399,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // for their wakeup watermark.
             CloseAll();
             _dataPages /= 2;
-            _set.Note(QualityIssueKind.BufferReduced, $"ring buffers reduced to {_dataPages * Environment.SystemPageSize / 1024} KB per CPU (locked-memory limit)", degrades: false);
+            // With parts of the stacks the buffer was larger for them alone: the samples still have the room they need.
+            if (_osrCallers is null) _set.Note(QualityIssueKind.BufferReduced, $"ring buffers reduced to {_dataPages * Environment.SystemPageSize / 1024} KB per CPU (locked-memory limit)", degrades: false);
         }
     }
 
@@ -431,7 +458,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             *(ulong*)(attr + 8) = PERF_COUNT_SW_TASK_CLOCK; // config
             *(ulong*)(attr + 16) = (ulong)_periodNanos;   // sample_period
             // The time tells which method was in reused code memory when the sample was taken (JitCodeHistory).
-            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN | RegsUser; // sample_type
+            *(ulong*)(attr + 24) = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN | RegsUser | (SampledStackBytes > 0 ? PERF_SAMPLE_STACK_USER : 0); // sample_type
             // With the kernel where allowed (perf_event_paranoid 1, CAP_PERFMON): time in system calls and page faults
             // counts, at the user stack that entered the kernel. Otherwise user space only, which perf_event_paranoid 2
             // (the usual default) allows for our own threads; the kernel time is then measured, not sampled.
@@ -459,7 +486,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (_inheritThread) *(ulong*)(attr + 40) |= FlagInheritThread;
         if (_readLost) *(ulong*)(attr + 32) = PERF_FORMAT_LOST; // read_format
         *(uint*)(attr + 48) = (uint)(_dataPages * Environment.SystemPageSize / 2);
-        if (RegsUser != 0) *(ulong*)(attr + 80) = SampleLinkRegister ? Arm64LinkRegister : X64StackPointer; // sample_regs_user
+        if (RegsUser != 0) *(ulong*)(attr + 80) = SampleLinkRegister ? Arm64LinkRegister : X64FrameAndStackPointer; // sample_regs_user
+        *(uint*)(attr + 88) = (uint)SampledStackBytes; // sample_stack_user
 
         var fd = PerfEventOpen(attr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC, out var errno);
         if (fd >= 0) return fd;
@@ -505,7 +533,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         var testErrno = TestMmapErrno ?? (_dataPages > TestMaxDataPages ? EPERM : null);
         var map = testErrno is null ? Mmap(null, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : (void*)-1;
         mmapErrno = 0;
-        if (map != (void*)-1) return new RingBuffer(fd, (byte*)map, length, pageSize);
+        if (map != (void*)-1) return new RingBuffer(fd, (byte*)map, length, pageSize, SampledStackBytes);
         mmapErrno = testErrno ?? Marshal.GetLastSystemError();
         var message = $"mmap of the perf ring buffer failed (errno {mmapErrno}). " +
             "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK).";
@@ -622,7 +650,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         init
         {
             _jitCode = value;
-            if (value is not null && OsrCallers.Supported) _osrCallers = new OsrCallers(value);
+            if (value is not null && _mode == PerfMode.Cpu && OsrCallers.Supported) _osrCallers = new OsrCallers(value);
         }
     }
     private readonly JitCodeHistory? _jitCode;
@@ -710,7 +738,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         if (_mode == PerfMode.OffCpu) _switches.Add((time, SwitchKind.Lost, 0, null));
     }
 
-    private ulong RegsUser => SampleLinkRegister || _osrCallers is not null ? PERF_SAMPLE_REGS_USER : 0;
+    private ulong RegsUser => SampleLinkRegister || SampledStackBytes > 0 ? PERF_SAMPLE_REGS_USER : 0;
 
     // The kernel walks at most kernel.perf_event_max_stack user frames (127 by default; root can raise it).
     private static readonly int MaxStack = int.TryParse(ReadSmall("/proc/sys/kernel/perf_event_max_stack"), out var max) && max > 0 ? max : 127;
@@ -727,14 +755,21 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     public static int StackLimit => MaxStack;
 
     /// <summary>
-    /// After the call chain, with REGS_USER: u64 abi; u64 register if abi is not 0. arm64: appends x30, tagged, so the
-    /// converter can put the caller of a leaf without a frame record back. x64 under JIT: looks from the stack pointer on
-    /// for the callers of OSR methods and appends them, tagged.
+    /// After the call chain, with REGS_USER: u64 abi; the u64 registers if abi is not 0. arm64: appends x30, tagged, so the
+    /// converter can put the caller of a leaf without a frame record back. x64 with STACK_USER (u64 size; the bytes; u64
+    /// how many of them are the stack's, where size is not 0): appends the callers of OSR methods, tagged.
     /// </summary>
     private int AppendRegister(ReadOnlySpan<byte> rest, int n)
     {
-        if (_osrCallers is not null && rest.Length >= 16 && MemoryMarshal.Read<ulong>(rest) != 0)
-            return _osrCallers.Append(_stackScratch, n, MemoryMarshal.Read<ulong>(rest[8..]));
+        if (SampledStackBytes > 0)
+        {
+            if (rest.Length < 40 || MemoryMarshal.Read<ulong>(rest) == 0) return n;
+            var size = MemoryMarshal.Read<ulong>(rest[24..]);
+            if (size == 0 || size > StackBytes || (ulong)rest.Length < 40 + size) return n;
+            var used = Math.Min(size, MemoryMarshal.Read<ulong>(rest[(32 + (int)size)..]));
+            var memory = MemoryMarshal.Cast<byte, ulong>(rest.Slice(32, (int)used & ~7));
+            return _osrCallers!.Append(_stackScratch, n, MemoryMarshal.Read<ulong>(rest[8..]), MemoryMarshal.Read<ulong>(rest[16..]), memory);
+        }
         if (!SampleLinkRegister || n == 0 || n == _stackScratch.Length || rest.Length < 16) return n;
         if (MemoryMarshal.Read<ulong>(rest) == 0) return n; // PERF_SAMPLE_REGS_ABI_NONE: no user registers
         var lr = MemoryMarshal.Read<ulong>(rest[8..]);
@@ -980,7 +1015,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     }
 
     /// <summary>One mapped perf ring buffer: a metadata page, then 2^n data pages.</summary>
-    private sealed class RingBuffer(int fd, byte* map, nuint length, int pageSize) : IDisposable
+    private sealed class RingBuffer(int fd, byte* map, nuint length, int pageSize, int stackBytes) : IDisposable
     {
         public int Fd => fd;
 
@@ -1006,8 +1041,8 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             var head = Volatile.Read(ref headRef); // the kernel's write position (acquire)
             afterHead?.Invoke();
             var tail = tailRef;
-            // struct perf_event_header, ip, pid, tid, time, nr, the chain with its context marks, abi, a register.
-            var largest = (ulong)(8 + 32 + (MaxStack + 8) * 8 + 16);
+            // struct perf_event_header, ip, pid, tid, time, nr, the chain with its context marks, abi, the registers, the stack.
+            var largest = (ulong)(8 + 32 + (MaxStack + 8) * 8 + 24 + (stackBytes == 0 ? 0 : 16 + stackBytes));
             WasFull = dataSize - (head - tail) < Math.Min(largest, dataSize / 2);
             while (tail + 8 <= head)
             {

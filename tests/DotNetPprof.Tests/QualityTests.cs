@@ -400,6 +400,10 @@ public sealed class QualityTests : IDisposable
     [InlineData("[dyld] [Shop] [libhostfxr.dylib] [libcoreclr.dylib] Main [libcoreclr.dylib] [libcoreclr.dylib] [libsystem_kernel.dylib]", "Shop", "Main [libcoreclr.dylib] [libsystem_kernel.dylib]")]
     [InlineData("[ntdll.dll] [KERNEL32.DLL] [Shop.exe] [hostfxr.dll] [hostpolicy.dll] [coreclr.dll] Main Work [coreclr.dll] [KERNELBASE.dll] [ntdll.dll]", "Shop.exe", "Main Work [coreclr.dll] [KERNELBASE.dll] [ntdll.dll]")]
     [InlineData("[ntdll.dll] [KERNEL32.DLL] [coreclr.dll] [coreclr.dll] StartCallback Work", "Shop.exe", "StartCallback Work")]
+    // Assemblies and programs of the app whose names begin like those of the runtime or the OS.
+    [InlineData("[ntdll.dll] [kernel32.dll] Kernel32.Interop.dll!Start Work", "Shop.exe", "Kernel32.Interop.dll!Start Work")]
+    [InlineData("coreclr-tools.exe!Main coreclr.Tools.dll!Run Work", "Shop.exe", "coreclr-tools.exe!Main coreclr.Tools.dll!Run Work")]
+    [InlineData("[dotnet] ld.Tools.dll!Start libc.Interop.dll!Run Work", "dotnet", "ld.Tools.dll!Start libc.Interop.dll!Run Work")]
     // The runtime's own threads: one row for each library.
     [InlineData("[ntdll.dll] [KERNEL32.DLL] [coreclr.dll] [coreclr.dll] [clrjit.dll] [clrjit.dll]", "Shop.exe", "[ntdll.dll] [KERNEL32.DLL] [coreclr.dll] [clrjit.dll]")]
     [InlineData("libc.so.6!clone3 [libcoreclr.so] [libcoreclr.so] [libclrjit.so] [libclrjit.so] libc.so.6!memset", "dotnet", "libc.so.6!clone3 [libcoreclr.so] [libclrjit.so] libc.so.6!memset")]
