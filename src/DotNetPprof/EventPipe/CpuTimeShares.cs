@@ -80,6 +80,15 @@ internal static class CpuTimeShares
             unsampled += waiting;
             waiting = 0;
         }
+        // The thread has ended, and the next one with this id began after the reading that told something last. What waits for
+        // samples is not the next one's, which has nothing to do with this one.
+        void End()
+        {
+            Flush(nanos);
+            (givenFirst, givenEnd, givenAt) = (0, 0, long.MinValue);
+            absent = told;
+            unknown = false;
+        }
         for (var r = 0; r < readings.Count; r++)
         {
             before = now;
@@ -100,6 +109,13 @@ internal static class CpuTimeShares
             }
             if (now is { } c1)
             {
+                if (before is { } old && c1 < old)
+                {
+                    // CPU time only grows: the thread ended and another one got its id, and no reading saw it gone. (A next one that
+                    // has used more than the first cannot be told from it.)
+                    End();
+                    before = null;
+                }
                 // Seen for the first time after the first reading: the thread began since, and all its time is new. Unless it has
                 // used more than one core gives since then: it was there before, and no list had it until now.
                 double? used = before is { } c0 ? c1 - c0
@@ -127,11 +143,7 @@ internal static class CpuTimeShares
                 // Gone since the reading before: what it used at its end was read by nobody.
                 Keep(samples, nanos, first, next, ref uncorrected);
                 first = next;
-                // Nor is what waits for samples the next one's, which has nothing to do with this one.
-                Flush(nanos);
-                (givenFirst, givenEnd, givenAt) = (0, 0, long.MinValue);
-                absent = told; // the next thread with this id began after that one
-                unknown = false;
+                End();
             }
             told = r;
         }

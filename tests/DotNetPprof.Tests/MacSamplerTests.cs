@@ -58,7 +58,7 @@ public class MacCpuSourceTests
     [Fact]
     public void A_thread_that_is_first_seen_in_the_window_has_only_the_time_since_it_opened()
     {
-        _source.Window(10, 1_000_000_000, newest: 9, null, (7, 5_000_000_000), (8, 5_000_000_000));
+        _source.Window(10, 1_000_000_000, newest: 9, 25, (7, 5_000_000_000), (8, 5_000_000_000));
         _source.Take(Sample, 7, 20, 5_000_300_000, [1]);
         // The loop took it just before the window's own look, and wrote it as in the window: nothing, and the next one is right.
         _source.Take(Sample, 8, 20, 4_999_900_000, [2]);
@@ -69,7 +69,7 @@ public class MacCpuSourceTests
         // Began in the window: all of its time.
         _source.Take(Sample, 10, 1_000_000, 400_000, [5]);
         foreach (var tid in new ulong[] { 7, 8, 9, 10 }) _source.Take(MacCpuSource.Ended, tid, 2_000_000, 0, []);
-        Assert.Equal((300_000, 200_000, 100_000, 400_000), (Value(1), Value(2) + Value(3), Value(4), Value(5)));
+        Assert.Equal((300_000, 200_000, 100_000, 400_000), (Value(1), Value(3), Value(4), Value(5)));
     }
 
     [Fact]
@@ -125,7 +125,57 @@ public class MacCpuSourceTests
         _source.Take(Sample, 10, 16_000_000, 3_000_000, [2]);
         _source.Take(Waits, 10, 17_000_000, 3_500_000, [16_500_000]);
         _source.Take(MacCpuSource.Ended, 10, 20_000_000, 3_500_000, []);
-        Assert.Equal(3_500_000, _set.Stacks.Sum(s => s.Value));
+        Assert.Equal((1_750_000, 1_750_000), (Value(1), Value(2)));
+        Assert.Equal(2, _set.Samples);
+    }
+
+    [Fact]
+    public void Each_stack_from_before_the_list_keeps_the_time_between_its_own_waits()
+    {
+        LateList();
+        _source.Take(Sample, 10, 12_000_000, 500_000, [1]);
+        _source.Take(Waits, 10, 12_500_000, 800_000, [12_400_000]);
+        _source.Take(MacCpuSource.Running | 2, 10, 13_000_000, 1_000_000, [2, 3]); // its callers are missing
+        _source.Take(Waits, 10, 13_500_000, 1_400_000, [13_400_000]);
+        _source.Take(Waits, 10, 16_000_000, 1_500_000, [15_000_000]); // only this one tells that it was there after the list
+        _source.Take(MacCpuSource.Ended, 10, 20_000_000, 1_500_000, []);
+        Assert.Equal((800_000, 600_000, 100_000), (Value(1), Value(2, 3, SampleSet.TruncatedFrame), Value(SampleSet.WithoutSampleFrame)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void What_a_thread_used_between_two_records_in_the_window_counts_also_if_it_ended_before_the_list(bool seenBefore)
+    {
+        // How much of the first 2 ms is from before the window nobody knows. The rest is not.
+        LateList();
+        if (seenBefore) _source.Take(Waits, 10, 5_000_000, 1_000_000, []);
+        _source.Take(Waits, 10, 10_500_000, 1_500_000, [9_000_000]); // looked at before the window
+        _source.Take(Sample, 10, 12_000_000, 2_000_000, [1]);
+        _source.Take(Sample, 10, 13_000_000, 2_600_000, [2]);
+        _source.Take(MacCpuSource.Ended, 10, 20_000_000, 2_600_000, []);
+        Assert.Equal((300_000, 300_000), (Value(1), Value(2)));
+    }
+
+    [Fact]
+    public void A_record_after_the_window_tells_too_that_the_thread_began_in_it()
+    {
+        LateList();
+        _source.Take(Sample, 10, 13_000_000, 500_000, [1]);
+        _source.Take(Sample, 10, 101_000_000, 3_000_000, [2]);
+        _source.Take(MacCpuSource.Ended, 10, 120_000_000, 3_000_000, []);
+        Assert.Equal((500_000, 0), (Value(1), Value(2)));
+    }
+
+    [Fact]
+    public void A_stack_from_before_the_thread_was_listed_gets_no_time()
+    {
+        // Listed with 3 ms: what it had used until then does not count, and nor does where it was.
+        _source.Window(10_000_000, 100_000_000, newest: 9, 14_000_000, (8, 3_000_000));
+        _source.Take(Sample, 8, 12_000_000, 2_000_000, [1]);
+        _source.Take(Sample, 8, 16_000_000, 4_000_000, [2]);
+        _source.Take(MacCpuSource.Ended, 8, 20_000_000, 4_000_000, []);
+        Assert.Equal((0, 1_000_000, 1), (Value(1), Value(2), _set.Samples));
     }
 
     [Fact]
@@ -235,12 +285,14 @@ public partial class MacSamplerTests
             var used = ThreadCpuNanos();
             var start = source.OpenWindow(Stopwatch.GetTimestamp());
             Burn(100);
-            source.CloseWindow(Stopwatch.GetTimestamp());
+            var end = source.CloseWindow(Stopwatch.GetTimestamp());
             used = ThreadCpuNanos() - used;
             var mine = source.Stop().Stacks.Where(s => s.Tid == id).ToArray();
+            Assert.InRange(mine.Sum(s => s.Value) / 1e6, 0, used / 1e6 + 1);
+            if (lateLook ? first <= start || first > end : first > start) continue;
+            inOrder++;
             Assert.Contains(mine, s => !s.Stack.Contains(SampleSet.WithoutSampleFrame));
-            Assert.InRange(mine.Sum(s => s.Value) / 1e6, used / 1e6 * 0.5, used / 1e6 + 1);
-            if (first > start == lateLook) inOrder++;
+            Assert.True(mine.Sum(s => s.Value) > used * 0.5);
         }
         Assert.Equal(10, inOrder);
     }
@@ -267,14 +319,35 @@ public partial class MacSamplerTests
             thread.Join();
             var start = source.OpenWindow(Stopwatch.GetTimestamp());
             Burn(100); // the loop finds out that the thread is gone
-            source.CloseWindow(Stopwatch.GetTimestamp());
+            var end = source.CloseWindow(Stopwatch.GetTimestamp());
             var set = source.Stop();
             Assert.Equal(0, set.Stacks.Where(s => s.Tid == id).Sum(s => s.Value));
             Assert.True(set.Samples > 0);
             // The loop had seen the thread at work, and said only in the window that it is gone.
-            if (ended.Time > start && ended.Cpu > 10_000_000) inOrder++;
+            if (ended.Time > start && ended.Time <= end && ended.Cpu > 10_000_000) inOrder++;
         }
         Assert.Equal(10, inOrder);
+    }
+
+    [Fact]
+    public void No_record_of_the_window_is_taken_before_the_window_is_open()
+    {
+        SkipElsewhere();
+        // The list of the threads takes 50 ms, in which the reader would read the ring some times.
+        var records = new List<(long Time, bool Opened)>();
+        MacCpuSource? opening = null;
+        using var source = opening = new MacCpuSource(1_000_000)
+        {
+            RecordHook = (_, _, time, _) => records.Add((time, opening!.Opened)),
+            ListedHook = () => Burn(50),
+        };
+        source.Start();
+        Burn(20);
+        var start = source.OpenWindow(Stopwatch.GetTimestamp());
+        source.CloseWindow(Stopwatch.GetTimestamp());
+        source.Stop();
+        Assert.Contains(records, r => r.Time >= start && r.Time < start + 50_000_000);
+        Assert.DoesNotContain(records, r => r.Time >= start && !r.Opened);
     }
 
     [Fact]

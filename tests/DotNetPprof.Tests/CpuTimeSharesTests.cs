@@ -159,7 +159,7 @@ public class CpuTimeSharesTests
         shares = Shares([5000, ThreadCpuLog.Unread, ThreadCpuLog.Unread, 5030, 5050], [.. Samples(0, 10), .. Samples(40, 40)]);
         Assert.Equal(50, shares.Nanos.Sum(), 6);
         Assert.Equal(30, shares.Nanos[..30].Sum(), 6);
-        // One sample in a gap of 40 ms: it takes the time of the whole gap, in which the thread was not sampled.
+        // A single sample: it takes the CPU time between the two readings that did not fail.
         shares = Shares([5000, ThreadCpuLog.Unread, 5040], new Sample(5, 10, true));
         Assert.Equal((40.0, 0.0), (shares.Nanos.Sum(), shares.Unsampled));
         // Nothing used: the samples have no time then either.
@@ -208,6 +208,22 @@ public class CpuTimeSharesTests
         Assert.Equal(30, shares.Nanos[..20].Sum() + shares.Unsampled, 6);
         // What the second one used without a sample does not go back to the samples of the first.
         shares = Shares([0, 20, null, 15], Samples(0, 20));
+        Assert.Equal((20.0, 15.0), (shares.Nanos.Sum(), shares.Unsampled));
+    }
+
+    [Theory]
+    [InlineData(true)]  // the reading at which the first one was gone failed
+    [InlineData(false)] // or both were there, one reading after the other
+    public void AnIdThatIsUsedAgainBetweenTwoReadingsIsAnotherThread(bool failed)
+    {
+        // The first thread had 5 s and used 20 ms more without a sample. The second one has 15 ms, and samples for all of it.
+        var shares = failed ? Shares([5000, 5020, ThreadCpuLog.Unread, 15], Samples(45, 15)) : Shares([5000, 5020, 15], Samples(25, 15));
+        Assert.Equal((15.0, 20.0, 0.0), (shares.Nanos.Sum(), shares.Unsampled, shares.Uncorrected));
+        // And it goes on from there.
+        shares = failed ? Shares([5000, 5020, ThreadCpuLog.Unread, 15, 35], Samples(45, 35)) : Shares([5000, 5020, 15, 35], Samples(25, 35));
+        Assert.Equal(35, shares.Nanos.Sum(), 6);
+        // The first one's time stays near the samples that it had, and the second one's does not go there.
+        shares = failed ? Shares([0, 20, ThreadCpuLog.Unread, 15], Samples(0, 20)) : Shares([0, 20, 15], Samples(0, 20));
         Assert.Equal((20.0, 15.0), (shares.Nanos.Sum(), shares.Unsampled));
     }
 
