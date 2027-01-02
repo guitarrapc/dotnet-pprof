@@ -896,7 +896,8 @@ public partial class WindowsSamplerTests
         // What the thread that went on used after the end is not in it.
         Assert.InRange(set.Stacks.Where(s => s.Tid == burns.Id).Sum(s => s.Value) / 1e6, 200, Stopwatch.GetElapsedTime(start, end).TotalMilliseconds + 5);
         if (worked) Assert.Contains(set.Notes, n => n.Message.Contains("held up"));
-        Assert.Equal(worked, set.Notes.Any(n => n is { Kind: QualityIssueKind.ThreadsNotSampled, Degrades: true }));
+        Assert.True(worked == set.Notes.Any(n => n is { Kind: QualityIssueKind.ThreadsNotSampled, Degrades: true }),
+            string.Join("; ", set.Notes.Select(n => n.Message)) + "; by thread, ms: " + string.Join(", ", set.Stacks.GroupBy(s => s.Tid).Select(g => $"{g.Key}: {g.Sum(s => s.Value) / 1e6:0}")) + $"; spinner {burns.Id}, waiter {waits.Id}");
     }
 
     [Theory]
