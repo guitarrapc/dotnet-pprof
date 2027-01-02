@@ -174,7 +174,7 @@ internal sealed class ProfileRecording
                     {
                         try
                         {
-                            native.StartCpu(withSwitches: block || osWall);
+                            native.StartCpu();
                             if (osCpu) parts.NativeKinds.Add(ProfileKind.Cpu);
                         }
                         catch (ProfilerUnavailableException e) when (!osCpu || allowCpuFallback)
@@ -204,6 +204,7 @@ internal sealed class ProfileRecording
                         native.Dispose();
                         parts.Native = null;
                     }
+                    else native.TakeStacks();
                 }
             }
             startRuntimePart(parts);

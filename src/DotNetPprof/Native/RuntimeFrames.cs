@@ -22,19 +22,24 @@ internal static class RuntimeFrames
     private static readonly string[] Starts = ["libc", "libpthread", "ld", "libdyld", "dyld", "libsystem_pthread"];
     private static readonly string[] WindowsStarts = ["kernel32.dll", "ntdll.dll"];
 
-    public static ulong[] Remove(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, CodeMapping? main)
+    public static bool IsStub(ResolvedFrame f) => f.SystemName.StartsWith("stub ", StringComparison.Ordinal);
+
+    public static ulong[] Remove(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, CodeMapping? main) => Remove(stack, frame, main, OperatingSystem.IsWindows());
+
+    /// <param name="windows">Whether the files are those of Windows: their names mean nothing on another OS, and the other way round.</param>
+    internal static ulong[] Remove(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, CodeMapping? main, bool windows)
     {
         // NativeAOT: the app and the runtime are one file, and the frames have names.
         if (!RuntimeFeature.IsDynamicCodeSupported || stack.Length < 2) return stack;
         var end = stack.Length;
-        while (end > 0 && IsStart(frame(stack[end - 1], end > 1), main)) end--;
+        while (end > 0 && IsStart(frame(stack[end - 1], end > 1), main, windows)) end--;
         if (end == 0) end = stack.Length; // nothing but the runtime: its own thread
         var kept = new List<ulong>(end) { stack[0] };
         for (var i = 1; i < end; i++)
         {
             var (inner, f) = (frame(stack[i - 1], i > 1), frame(stack[i], true));
-            if (f.SystemName.StartsWith("stub ", StringComparison.Ordinal)) continue;
-            if (f.Unnamed && inner.Unnamed && f.Function == inner.Function && IsIn(f.Mapping, Runtime, WindowsRuntime)) continue;
+            if (IsStub(f)) continue;
+            if (f.Unnamed && inner.Unnamed && f.Function == inner.Function && IsRuntime(f, windows)) continue;
             kept.Add(stack[i]);
         }
         return kept.Count == stack.Length ? stack : [.. kept];
@@ -42,20 +47,30 @@ internal static class RuntimeFrames
 
     // The executable is the host (dotnet, or the app's own file that starts the runtime), which has no names. One with
     // names is a program that hosts .NET itself: its frames are the app's.
-    private static bool IsStart(ResolvedFrame f, CodeMapping? main) =>
-        IsIn(f.Mapping, Runtime, WindowsRuntime) || IsIn(f.Mapping, Starts, WindowsStarts) || (f.Unnamed && main is not null && f.Mapping?.File == main.File);
+    private static bool IsStart(ResolvedFrame f, CodeMapping? main, bool windows) =>
+        IsRuntime(f, windows) || (windows ? f.Unnamed && IsFile(f, WindowsStarts) : IsIn(f.Mapping, Starts)) || (f.Unnamed && main is not null && f.Mapping?.File == main.File);
 
-    // "libc" is libc.so.6 and libc-2.31.so, and not libcrypto.so. A .dll is one of Windows, by its whole name (in any case:
-    // KERNEL32.DLL), or an assembly, on every OS: the app can have a Kernel32.Interop.dll or a dyld.Tools.dll.
-    private static bool IsIn(CodeMapping? mapping, string[] libraries, string[] windowsLibraries)
+    private static bool IsRuntime(ResolvedFrame f, bool windows) => windows ? f.Unnamed && IsFile(f, WindowsRuntime) : IsIn(f.Mapping, Runtime);
+
+    // By the whole name, in any case (KERNEL32.DLL): the app can have a Kernel32.Interop.dll. And no frame with a name: the
+    // names there are on Windows are of .NET methods, so that is code of the app, whatever its file is called.
+    private static bool IsFile(ResolvedFrame f, string[] files) =>
+        f.Mapping is { } mapping && files.Contains(Path.GetFileName(mapping.File), StringComparer.OrdinalIgnoreCase);
+
+    // "libc" is libc.so.6, libc-2.31.so and libc.musl-x86_64.so.1, and "ld" ld-linux-x86-64.so.2 and ld-musl-x86_64.so.1, and
+    // not libcrypto.so, nor an app's libc-tools.so or dyld.Tools.dll.
+    private static bool IsIn(CodeMapping? mapping, string[] libraries)
     {
         if (mapping is null) return false;
         var name = Path.GetFileName(mapping.File.AsSpan());
-        foreach (var library in windowsLibraries)
-            if (name.Equals(library, StringComparison.OrdinalIgnoreCase)) return true;
-        if (name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return false;
         foreach (var library in libraries)
-            if (name.StartsWith(library, StringComparison.Ordinal) && (name.Length == library.Length || name[library.Length] is '.' or '-')) return true;
+        {
+            if (!name.StartsWith(library, StringComparison.Ordinal)) continue;
+            var rest = name[library.Length..];
+            if (rest.IsEmpty || rest.StartsWith(".so") || rest.StartsWith(".dylib") || rest.StartsWith(".musl-") || rest.StartsWith("-linux") || rest.StartsWith("-musl-") ||
+                (rest.Length > 1 && rest[0] == '-' && char.IsAsciiDigit(rest[1])))
+                return true;
+        }
         return false;
     }
 }

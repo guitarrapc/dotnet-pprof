@@ -23,8 +23,8 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
         var generatedName = method.Name;
         if (!reused && !_methods.TryFind(lookup, out generatedName, out _)) return false;
         frame = ClrNames.TryFormat(generatedName, out var function, out var systemName)
-            ? new ResolvedFrame(mapping, function, systemName, generatedName.EndsWith("[OptimizedTier1OSR]", StringComparison.Ordinal), Reused: reused)
-            : new ResolvedFrame(mapping, generatedName, generatedName, Reused: reused);
+            ? new ResolvedFrame(mapping, function, systemName, generatedName.EndsWith("[OptimizedTier1OSR]", StringComparison.Ordinal), Reused: reused, Generated: true)
+            : new ResolvedFrame(mapping, generatedName, generatedName, Reused: reused, Generated: true);
         return true;
     }
 
@@ -56,6 +56,16 @@ internal sealed class GeneratedCode(string? perfMapPath, string? jitDumpPath, IC
             t = n;
         }
         return null;
+    }
+
+    /// <summary><see cref="ISymbolizer.CallsRuntime"/></summary>
+    public bool CallsRuntime(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch)
+    {
+        if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64 || returnAddress == 0) return false;
+        Load();
+        // As for CallTarget: only the code that was there then.
+        if (_reused.TryFind(returnAddress - 1, epoch, out var caller) ? !caller.Live : !_methods.TryFind(returnAddress - 1, out _, out _)) return false;
+        return X64.CallsRuntime(returnAddress, throughStubs: false);
     }
 
     [MemberNotNull(nameof(_methods), nameof(_reused))]

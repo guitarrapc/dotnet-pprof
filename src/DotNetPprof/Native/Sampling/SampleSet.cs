@@ -67,6 +67,19 @@ internal sealed class SampleSet
         _ => null,
     };
 
+    /// <summary>How much of the stack the sampler took with each sample (bytes), to read the callers of OSR methods in it (<see cref="OsrCallers"/>). 0: none.</summary>
+    public int StackBytes { get; set; }
+
+    /// <summary>Why <see cref="StackBytes"/> is 0 where this OS and architecture can have it, and what to do about it.</summary>
+    public string? NoStackBytes { get; set; }
+
+    /// <summary>
+    /// Whether the walk of this sampler shows an OSR method twice and then steps over its caller (<see cref="OsrCallers"/>): a
+    /// walk along the frame pointers on x64. The unwinder of Windows and a walk on arm64 show the call once, with its caller
+    /// (the tests find it so): a second frame of the method is another call there, a recursion.
+    /// </summary>
+    public bool OsrStepsOverItsCaller { get; init; } = OsrCallers.Supported && !OperatingSystem.IsWindows();
+
     public long Samples { get; private set; }
     /// <summary>The records the sampler read (samples, and context switches for the off-CPU sampler).</summary>
     public long Records { get; set; }

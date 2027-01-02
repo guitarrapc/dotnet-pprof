@@ -180,6 +180,8 @@ internal sealed class LinuxSymbolizer : ISymbolizer
 
     public ulong? CallTarget(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch) => _generated.CallTarget(returnAddress, epoch);
 
+    public bool CallsRuntime(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch) => _generated.CallsRuntime(returnAddress, epoch);
+
     private CodeMapping? FindMapping(ulong address)
     {
         for (var i = _ordered.Count - 1; i >= 0; i--)

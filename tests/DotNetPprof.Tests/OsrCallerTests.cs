@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DotNetPprof.Native;
 using DotNetPprof.Native.Sampling;
+using DotNetPprof.Native.Sampling.Linux;
 using DotNetPprof.Native.Symbols;
 
 namespace DotNetPprof.Tests;
@@ -55,6 +56,7 @@ public sealed class OsrCallerTests : IDisposable
         SkipWithoutTheOsSampler(result);
 
         var p = KnownWorkloadTests.Read(_path);
+        SkipWithoutStacks(p, result);
         long all = 0, import = 0, report = 0;
         foreach (var s in p.Sample)
         {
@@ -78,6 +80,187 @@ public sealed class OsrCallerTests : IDisposable
         if (!OperatingSystem.IsLinux() || DotNetPprof.Native.Sampling.Linux.LinuxInterop.ReadMemoryErrno == 0) return;
         Assert.Contains(result.Outputs[0].Quality!.Issues, i => i.Kind == QualityIssueKind.CodeNotReadable);
         Assert.Skip("process_vm_readv is refused here");
+    }
+
+    private static bool HasComment(Perftools.Profiles.Profile p, string text) => p.Comment.Any(c => p.StringTable[(int)c].Contains(text, StringComparison.Ordinal));
+
+    private static bool CallersAreTold(PprofResult result) =>
+        result.Outputs[0].Quality!.Issues.Any(i => i.Kind == QualityIssueKind.StacksTruncated && i.Message.Contains("direct caller"));
+
+    // Linux x64 reads the callers from a part of the stack in each sample, which takes more locked memory than some machines allow.
+    private static bool LacksStacks(Perftools.Profiles.Profile p) =>
+        OperatingSystem.IsLinux() && OsrCallers.Supported && !HasComment(p, "stack-bytes=");
+
+    private static void SkipWithoutStacks(Perftools.Profiles.Profile p, PprofResult result)
+    {
+        if (!LacksStacks(p)) return;
+        Assert.False(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true", "CI has room for the stacks");
+        // The loop's frame is there twice only where the runtime moved it (not in a Debug build, or with OSR turned off).
+        if (HasComment(p, "stacks fixed")) Assert.True(CallersAreTold(result));
+        Assert.Skip("the locked-memory limit has no room for the stacks here");
+    }
+
+    // Each call makes the next one, and the last has the long loop.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double Recursive(int depth, int milliseconds)
+    {
+        if (depth > 0) return Recursive(depth - 1, milliseconds) + 1;
+        var end = Stopwatch.GetTimestamp() + milliseconds * Stopwatch.Frequency / 1000;
+        var x = 1.0;
+        while (Stopwatch.GetTimestamp() < end) x = Step(x);
+        return x;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double CallsRecursive(int depth, int milliseconds) => Recursive(depth, milliseconds) + 1;
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(1, true)] // the call itself tells the caller where the stacks are not there
+    [InlineData(2, true)]
+    public void EveryCallOfARecursionIsInTheStack(int depth, bool smallBuffers)
+    {
+        Assert.SkipWhen(smallBuffers && !(OperatingSystem.IsLinux() && OsrCallers.Supported), "perf_event on x64");
+        PprofResult result;
+        if (smallBuffers) PerfEventSource.TestMaxDataPages = 32;
+        try
+        {
+            using var session = Pprof.Start(new PprofOptions { Cpu = _path, CpuSampler = CpuSampler.Auto });
+            CallsRecursive(depth, 300);
+            result = session.Stop();
+        }
+        finally { PerfEventSource.TestMaxDataPages = null; }
+        SkipWithoutTheOsSampler(result);
+
+        var p = KnownWorkloadTests.Read(_path);
+        long all = 0, right = 0;
+        var stacks = new Dictionary<string, long>();
+        foreach (var s in p.Sample)
+        {
+            var calls = KnownWorkloadTests.Functions(p, s).Where(f => f.EndsWith("Recursive", StringComparison.Ordinal)).Select(f => f[(f.LastIndexOf('.') + 1)..]).ToList();
+            if (calls.Count == 0) continue;
+            all += s.Value[^1];
+            if (calls.SequenceEqual([.. Enumerable.Repeat(nameof(Recursive), depth + 1), nameof(CallsRecursive)])) right += s.Value[^1];
+            var key = string.Join(" < ", calls);
+            stacks[key] = stacks.GetValueOrDefault(key) + s.Value[^1];
+        }
+        var got = string.Join("; ", stacks.Select(s => $"{s.Value / 1e6:0} ms in {s.Key}"));
+        TestContext.Current.SendDiagnosticMessage(got);
+        Assert.True(all > 0 && right >= 0.98 * all, got);
+        Assert.False(CallersAreTold(result));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double CallsDeep(int milliseconds) => LoopOverDeepCalls(milliseconds) + 1;
+
+    // What the loop calls is called so often that it gets optimized code, which keeps no frame pointer of its own.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double LoopOverDeepCalls(int milliseconds)
+    {
+        var end = Stopwatch.GetTimestamp() + milliseconds * Stopwatch.Frequency / 1000;
+        var x = 1.0;
+        while (Stopwatch.GetTimestamp() < end) x = Deep1(x, 1, 2);
+        return x;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)] private static double Deep1(double x, int a, long b) => Deep2(x, a + 1, b) + 1;
+    [MethodImpl(MethodImplOptions.NoInlining)] private static double Deep2(double x, int a, long b) => Deep3(x, a + 1, b) + 1;
+    [MethodImpl(MethodImplOptions.NoInlining)] private static double Deep3(double x, int a, long b) => Deep4(x, a + 1, b) + 1;
+    [MethodImpl(MethodImplOptions.NoInlining)] private static double Deep4(double x, int a, long b) => Step(x) + a + b;
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)] // the caller is itself called through a delegate: only the stack tells it
+    [InlineData(false, true)] // without the stacks: the call of the caller does
+    [InlineData(true, true)]  // or nothing, and the profile says so
+    public void ALoopOverOptimizedCallsKeepsItsCaller(bool callerThroughDelegate, bool smallBuffers)
+    {
+        Assert.SkipWhen(smallBuffers && !(OperatingSystem.IsLinux() && OsrCallers.Supported), "perf_event on x64");
+        Func<int, double> call = callerThroughDelegate ? CallsDeep : LoopOverDeepCalls;
+        PprofResult result;
+        if (smallBuffers) PerfEventSource.TestMaxDataPages = 32;
+        try
+        {
+            using var session = Pprof.Start(new PprofOptions { Cpu = _path, CpuSampler = CpuSampler.Auto });
+            var thread = new Thread(() => ThroughHere(call, 600));
+            thread.Start();
+            thread.Join();
+            result = session.Stop();
+        }
+        finally { PerfEventSource.TestMaxDataPages = null; }
+        SkipWithoutTheOsSampler(result);
+
+        var p = KnownWorkloadTests.Read(_path);
+        if (!smallBuffers) SkipWithoutStacks(p, result);
+        long all = 0, right = 0;
+        foreach (var s in p.Sample)
+        {
+            var functions = KnownWorkloadTests.Functions(p, s).ToList();
+            var loop = functions.FindIndex(f => f.EndsWith("." + nameof(LoopOverDeepCalls), StringComparison.Ordinal));
+            if (loop < 0) continue;
+            all += s.Value[^1];
+            if (loop + 1 < functions.Count && functions[loop + 1].EndsWith("." + (callerThroughDelegate ? nameof(CallsDeep) : nameof(ThroughHere)), StringComparison.Ordinal)) right += s.Value[^1];
+        }
+        var got = $"{all / 1e6:0} ms in the loop, {right / 1e6:0} with its caller right above it";
+        TestContext.Current.SendDiagnosticMessage(got);
+        Assert.True(all > 0, got);
+        if (callerThroughDelegate && smallBuffers)
+        {
+            Assert.SkipUnless(HasComment(p, "stacks fixed"), "the runtime did not move the loop to optimized code while it ran");
+            Assert.True(right < 0.1 * all && CallersAreTold(result), got);
+            return;
+        }
+        Assert.True(right >= 0.98 * all, got);
+        Assert.False(CallersAreTold(result));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double ThroughHere(Func<int, double> call, int milliseconds) => call(milliseconds) + 1;
+
+    [Theory]
+    // On each CPU 32 pages for cpu and 256 for the context switches, as without the stacks; these take 256 more until the 32 go.
+    [InlineData(false, 32, false)]
+    [InlineData(false, 287, false)]
+    [InlineData(false, 288, true)]
+    [InlineData(true, 96, false)]
+    [InlineData(true, 288, false)]
+    [InlineData(true, 543, false)]
+    [InlineData(true, 544, true)]
+    public void TheStacksTakeOnlyTheLockedMemoryThatIsLeft(bool block, int dataPages, bool stacks)
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux() && OsrCallers.Supported, "perf_event on x64");
+        var blockPath = _path + ".block";
+        PprofResult result;
+        PerfEventSource.TestMaxTotalDataPages = dataPages;
+        try
+        {
+            PprofSession session;
+            try { session = Pprof.Start(new PprofOptions { Cpu = _path, Block = block ? blockPath : null, CpuSampler = CpuSampler.Auto }); }
+            catch (ProfilerUnavailableException e) when (e.Message.Contains("perf_event_open", StringComparison.Ordinal)) { Assert.Skip(e.Message); return; }
+            using (session)
+            {
+                LongLoop(100);
+                result = session.Stop();
+            }
+        }
+        finally
+        {
+            PerfEventSource.TestMaxTotalDataPages = null;
+            File.Delete(blockPath);
+        }
+        var cpu = result.Outputs.Single(o => o.Path == _path).Quality!;
+        Assert.SkipWhen(cpu.Issues.Any(i => i.Kind == QualityIssueKind.SamplerFallback && i.Message.Contains("perf_event_open")), "perf_event_open is refused here");
+        Assert.All(result.Outputs, o => Assert.True(o.Written, o.Error?.Message));
+        Assert.Equal(ProfileSource.Os, cpu.Source);
+        // The context switches have what they had without the stacks.
+        if (block) Assert.Equal(dataPages < 288, result.Outputs.Single(o => o.Path != _path).Quality!.Issues.Any(i => i.Kind == QualityIssueKind.BufferReduced));
+        Assert.DoesNotContain(cpu.Issues, i => i.Kind == QualityIssueKind.BufferReduced);
+        // Fewer where this machine's own limit is lower.
+        var has = HasComment(KnownWorkloadTests.Read(_path), "stack-bytes=1024");
+        if (!stacks) Assert.False(has);
+        else Assert.SkipUnless(has, "the locked-memory limit has no room for the stacks here");
     }
 
     private struct Nested<T>;
@@ -118,12 +301,12 @@ public sealed class OsrCallerTests : IDisposable
     public void NoCallGetsTheTimeOfTheNextOne(bool smallBuffers)
     {
         Assert.SkipWhen(smallBuffers && !(OperatingSystem.IsLinux() && OsrCallers.Supported), "perf_event on x64");
-        if (smallBuffers) DotNetPprof.Native.Sampling.Linux.PerfEventSource.TestMaxDataPages = 32;
+        if (smallBuffers) PerfEventSource.TestMaxDataPages = 32;
         try { CheckShortCalls(smallBuffers); }
-        finally { if (smallBuffers) DotNetPprof.Native.Sampling.Linux.PerfEventSource.TestMaxDataPages = null; }
+        finally { PerfEventSource.TestMaxDataPages = null; }
     }
 
-    private void CheckShortCalls(bool callersAreMissing)
+    private void CheckShortCalls(bool smallBuffers)
     {
         // Calls of 4 ms, one after the other through the same delegate call: a look at the stack some milliseconds after
         // the sample would find the next call in the same place. Each loop is called 24 times: more, and its code is no longer tier 0.
@@ -166,8 +349,16 @@ public sealed class OsrCallerTests : IDisposable
         TestContext.Current.SendDiagnosticMessage(got);
         Assert.True(wrong == 0, got);
         Assert.True(all > 0, got);
-        if (callersAreMissing) Assert.Contains(result.Outputs[0].Quality!.Issues, i => i.Kind == QualityIssueKind.StacksTruncated && i.Message.Contains("direct caller"));
-        else Assert.True(right >= 0.98 * all, got);
+        if (smallBuffers)
+        {
+            Assert.True(LacksStacks(p));
+            Assert.SkipUnless(HasComment(p, "stacks fixed"), "the runtime did not move the loop to optimized code while it ran");
+            Assert.Contains(result.Outputs[0].Quality!.Issues, i => i.Message.Contains("direct caller") && i.Message.Contains("locked-memory limit"));
+            return;
+        }
+        SkipWithoutStacks(p, result);
+        Assert.True(right >= 0.98 * all, got);
+        Assert.False(CallersAreTold(result));
     }
 
     [Theory]
@@ -201,37 +392,55 @@ public sealed class OsrCallerTests : IDisposable
         {
             var repaired = 0;
             var stack = NativeProfileConverter.WithOsrCallers(raw, Frame, ref repaired, out var complete);
-            Assert.Equal(stack.Contains(Caller), complete != 0);
+            Assert.Equal(stack.Contains(Caller) ? 1UL << (Array.IndexOf(stack, Caller) - 1) : 0, complete); // the frame right below the caller has it
             Assert.Equal(stack.Contains(Caller) ? 1 : 0, repaired);
+            return stack;
+        }
+        ulong[] WithTwo(params ulong[] raw)
+        {
+            var repaired = 0;
+            var stack = NativeProfileConverter.WithOsrCallers(raw, Frame, ref repaired, out var complete);
+            Assert.Equal((0b1001ul, 2), (complete, repaired));
             return stack;
         }
         Assert.Equal([Osr, Caller, Outer], With(Osr, Tier0, Outer, SampleSet.OsrCaller(1, Caller)));
         Assert.Equal([Other, Osr, Caller, Outer], With(Other, Osr, Tier0, Outer, SampleSet.OsrCaller(2, Caller)));
-        Assert.Equal([Other, Tier0, Outer], With(Other, Tier0, Outer, SampleSet.OsrCaller(1, Caller)));
-        Assert.Equal([Osr, Other, Outer], With(Osr, Other, Outer, SampleSet.OsrCaller(1, Caller)));
+        // Without the optimized code below it (what the loop calls has no frame of its own), the tier-0 code is the method's frame.
+        Assert.Equal([Other, Tier0, Caller, Outer], With(Other, Tier0, Outer, SampleSet.OsrCaller(1, Caller)));
+        Assert.Equal([Osr, Other, Caller, Outer], With(Osr, Other, Outer, SampleSet.OsrCaller(1, Caller)));
+        Assert.Equal([Other, Unknown, Outer], With(Other, Unknown, Outer, SampleSet.OsrCaller(1, Caller)));
+        Assert.Equal([Tier0, Outer], With(Tier0, Outer, SampleSet.OsrCaller(0, Caller)));
+        // Two of them in one stack: each caller goes above its own frame.
+        Assert.Equal([Osr, Caller, Other, Tier0, Caller, Outer], WithTwo(Osr, Tier0, Other, Tier0, Outer, SampleSet.OsrCaller(1, Caller), SampleSet.OsrCaller(3, Caller)));
         Assert.Equal([Osr, Tier0, Outer], With(Osr, Tier0, Outer, SampleSet.OsrCaller(1, Unknown)));
         Assert.Equal([Osr, Tier0, Outer], With(Osr, Tier0, Outer));
     }
 
-    private sealed class Symbols(Dictionary<ulong, ResolvedFrame> frames) : ISymbolizer
+    private sealed class Symbols(Dictionary<ulong, ResolvedFrame> frames, Dictionary<ulong, ulong> calls, ulong[] runtimeCalls) : ISymbolizer
     {
         public CodeMapping? MainMapping => null;
         public IReadOnlyCollection<CodeMapping> Mappings => [];
         public IEnumerable<string> Notes => [];
         public void Snapshot() { }
-        public ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch) => frames[address];
-        public ulong? CallTarget(ulong returnAddress, int epoch) => null;
+        public ResolvedFrame Resolve(ulong address, bool returnAddress, int epoch) =>
+            frames.TryGetValue(address, out var frame) ? frame : new(null, SampleSet.MarkerName(address)!, SampleSet.MarkerName(address)!);
+        public ulong? CallTarget(ulong returnAddress, int epoch) => calls.TryGetValue(returnAddress, out var target) ? target : null;
+        public bool CallsRuntime(ulong returnAddress, int epoch) => runtimeCalls.Contains(returnAddress);
     }
 
-    private static (Perftools.Profiles.Profile Profile, RecordingQuality Quality) Converted(params (ulong[] Stack, long Nanos)[] samples)
+    // Calls: the return address after a call, and the start of the method that it calls (known where the call is direct).
+    private static (Perftools.Profiles.Profile Profile, RecordingQuality Quality) Converted((ulong[] Stack, long Nanos)[] samples, Dictionary<ulong, ulong>? calls = null, bool stepsOver = true, ulong[]? runtimeCalls = null)
     {
-        var set = new SampleSet { PeriodNanos = 1_000_000, Records = samples.Length };
+        var set = new SampleSet { PeriodNanos = 1_000_000, Records = samples.Length, OsrStepsOverItsCaller = stepsOver };
         foreach (var (stack, nanos) in samples) set.Add(1, stack, nanos);
         var symbols = new Symbols(new()
         {
-            [10] = new(null, "Loop", "Loop", Osr: true), [20] = new(null, "Loop", "Loop"), [30] = new(null, "Loop", "Loop"),
-            [40] = new(null, "Outer", "Outer"), [50] = new(null, "Root", "Root"),
-        });
+            [10] = new(null, "Loop", "Loop", Osr: true, Generated: true), [20] = new(null, "Loop", "Loop", Generated: true), [30] = new(null, "Loop", "Loop", Generated: true),
+            [40] = new(null, "Outer", "Outer", Generated: true), [50] = new(null, "Root", "Root", Generated: true),
+            [60] = new(null, "Callee", "Callee", Generated: true), [70] = new(null, "[libcoreclr.so]", "[libcoreclr.so]", Unnamed: true),
+            // The first byte of each method, as the repair gives it (one more than its start).
+            [101] = new(null, "Loop", "Loop"), [201] = new(null, "Outer", "Outer"), [301] = new(null, "stub X<PrecodeStub>", "stub X<PrecodeStub>"), [401] = new(null, "?", "?", Unnamed: true),
+        }, calls ?? [], runtimeCalls ?? []);
         var builder = NativeProfileConverter.Convert(set, symbols);
         using var gz = new System.IO.Compression.GZipStream(new MemoryStream(builder.ToGzipBytes()), System.IO.Compression.CompressionMode.Decompress);
         return (Perftools.Profiles.Profile.Parser.ParseFrom(gz), builder.Quality!);
@@ -247,8 +456,60 @@ public sealed class OsrCallerTests : IDisposable
     [InlineData(new ulong[] { 10, 20, 10, 20, 50 }, 3, 40ul, new ulong[] { 10, 10, 40, 50 })]
     public void ARecursiveCallerStaysInTheProfile(ulong[] walked, int frame, ulong caller, ulong[] expected)
     {
-        var (p, _) = Converted((frame == 0 ? walked : [.. walked, SampleSet.OsrCaller(frame, caller)], 1_000_000));
-        Assert.Equal(expected, Assert.Single(p.Sample).LocationId.Select(id => p.Location.Single(l => l.Id == id).Address));
+        var (p, _) = Converted([(frame == 0 ? walked : [.. walked, SampleSet.OsrCaller(frame, caller)], 1_000_000)]);
+        Assert.Equal(expected, Addresses(p));
+    }
+
+    private static IEnumerable<ulong> Addresses(Perftools.Profiles.Profile p) => Assert.Single(p.Sample).LocationId.Select(id => p.Location.Single(l => l.Id == id).Address);
+
+    [Theory]
+    // 10 is the optimized code of Loop, 20 its tier-0 code; the walk steps over the caller. What Outer (40) or Root (50) calls tells it:
+    [InlineData(new ulong[] { 10, 20, 40, 50 }, 40, 100, new ulong[] { 10, 101, 40, 50 }, false)] // Loop: it calls itself
+    [InlineData(new ulong[] { 10, 20, 30, 40, 50 }, 30, 100, new ulong[] { 10, 101, 30, 40, 50 }, false)] // three calls deep
+    [InlineData(new ulong[] { 10, 20, 50 }, 50, 200, new ulong[] { 10, 201, 50 }, false)] // another method
+    // Or nothing does: a call through a delegate, a stub, code without a name.
+    [InlineData(new ulong[] { 10, 20, 40, 50 }, 0, 0, new ulong[] { 10, 40, 50 }, true)]
+    [InlineData(new ulong[] { 10, 20, 30, 40, 50 }, 0, 0, new ulong[] { 10, 30, 40, 50 }, true)]
+    [InlineData(new ulong[] { 10, 20, 50 }, 50, 300, new ulong[] { 10, 50 }, true)]
+    [InlineData(new ulong[] { 10, 20, 50 }, 50, 400, new ulong[] { 10, 401, 50 }, true)]
+    // The walk ends, or was cut, at the tier-0 code.
+    [InlineData(new ulong[] { 10, 20 }, 0, 0, new ulong[] { 10 }, true)]
+    [InlineData(new ulong[] { 10, 20, SampleSet.TruncatedFrame }, 0, 0, new ulong[] { 10, 0 }, true)]
+    public void TheCallerThatTheWalkStepsOverIsPutBackOrTold(ulong[] walked, int returnAddress, int method, ulong[] expected, bool told)
+    {
+        var (p, quality) = Converted([(walked, 1_000_000)], new() { [(ulong)returnAddress] = (ulong)method });
+        Assert.Equal(expected.Length, Addresses(p).Count());
+        if (!expected.Contains(0ul)) Assert.Equal(expected, Addresses(p));
+        Assert.Equal(told, quality.Issues.Any(i => i.Kind == QualityIssueKind.StacksTruncated && i.Message.Contains("direct caller")));
+    }
+
+    [Theory]
+    // What the loop calls (60) has no frame of its own: the walk goes from it to the tier-0 code of Loop (20), which is at its
+    // call into the runtime (the patchpoint), and steps over the caller as before.
+    [InlineData(new ulong[] { 60, 20, 50 }, 50, 200, new ulong[] { 60, 20, 201, 50 }, false)]
+    [InlineData(new ulong[] { 60, 20, 40, 50 }, 40, 100, new ulong[] { 60, 20, 101, 40, 50 }, false)] // Loop called itself
+    [InlineData(new ulong[] { 60, 20, 50 }, 0, 0, new ulong[] { 60, 20, 50 }, true)]
+    [InlineData(new ulong[] { 60, 20 }, 0, 0, new ulong[] { 60, 20 }, true)]
+    // A call into the runtime that is still in the runtime (a helper, an allocation): every frame is there.
+    [InlineData(new ulong[] { 70, 20, 40, 50 }, 40, 100, new ulong[] { 70, 20, 40, 50 }, false)]
+    [InlineData(new ulong[] { 20, 40, 50 }, 40, 100, new ulong[] { 20, 40, 50 }, false)]
+    public void TheTier0CodeAloneStandsForTheMethodAndItsCallerIsPutBackOrTold(ulong[] walked, int returnAddress, int method, ulong[] expected, bool told)
+    {
+        var (p, quality) = Converted([(walked, 1_000_000)], new() { [(ulong)returnAddress] = (ulong)method }, runtimeCalls: [20]);
+        Assert.Equal(expected, Addresses(p));
+        Assert.Equal(told, quality.Issues.Any(i => i.Kind == QualityIssueKind.StacksTruncated && i.Message.Contains("direct caller")));
+    }
+
+    [Fact]
+    public void WhereTheWalkShowsEachCallOnceASecondFrameIsARecursion()
+    {
+        // Windows, arm64: nothing is stepped over, so nothing goes and nothing is missing.
+        var (p, quality) = Converted([([10, 20, 40, 50], 1_000_000)], stepsOver: false, runtimeCalls: [20]);
+        Assert.Equal([10, 20, 40, 50], Addresses(p));
+        Assert.Empty(quality.Issues);
+        (p, quality) = Converted([([60, 20, 50], 1_000_000)], stepsOver: false, runtimeCalls: [20]);
+        Assert.Equal([60, 20, 50], Addresses(p));
+        Assert.Empty(quality.Issues);
     }
 
     [Theory]
@@ -256,7 +517,7 @@ public sealed class OsrCallerTests : IDisposable
     [InlineData(11, true)]
     public void CallersThatAreMissingInMoreThanOnePercentOfTheTimeAreTold(int missing, bool told)
     {
-        var (_, quality) = Converted(([10, 20, 40, 50], missing), ([40, 50], 1000 - missing));
+        var (_, quality) = Converted([([10, 20, 40, 50], missing), ([40, 50], 1000 - missing)]);
         Assert.Equal(told, quality.Issues.Any(i => i.Kind == QualityIssueKind.StacksTruncated && i.Message.Contains("direct caller")));
         Assert.Equal(QualityLevel.Ok, quality.Level);
     }
@@ -280,16 +541,6 @@ public sealed class OsrCallerTests : IDisposable
         stack.CopyTo(room, 0);
         return room[..new OsrCallers(history) { ReadOffset = offset }.Append(room, stack.Length, 0x1008, StackPointer, memory)];
     }
-
-    [Theory]
-    // 516 KB per CPU, and of 8 MB or 64 KB for the process a CPU's share.
-    [InlineData("8388608", 4, true)]
-    [InlineData("8388608", 16, false)]
-    [InlineData("65536", 1, false)]
-    [InlineData("unlimited", 64, true)]
-    public void TheLargerBufferLeavesRoomForTheOffCpuSampler(string limit, int cpus, bool room) =>
-        Assert.Equal(room, DotNetPprof.Native.Sampling.Linux.PerfEventSource.LockedMemoryAllows((2 + 128 + 256) * 4096, 516 * 1024,
-            $"Max processes             62800                62800                processes\nMax locked memory         {limit,-20} {limit,-20} bytes\n", cpus));
 
     [Fact]
     public void TheCallerIsReadFromTheStackOfTheSample()

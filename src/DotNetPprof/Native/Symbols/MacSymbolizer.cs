@@ -62,4 +62,6 @@ internal sealed class MacSymbolizer : ISymbolizer
     }
 
     public ulong? CallTarget(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch) => _generated.CallTarget(returnAddress, epoch);
+
+    public bool CallsRuntime(ulong returnAddress, int epoch = JitCodeHistory.LatestEpoch) => _generated.CallsRuntime(returnAddress, epoch);
 }

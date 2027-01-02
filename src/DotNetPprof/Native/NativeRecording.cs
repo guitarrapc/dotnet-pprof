@@ -99,14 +99,10 @@ internal sealed class NativeRecording
     }
 
     /// <summary>Starts the on-CPU sampler. Throws <see cref="ProfilerUnavailableException"/> with the fix when the OS refuses.</summary>
-    public void StartCpu(bool withSwitches = false)
+    public void StartCpu()
     {
-        // Larger, with a part of the stack in each sample (x64, JIT). With its control page it is what the kernel allows per CPU
-        // by default (kernel.perf_event_mlock_kb, 516), so with the off-CPU sampler only where its buffers have room as well.
-        var pages = OperatingSystem.IsLinux() && _jitCode is not null && OsrCallers.Supported &&
-            (!withSwitches || PerfEventSource.LockedMemoryAllows(2, PerfEventSource.StackDataPages + SwitchBufferPages)) ? PerfEventSource.StackDataPages : BufferPages;
         ISampleSource source = OperatingSystem.IsLinux()
-            ? new PerfEventSource((long)Interval.TotalNanoseconds, pages, Snapshot, PerfMode.Cpu, minDataPages: BufferPages) { WaitForWindow = true, JitCode = _jitCode }
+            ? new PerfEventSource((long)Interval.TotalNanoseconds, BufferPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true, JitCode = _jitCode }
             : OperatingSystem.IsWindows() ? new WindowsCpuSource((long)Interval.TotalNanoseconds, Snapshot)
             : new MacCpuSource((long)Interval.TotalNanoseconds, Snapshot) { JitCode = _jitCode };
         Start(source);
@@ -134,6 +130,35 @@ internal sealed class NativeRecording
         Start(source);
         _switches = source;
         _wall = wall;
+    }
+
+    /// <summary>
+    /// Linux x64 under JIT, once every sampler runs and before the window opens: puts a CPU sampler that also takes a part of
+    /// each stack (<see cref="OsrCallers"/>) in the place of the one that runs, where there is room for its larger buffers.
+    /// </summary>
+    /// <remarks>
+    /// The stacks are an extra, so nothing that starts without them may fail because of them. The locked memory is shared by
+    /// every process of the user, and how much is left cannot be asked: so it is tried, with all the buffers of this recording
+    /// in place. Until it runs the other one stays, so what it leaves when it goes is room for one more recording of cpu.
+    /// </remarks>
+    public void TakeStacks()
+    {
+        if (!OperatingSystem.IsLinux() || !OsrCallers.Supported || _jitCode is null || _cpu is not PerfEventSource running) return;
+        var source = new PerfEventSource((long)Interval.TotalNanoseconds, PerfEventSource.StackDataPages, Snapshot, PerfMode.Cpu) { WaitForWindow = true, JitCode = _jitCode };
+        try { Start(source); }
+        catch (Exception e) // whatever it is: the sampler that runs is as good as it was
+        {
+            running.NoStackBytes = e.Message;
+            return;
+        }
+        if (source.ThreadsRefused > running.ThreadsRefused)
+        {
+            source.Dispose();
+            running.NoStackBytes = "the kernel refused some threads with them.";
+            return;
+        }
+        _cpu = source;
+        running.Dispose();
     }
 
     /// <summary>Whether this recording makes the wall profile (both samplers run, with the preempted intervals).</summary>

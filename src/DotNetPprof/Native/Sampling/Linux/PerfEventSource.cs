@@ -49,11 +49,12 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     // x64 under JIT, for the cpu profile: the frame pointer, the stack pointer and the innermost part of the stack, for the
     // callers that the walk steps over (OsrCallers). Not for the context switches, which can be hundreds of thousands per second.
     private const ulong X64FrameAndStackPointer = 1UL << 6 | 1UL << 7;
-    // The kernel reserves them in the buffer for each sample, several times what the rest of it takes. So only with a buffer
-    // that is as much larger: lost samples are worse than callers that are missing (and the profile tells both).
+    // The kernel reserves them in the buffer for each sample, about eight times what the rest of it takes. So only with a buffer
+    // that is as much larger: lost samples are worse than callers that are missing (and the profile tells both). With half of
+    // it, 64 busy threads on 4 cores lost samples in 12 of 45 recordings, up to 7 %; with this, as without the stacks, in none of 21.
     private const int StackBytes = 1024;
-    public const int StackDataPages = 128;
-    private int SampledStackBytes => _osrCallers is not null && _dataPages >= StackDataPages ? StackBytes : 0;
+    public const int StackDataPages = 256;
+    private int SampledStackBytes => _osrCallers is not null ? StackBytes : 0;
     private OsrCallers? _osrCallers;
     private const ulong FlagSampleIdAll = 1UL << 18;
     private const ulong FlagContextSwitch = 1UL << 26;
@@ -235,6 +236,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // The first scan runs here, so the reader can leave its own thread out and so a refusal
             // (permissions, seccomp) is thrown by Start.
             Rescan(first: true);
+            ThreadsRefused = _set.Notes.Count(n => n.Kind == QualityIssueKind.ThreadsNotSampled);
         }
         catch (Exception e)
         {
@@ -367,25 +369,6 @@ internal sealed unsafe class PerfEventSource : ISampleSource
 
     private int[]? _cpus;
 
-    /// <summary>
-    /// Whether the locked-memory limit leaves room for buffers of so many data pages in all on each CPU: what the kernel
-    /// allows a user per CPU (kernel.perf_event_mlock_kb) and the process (RLIMIT_MEMLOCK, for all CPUs together).
-    /// </summary>
-    internal static bool LockedMemoryAllows(int buffers, int dataPages)
-    {
-        if (!long.TryParse(ReadSmall("/proc/sys/kernel/perf_event_mlock_kb"), out var perCpu)) return false;
-        var limits = ReadSmall("/proc/self/limits");
-        return LockedMemoryAllows((buffers + dataPages) * (long)Environment.SystemPageSize, perCpu * 1024, limits, OnlineCpus().Length);
-    }
-
-    internal static bool LockedMemoryAllows(long bytesPerCpu, long perCpu, string? limits, int cpus)
-    {
-        const string Name = "Max locked memory";
-        var line = limits?.Split('\n').FirstOrDefault(l => l.StartsWith(Name, StringComparison.Ordinal));
-        var soft = line?[Name.Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
-        return soft == "unlimited" || bytesPerCpu <= perCpu + (long.TryParse(soft, out var bytes) ? bytes / cpus : 0);
-    }
-
     /// <summary>Opens one event per CPU for the thread. False when the thread ended meanwhile or was refused.</summary>
     private bool OpenThread(int tid, bool throwOnRefusal)
     {
@@ -399,8 +382,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
             // for their wakeup watermark.
             CloseAll();
             _dataPages /= 2;
-            // With parts of the stacks the buffer was larger for them alone: the samples still have the room they need.
-            if (_osrCallers is null) _set.Note(QualityIssueKind.BufferReduced, $"ring buffers reduced to {_dataPages * Environment.SystemPageSize / 1024} KB per CPU (locked-memory limit)", degrades: false);
+            _set.Note(QualityIssueKind.BufferReduced, $"ring buffers reduced to {_dataPages * Environment.SystemPageSize / 1024} KB per CPU (locked-memory limit)", degrades: false);
         }
     }
 
@@ -520,6 +502,10 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     /// <summary>Tests only: every mmap of a ring buffer fails with this errno (the locked-memory limit, EPERM).</summary>
     internal static int? TestMmapErrno;
 
+    /// <summary>Tests only: the data pages that all ring buffers may have together on each CPU, like the locked-memory limit; more is EPERM.</summary>
+    internal static int? TestMaxTotalDataPages;
+    private static long s_mappedDataPages;
+
     /// <summary>Tests only: an mmap of more data pages than this fails with EPERM, like the locked-memory limit.</summary>
     internal static int? TestMaxDataPages;
 
@@ -530,13 +516,14 @@ internal sealed unsafe class PerfEventSource : ISampleSource
     {
         var pageSize = Environment.SystemPageSize;
         var length = (nuint)((1 + _dataPages) * pageSize);
-        var testErrno = TestMmapErrno ?? (_dataPages > TestMaxDataPages ? EPERM : null);
+        var testErrno = TestMmapErrno ?? (_dataPages > TestMaxDataPages || Volatile.Read(ref s_mappedDataPages) + _dataPages > TestMaxTotalDataPages * (long)_cpus!.Length ? EPERM : null);
         var map = testErrno is null ? Mmap(null, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : (void*)-1;
         mmapErrno = 0;
+        if (map != (void*)-1) Interlocked.Add(ref s_mappedDataPages, _dataPages);
         if (map != (void*)-1) return new RingBuffer(fd, (byte*)map, length, pageSize, SampledStackBytes);
         mmapErrno = testErrno ?? Marshal.GetLastSystemError();
         var message = $"mmap of the perf ring buffer failed (errno {mmapErrno}). " +
-            "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK).";
+            "The locked-memory limit for perf buffers is kernel.perf_event_mlock_kb (and RLIMIT_MEMLOCK, ulimit -l).";
         if (throwOnRefusal) throw new ProfilerUnavailableException(message);
         if (_dataPages <= _minDataPages) _set.Note(QualityIssueKind.ThreadsNotSampled, message, degrades: true);
         return null;
@@ -634,6 +621,12 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         }
     }
 
+    /// <summary>The threads that were there at the start and that the kernel did not let us sample. Valid after <see cref="Start"/>.</summary>
+    internal int ThreadsRefused { get; private set; }
+
+    /// <summary><see cref="SampleSet.NoStackBytes"/></summary>
+    internal string NoStackBytes { set => _set.NoStackBytes = value; }
+
     /// <summary>The records lost that no record of the buffers told of (at least that many, on a kernel without a count).</summary>
     internal long UnreportedLoss { get; private set; }
 
@@ -650,10 +643,11 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         init
         {
             _jitCode = value;
-            if (value is not null && _mode == PerfMode.Cpu && OsrCallers.Supported) _osrCallers = new OsrCallers(value);
+            if (value is not null && TakesStacks) (_osrCallers, _set.StackBytes) = (new OsrCallers(value), StackBytes);
         }
     }
     private readonly JitCodeHistory? _jitCode;
+    private bool TakesStacks => _mode == PerfMode.Cpu && OsrCallers.Supported && _minDataPages >= StackDataPages;
 
     /// <summary>The epoch (<see cref="JitCodeHistory"/>) of a stack at its time (CLOCK_MONOTONIC, the clock of Stopwatch on Linux).</summary>
     private int Epoch(ulong time, ReadOnlySpan<ulong> stack) =>
@@ -1079,6 +1073,7 @@ internal sealed unsafe class PerfEventSource : ISampleSource
         public void Dispose()
         {
             Munmap(map, length);
+            Interlocked.Add(ref s_mappedDataPages, -(long)(length / (nuint)pageSize - 1));
             Close(fd);
         }
     }

@@ -14,6 +14,15 @@ internal static class X64
         return null;
     }
 
+    /// <summary>
+    /// Whether the call just before <paramref name="returnAddress"/> goes into the runtime's own native code, straight or
+    /// through a jump stub: a helper of the JIT, which the patchpoint of a loop is. (A call of a method goes through its precode.)
+    /// </summary>
+    /// <param name="throughStubs">Also through a stub of the runtime's (a precode). Only for who checks what is on the stack as well: the call of a method that is not compiled yet is one.</param>
+    public static bool CallsRuntime(ulong returnAddress, bool throughStubs) =>
+        CallTarget(returnAddress) is { } target &&
+        (RuntimeImage.Contains(target) || ((throughStubs ? JumpTarget(target) : JumpStubTarget(target)) is { } next && RuntimeImage.Contains(next)));
+
     // FixupPrecode starts with jmp [rip+disp32]; StubPrecode (mov r10, [rip+x]) and the call counting stub
     // (mov rax, [rip+x]) reach one a few instructions in.
     public static ulong? StubTarget(ulong stubAddress)
@@ -30,12 +39,14 @@ internal static class X64
     }
 
     /// <summary>Where a jump stub goes, which the JIT puts between its code and a target too far for a call: <c>mov rax, imm64; jmp rax</c>.</summary>
-    public static ulong? JumpTarget(ulong stubAddress)
+    public static ulong? JumpTarget(ulong stubAddress) => JumpStubTarget(stubAddress) ?? StubTarget(stubAddress);
+
+    private static ulong? JumpStubTarget(ulong stubAddress)
     {
         Span<byte> stub = stackalloc byte[12];
         if (ProcessMemory.TryRead(stubAddress, stub) && stub[0] == 0x48 && stub[1] == 0xB8 && stub[10] == 0xFF && stub[11] == 0xE0)
             return System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(stub[2..]);
-        return StubTarget(stubAddress);
+        return null;
     }
 
     /// <summary>

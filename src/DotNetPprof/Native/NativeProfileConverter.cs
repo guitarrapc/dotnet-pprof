@@ -55,6 +55,12 @@ internal static class NativeProfileConverter
             if (!targets.TryGetValue((returnAddress, epoch), out var target)) targets[(returnAddress, epoch)] = target = symbols.CallTarget(returnAddress, epoch);
             return target;
         }
+        var runtimeCalls = new Dictionary<(ulong, long), bool>();
+        bool CallsRuntimeAt(ulong returnAddress, int epoch)
+        {
+            if (!runtimeCalls.TryGetValue((returnAddress, epoch), out var calls)) runtimeCalls[(returnAddress, epoch)] = calls = symbols.CallsRuntime(returnAddress, epoch);
+            return calls;
+        }
         foreach (var (set, state) in parts)
         {
             foreach (var (tid, epoch, raw, count, value) in set.Stacks)
@@ -62,7 +68,7 @@ internal static class NativeProfileConverter
                 ResolvedFrame Frame(ulong address, bool returnAddress) => FrameAt(address, returnAddress, epoch);
                 var stack = WithLeafCaller(WithOsrCallers(raw, Frame, ref repaired, out var complete), Frame);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
-                stack = RepairHiddenCallers(stack, Frame, address => CallTargetAt(address, epoch), complete, ref repaired, out var callerMissing);
+                stack = RepairHiddenCallers(stack, Frame, address => CallTargetAt(address, epoch), address => CallsRuntimeAt(address, epoch), complete, set.OsrStepsOverItsCaller, ref repaired, out var callerMissing);
                 if (callerMissing) callerless += value;
                 stack = RuntimeFrames.Remove(stack, Frame, main);
                 for (var i = 0; i < stack.Length; i++) Frame(stack[i], i > 0);
@@ -123,7 +129,8 @@ internal static class NativeProfileConverter
         var quality = b.Quality!;
         quality.Samples = parts.Sum(p => p.Samples.Samples);
         b.AddComment($"{Prefix}samples={quality.Samples} lost={parts.Sum(p => p.Samples.Lost)} " +
-            $"({parts.Max(p => p.Samples.LossRatio):P2} of the records) discarded={parts.Sum(p => p.Samples.Discarded)} throttled={parts.Sum(p => p.Samples.Throttled)}");
+            $"({parts.Max(p => p.Samples.LossRatio):P2} of the records) discarded={parts.Sum(p => p.Samples.Discarded)} throttled={parts.Sum(p => p.Samples.Throttled)}" +
+            (parts.Max(p => p.Samples.StackBytes) is var stackBytes and > 0 ? $" stack-bytes={stackBytes}" : ""));
         // The texts below are about perf_event and its settings; the source of another OS puts its own into the notes.
         var perf = source == ProfileSource.Os && !OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows();
         if (source == ProfileSource.Os)
@@ -150,7 +157,9 @@ internal static class NativeProfileConverter
         if (callerless > all / 100.0)
             b.AddIssue(QualityIssueKind.StacksTruncated, string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"{100.0 * callerless / all:0} % of the time is in methods with a long loop whose direct caller is not in the stack ") +
-                "(the runtime moved the loop to optimized code while it ran): the method and its time are right, but it shows under its caller's caller, or with no caller at all",
+                "(the runtime moved the loop to optimized code while it ran): the method and its time are right, but it shows under its caller's caller, or with no caller at all" +
+                (parts.Select(p => p.Samples.NoStackBytes).FirstOrDefault(reason => reason is not null) is { } reason ? $". The sampler could not take the part of each stack that tells the caller: {reason} " +
+                    "It takes 1 MB of locked memory per CPU beside the buffers of the recording (ulimit -l, systemd LimitMEMLOCK, docker --ulimit memlock=-1)" : ""),
                 degrades: false, Prefix);
         // Where the names come with the times of their code (the jitdump, JitCodeHistory) every sample has the right one.
         if (OperatingSystem.IsWindows() && uncertain > all / 100)
@@ -223,28 +232,40 @@ internal static class NativeProfileConverter
     }
 
     /// <summary>
-    /// The sampler appends the callers of OSR methods (<see cref="SampleSet.OsrCaller"/>): each takes the place of the
-    /// method's tier-0 frame, which is the same call. It could not see names, so this checks that the two frames are one method.
-    /// <paramref name="complete"/> has the bit of each OSR frame that has its caller above it now.
+    /// The sampler appends the callers that it read from the stack (<see cref="SampleSet.OsrCaller"/>): each is the caller of
+    /// the tier-0 code in the frame it names, which the walk stepped over. It goes above that frame. Where the frame below is
+    /// the optimized code of the same method (OSR), the two are one call, and the caller takes the place of the tier-0 frame.
+    /// <paramref name="complete"/> has the bit of each frame that has its caller above it now.
     /// </summary>
+    /// <remarks>
+    /// The optimized code is not always there: what the loop calls can have no frame of its own, and then the walk goes from
+    /// there straight to the tier-0 frame. The sampler has checked the frames on the stack; it could not see names.
+    /// </remarks>
     internal static ulong[] WithOsrCallers(ulong[] raw, Func<ulong, bool, ResolvedFrame> frame, ref int repaired, out ulong complete)
     {
         complete = 0;
         var end = raw.Length;
         while (end > 0 && SampleSet.IsOsrCaller(raw[end - 1], out _, out _)) end--;
         if (end == raw.Length) return raw;
-        var stack = raw[..end];
-        foreach (var word in raw.AsSpan(end))
+        var stack = new List<ulong>(raw.Length);
+        for (var i = 0; i < end; i++)
         {
-            SampleSet.IsOsrCaller(word, out var i, out var caller);
-            if (i < 1 || i >= end) continue;
-            var osr = frame(stack[i - 1], i > 1);
-            if (!osr.Osr || frame(stack[i], true).SystemName != osr.SystemName || frame(caller, true).Unnamed) continue;
-            stack[i] = caller;
-            complete |= 1UL << (i - 1);
+            ulong caller = 0;
+            foreach (var word in raw.AsSpan(end))
+                if (SampleSet.IsOsrCaller(word, out var at, out var found) && at == i) caller = found;
+            var tier0 = i > 0 && caller != 0 ? frame(raw[i], true) : default;
+            if (i == 0 || caller == 0 || tier0.Unnamed || frame(caller, true).Unnamed)
+            {
+                stack.Add(raw[i]);
+                continue;
+            }
+            var below = frame(raw[i - 1], i > 1);
+            if (!(below.Osr && below.SystemName == tier0.SystemName)) stack.Add(raw[i]);
+            if (stack.Count <= 64) complete |= 1UL << (stack.Count - 1);
+            stack.Add(caller);
             repaired++;
         }
-        return stack;
+        return [.. stack];
     }
 
     // JIT code is in anonymous or memfd memory; ReadyToRun code in a .dll mapping has no IL maps in the trace.
@@ -260,41 +281,50 @@ internal static class NativeProfileConverter
     /// moved to optimized code while it runs) saves the frame pointer of its tier-0 version's caller. Either
     /// way the walk goes from the method to its caller's caller. The call instruction just before each return
     /// address says which method was called there; when that is not the frame below it, that method is the
-    /// hidden frame and is put back, at its first byte. The tier-0 frame right above an OSR frame of the same
-    /// method (the walk sees both) is dropped: it is one call, as the runtime's own stacks show it. Not where the caller is
-    /// there already (<paramref name="complete"/>): the same method is then another call, a recursion.
+    /// hidden frame and is put back, at its first byte.
     /// </summary>
-    private static ulong[] RepairHiddenCallers(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, Func<ulong, ulong?> callTarget,
-        ulong complete, ref int repaired, out bool callerMissing)
+    /// <remarks>
+    /// With <paramref name="osrStepsOverItsCaller"/> (<see cref="SampleSet.OsrStepsOverItsCaller"/>) the walk shows a method
+    /// whose loop runs in optimized code (OSR) in one of two ways. Its optimized code and right above it its tier-0 code:
+    /// one call, so the tier-0 frame is dropped, as the runtime's own stacks show it. Or the tier-0 code alone, where what
+    /// the loop calls has no frame of its own: it is told by its call into the runtime (the patchpoint) with generated code
+    /// right below, where a call into the runtime has the runtime below. Either way exactly one frame is skipped above it,
+    /// the caller, so what was called from the next frame is that caller also when it is the same method: a recursion. Where
+    /// nothing tells it, <paramref name="callerMissing"/> does. Not where the caller is there already (<paramref name="complete"/>).
+    /// </remarks>
+    private static ulong[] RepairHiddenCallers(ulong[] stack, Func<ulong, bool, ResolvedFrame> frame, Func<ulong, ulong?> callTarget, Func<ulong, bool> callsRuntime,
+        ulong complete, bool osrStepsOverItsCaller, ref int repaired, out bool callerMissing)
     {
-        List<ulong>? result = null;
+        var result = new List<ulong>(stack.Length + 4);
+        var before = repaired;
         callerMissing = false;
-        for (int i = 0, dropped = 0; i + 2 < stack.Length; i++)
+        for (var i = 0; i < stack.Length; i++)
         {
-            if (i + dropped < 64 && (complete >> (i + dropped) & 1) != 0) continue;
+            result.Add(stack[i]);
             var f = frame(stack[i], i > 0);
-            if (f.Osr && frame(stack[i + 1], true).SystemName == f.SystemName)
+            var open = osrStepsOverItsCaller && (i >= 64 || (complete >> i & 1) == 0);
+            var twice = open && f.Osr && i + 1 < stack.Length && frame(stack[i + 1], true).SystemName == f.SystemName;
+            var alone = open && !twice && i > 0 && f.Generated && frame(stack[i - 1], i > 1).Generated && callsRuntime(stack[i]);
+            if (twice)
             {
-                stack = [.. stack[..(i + 1)], .. stack[(i + 2)..]];
-                dropped++;
+                i++;
                 repaired++;
-                // Main is called by the runtime: no caller of the app's is missing there.
-                callerMissing |= callTarget(stack[i + 1]) is null && f.Function != EntryPoint;
             }
-        }
-        for (var i = 0; i + 1 < stack.Length; i++)
-        {
-            result?.Add(stack[i]);
-            if (callTarget(stack[i + 1]) is not { } start) continue;
             // A return address points after a call: one byte in is looked up as the method's first byte.
-            var hidden = frame(start + 1, true);
-            if (hidden.SystemName == frame(stack[i], i > 0).SystemName) continue;
-            result ??= [.. stack[..(i + 1)]];
-            result.Add(start + 1);
-            repaired++;
+            var found = false;
+            if (i + 1 < stack.Length && callTarget(stack[i + 1]) is { } start)
+            {
+                var hidden = frame(start + 1, true);
+                found = !hidden.Unnamed && !RuntimeFrames.IsStub(hidden);
+                if (twice || alone || hidden.SystemName != f.SystemName)
+                {
+                    result.Add(start + 1);
+                    repaired++;
+                }
+            }
+            // Main is called by the runtime: no caller of the app's is missing there.
+            if ((twice || alone) && f.Function != EntryPoint) callerMissing |= !found;
         }
-        if (result is null) return stack;
-        result.Add(stack[^1]);
-        return [.. result];
+        return repaired == before ? stack : [.. result];
     }
 }

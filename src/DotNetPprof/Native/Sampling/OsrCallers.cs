@@ -1,6 +1,4 @@
 using System.Runtime.InteropServices;
-using DotNetPprof.Native.Sampling.Linux;
-using DotNetPprof.Native.Sampling.MacOS;
 using DotNetPprof.Native.Symbols;
 
 namespace DotNetPprof.Native.Sampling;
@@ -23,7 +21,6 @@ internal sealed class OsrCallers(JitCodeHistory methods)
     // By return address into tier-0 code: see FramePointerOffset. Null where it is no patchpoint.
     private readonly Dictionary<ulong, int?> _frameOffsets = [];
     private int _reuses; // of code memory, when the offsets were read: another method can be at any of the addresses after one more
-    private readonly (ulong Start, ulong End)[] _runtime = OperatingSystem.IsMacOS() ? [] : RuntimeCode();
 
     /// <summary>For tests: in place of <see cref="ReadFramePointerOffset"/>.</summary>
     internal Func<ulong, int?>? ReadOffset { get; init; }
@@ -85,32 +82,6 @@ internal sealed class OsrCallers(JitCodeHistory methods)
 
     private int? ReadFramePointerOffset(ulong returnAddress, ulong start)
     {
-        if (X64.CallTarget(returnAddress) is not { } target || !(InRuntime(target) || (X64.JumpTarget(target) is { } next && InRuntime(next)))) return null;
-        return X64.FramePointerOffset(start);
-    }
-
-    private bool InRuntime(ulong address)
-    {
-        if (OperatingSystem.IsMacOS())
-            return MacInterop.TryFindImage(address, out var image, out _) && (image.EndsWith("/libcoreclr.dylib", StringComparison.Ordinal) || image == Environment.ProcessPath);
-        foreach (var (start, end) in _runtime)
-            if (address >= start && address < end) return true;
-        return false;
-    }
-
-    // libcoreclr.so, or the executable of a single-file app, which has the runtime in it.
-    private static (ulong, ulong)[] RuntimeCode()
-    {
-        var executable = Environment.ProcessPath;
-        var found = new List<(ulong, ulong)>();
-        try
-        {
-            foreach (var line in File.ReadLines("/proc/self/maps"))
-                if (LinuxSymbolizer.TryParseMapsLine(System.Text.Encoding.UTF8.GetBytes(line), out var start, out var limit, out _, out var path) &&
-                    System.Text.Encoding.UTF8.GetString(path) is var file && (file.EndsWith("/libcoreclr.so", StringComparison.Ordinal) || file == executable))
-                    found.Add((start, limit));
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        return [.. found];
+        return X64.CallsRuntime(returnAddress, throughStubs: true) ? X64.FramePointerOffset(start) : null;
     }
 }
