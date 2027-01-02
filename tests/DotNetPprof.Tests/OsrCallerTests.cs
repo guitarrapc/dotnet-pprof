@@ -17,10 +17,19 @@ public sealed class OsrCallerTests : IDisposable
     public void Dispose() => File.Delete(_path);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static double Import(int milliseconds) => LongLoop(milliseconds) + 1;
+    private static double Import(int steps) => CountedLoop(steps) + 1;
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static double Report(int milliseconds) => LongLoop(milliseconds) + 2;
+    private static double Report(int steps) => CountedLoop(steps) + 2;
+
+    // As LongLoop, with an amount of work in place of a time: its CPU time is the same however busy the machine is.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double CountedLoop(int steps)
+    {
+        var x = 1.0;
+        for (var i = 0; i < steps; i++) x = Step(x);
+        return x;
+    }
 
     // Called a few times only, so its code stays tier 0 and each call moves to optimized code in the loop.
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -44,11 +53,15 @@ public sealed class OsrCallerTests : IDisposable
     {
         // Both callers are reached through a delegate at the same call: nothing below them in the stack tells them apart.
         Func<int, double>[] callers = [Import, Report];
-        int[] milliseconds = [300, 100];
+        // About 300 and 100 ms of work. (A time would not do: on a busy machine the thread gets an unknown part of it.)
+        var perMillisecond = 0;
+        for (var end = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 20; Stopwatch.GetTimestamp() < end; perMillisecond++) Step(1);
+        perMillisecond /= 50;
+        int[] steps = [300 * perMillisecond, 100 * perMillisecond];
         PprofResult result;
         using (var session = Pprof.Start(new PprofOptions { Cpu = _path, CpuSampler = CpuSampler.Auto }))
         {
-            var thread = new Thread(() => { for (var i = 0; i < 8; i++) callers[i % 2](milliseconds[i % 2]); });
+            var thread = new Thread(() => { for (var i = 0; i < 8; i++) callers[i % 2](steps[i % 2]); });
             thread.Start();
             thread.Join();
             result = session.Stop();
@@ -60,7 +73,7 @@ public sealed class OsrCallerTests : IDisposable
         foreach (var s in p.Sample)
         {
             var functions = KnownWorkloadTests.Functions(p, s).ToList();
-            if (!functions.Exists(f => f.EndsWith(".LongLoop", StringComparison.Ordinal))) continue;
+            if (!functions.Exists(f => f.EndsWith("." + nameof(CountedLoop), StringComparison.Ordinal))) continue;
             all += s.Value[^1];
             Assert.DoesNotMatch(@"^\[(libcoreclr|coreclr|KERNEL32|ntdll)\.", functions[^1]); // a stack begins at .NET code, on every OS
             if (functions.Exists(f => f.EndsWith(".Import", StringComparison.Ordinal))) import += s.Value[^1];
