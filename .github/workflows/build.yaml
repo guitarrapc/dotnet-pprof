@@ -33,6 +33,9 @@ jobs:
         with:
           go-version: stable
           cache: false
+      - name: Allow perf_event
+        if: runner.os == 'Linux'
+        run: sudo sysctl kernel.perf_event_paranoid=1 # Ubuntu has 4, with which the tests of the OS sampler are skipped
       - name: Unit tests
         shell: bash
         run: dotnet test tests/DotNetPprof.Tests -c Release
